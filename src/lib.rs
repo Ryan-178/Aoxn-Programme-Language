@@ -305,6 +305,7 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
     files::clear();
     let mut imports = Vec::new();
     let mut structs = Vec::new();
+    let mut enums = Vec::new();
     let mut funcs = Vec::new();
     for src in sources {
         let file_id = files::register("<source>");
@@ -312,6 +313,7 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
         let program = timed("parse", || parser::parse(tokens)).map_err(|d| vec![d])?;
         imports.extend(program.imports);
         structs.extend(program.structs);
+        enums.extend(program.enums);
         funcs.extend(program.funcs);
     }
     if let Some(imp) = imports.first() {
@@ -326,7 +328,7 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
             ),
         )]);
     }
-    Ok(Program { imports: vec![], structs, funcs, assets: assets::AssetSet::default(), rust_sources: Vec::new() })
+    Ok(Program { imports: vec![], structs, enums, funcs, assets: assets::AssetSet::default(), rust_sources: Vec::new() })
 }
 
 /// Every top-level declaration reachable from the given entry files,
@@ -343,8 +345,8 @@ pub fn program_symbols(paths: &[String]) -> Result<Vec<symbols::Symbol>, Vec<Dia
     // its declarations prefixed so nothing else can collide with them — an
     // editor showing `m_util_button` would be telling the author nothing.
     let (flat, _assets, _rust) = load_flattened(paths)?;
-    let (structs, funcs) = flat.with_source_names();
-    Ok(symbols::collect(&Program { imports: vec![], structs, funcs, assets: Default::default(), rust_sources: Vec::new() }))
+    let (structs, enums, funcs) = flat.with_source_names();
+    Ok(symbols::collect(&Program { imports: vec![], structs, enums, funcs, assets: Default::default(), rust_sources: Vec::new() }))
 }
 
 /// `aoxn test`: the top-level `def test_*` functions of the ENTRY file.
@@ -356,7 +358,7 @@ pub fn program_symbols(paths: &[String]) -> Result<Vec<symbols::Symbol>, Vec<Dia
 /// function the driver could not call never gets silently skipped.
 pub fn discover_tests(entries: &[String]) -> Result<Vec<testcmd::TestFn>, Vec<Diag>> {
     let (flat, _assets, _rust) = load_flattened(entries)?;
-    let (_, funcs) = flat.with_source_names();
+    let (_, _, funcs) = flat.with_source_names();
     // the registry stores the canonical, verbatim-stripped path (see
     // `load_file`), so the entry has to be spelled the same way to match
     let mut entry_names = Vec::new();
@@ -371,11 +373,13 @@ pub fn discover_tests(entries: &[String]) -> Result<Vec<testcmd::TestFn>, Vec<Di
 /// file-path based entry: resolve imports recursively
 fn load_program(entries: &[String]) -> Result<Program, Vec<Diag>> {
     let (flat, assets, rust_sources) = load_flattened(entries)?;
-    let (mut structs, mut funcs) = (flat.structs, flat.funcs);
+    let (mut structs, funcs) = (flat.structs, flat.funcs);
+    let enums = flat.enums;
     // CSS accessors become ordinary functions before typecheck, so an unused
     // `import "./x.css"` costs nothing and codegen needs no asset awareness.
+    let mut funcs = funcs;
     assets::inject_all(&assets, Some(&mut structs), &mut funcs);
-    Ok(Program { imports: vec![], structs, funcs, assets, rust_sources })
+    Ok(Program { imports: vec![], structs, enums, funcs, assets, rust_sources })
 }
 
 /// Load every entry, resolve the module graph, and hand back the flat
@@ -548,6 +552,7 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
         state.modules.push(resolve::Module {
             key: key.to_string(),
             structs: Vec::new(),
+            enums: Vec::new(),
             funcs,
             imports: Vec::new(),
             is_rs: true,
@@ -574,6 +579,7 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
     state.modules.push(resolve::Module {
         key: key.to_string(),
         structs: Vec::new(),
+        enums: Vec::new(),
         funcs: Vec::new(),
         imports: Vec::new(),
         is_rs: false,
@@ -606,6 +612,7 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
     }
 
     state.modules[idx].structs = program.structs;
+    state.modules[idx].enums = program.enums;
     state.modules[idx].funcs = program.funcs;
     state.stack.pop();
     state.order.push(idx);

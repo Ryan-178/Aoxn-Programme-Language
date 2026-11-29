@@ -5,6 +5,22 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Tagged unions (`enum` + exhaustive `match`)
+
+- **`enum Name: Variant(...)`** declares a tagged union. Variants may carry
+  zero or more payload fields. Construct `Name.Variant(args)`; no-payload
+  variants are `Name.Variant`.
+- **`match` statement** with exhaustive `Name.Variant(bindings)` arms;
+  payload bindings are bound by value. Non-exhaustive matches, unknown
+  variants, duplicate arms, and wrong payload arity are type errors.
+- **C backend** lowers a tagged union to `struct { int tag; union payload; }`.
+- Lexer keywords `enum` and `match`. `docs/spec.md` documents the feature.
+  `tests/pipeline.rs` covers construction, exhaustive match, and rejection
+  cases.
+- **Selfhost parity**: `selfhost/` lexer, parser, typecheck and codegen
+  mirror tagged unions; `selfhost_driver_self_compiles` (fixed point) and
+  `tests/c_emitter_parity.rs` pass.
+
 ### Nullable returns and narrowed struct fields
 
 Two conformance bugs in the `T | None` carrier path, both surfaced by the new

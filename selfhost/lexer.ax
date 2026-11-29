@@ -33,6 +33,12 @@ def TK_DEF() -> int:
 def TK_STRUCT() -> int:
     return 7
 
+def TK_ENUM() -> int:
+    return 500
+
+def TK_MATCH() -> int:
+    return 501
+
 def TK_EXTERN() -> int:
     return 8
 
@@ -386,6 +392,10 @@ def keyword_kind(word: string) -> int:
         return TK_DEF()
     if word == "struct":
         return TK_STRUCT()
+    if word == "enum":
+        return TK_ENUM()
+    if word == "match":
+        return TK_MATCH()
     if word == "extern":
         return TK_EXTERN()
     if word == "import":
@@ -847,6 +857,10 @@ def kind_name(k: int) -> string:
         return "DEF"
     if k == TK_STRUCT():
         return "STRUCT"
+    if k == TK_ENUM():
+        return "ENUM"
+    if k == TK_MATCH():
+        return "MATCH"
     if k == TK_EXTERN():
         return "EXTERN"
     if k == TK_IMPORT():

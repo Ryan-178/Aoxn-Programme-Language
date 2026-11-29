@@ -9,7 +9,10 @@ and invokes external clang. The compiler library has zero external Rust crate
 or LLVM library dependencies; package-manager dependencies are locked separately.
 
 The tree includes generics, value-copy structs/arrays, byte strings, dicts,
-nullable narrowing, function pointers, exceptions and namespaces. This snapshot
+nullable narrowing, function pointers, exceptions and namespaces, plus
+**unreleased tagged unions**: `enum` declarations with payload variants,
+`Name.Variant(...)` construction, and exhaustive `match` statements
+(selfhost mirrored; `docs/spec.md` §Tagged unions). This snapshot
 includes sizeof/addr_of, a Python re subset and the closing stdlib batch
 (27 of 31 roadmap items implemented, four explicit decisions with substitutes).
 The current tree also carries **unreleased** f-string format specifiers
@@ -141,7 +144,9 @@ is frozen historical material. License: [Apache-2.0](LICENSE).
 Aoxn 使用 Python 风格
 缩进与静态类型，Rust 编译器生成 ISO C，再调用 clang。编译器库无外部 Rust crate
 或 LLVM 库依赖。语言支持泛型、值复制结构体/数组、字节字符串、字典、可空收窄、
-函数指针、异常和命名空间。本快照含 sizeof/addr_of、re 子集及标准库收尾：
+函数指针、异常和命名空间，另有**未发布**的带载荷标签联合：`enum` 声明、
+`Name.Variant(...)` 构造与穷尽 `match` 语句（自举编译器已镜像，见
+`docs/spec.md` §Tagged unions）。本快照含 sizeof/addr_of、re 子集及标准库收尾：
 31 项中 27 项有实现，4 项明确不做并提供替代，不是完整 Python 兼容。当前树另含
 **未发布**的 f-string 格式化说明符（`f"{x:.2f}"`、`f"{n:08x}"`、`f"{n:b}"`）、
 元组/多返回值（`def divmod(...) -> (int, int)` 后 `q, r = divmod(7, 2)`，

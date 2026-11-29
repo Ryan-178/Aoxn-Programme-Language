@@ -15,6 +15,8 @@ pub enum Tok {
     Str(String),
     Def,
     Struct,
+    Enum,
+    Match,
     Extern,
     Import,
     If,
@@ -380,6 +382,8 @@ impl<'c> Lexer<'c> {
         Ok(match word.as_str() {
             "def" => Tok::Def,
             "struct" => Tok::Struct,
+            "enum" => Tok::Enum,
+            "match" => Tok::Match,
             "extern" => Tok::Extern,
             "import" => Tok::Import,
             "if" => Tok::If,

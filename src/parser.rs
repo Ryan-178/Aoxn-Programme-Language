@@ -76,6 +76,7 @@ impl Parser {
     fn parse_program(&mut self) -> Result<Program, Diag> {
         let mut imports = Vec::new();
         let mut structs = Vec::new();
+        let mut enums = Vec::new();
         let mut funcs = Vec::new();
         while *self.peek() == Tok::Newline {
             self.bump();
@@ -114,12 +115,18 @@ impl Parser {
                         self.bump();
                     }
                 }
+                Tok::Enum => {
+                    enums.push(self.enum_decl()?);
+                    while *self.peek() == Tok::Newline {
+                        self.bump();
+                    }
+                }
                 // the `from` spelling keeps the original wording so the pinned
                 // substring stays put
                 _ => return Err(self.perr(self.pos().line, self.pos().col, "expected 'import', 'def' or 'struct' at top level (a module import may also start with `from`)")),
             }
         }
-        Ok(Program { imports, structs, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
+        Ok(Program { imports, structs, enums, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
     }
 
     /// A module path: either a quoted specifier (`"stdlib/net/json"`,
@@ -387,6 +394,58 @@ impl Parser {
         }
         self.bump(); // Dedent
         Ok(StructDecl { name, fields, pos })
+    }
+
+    fn enum_decl(&mut self) -> Result<EnumDecl, Diag> {
+        let pos = self.pos();
+        self.eat(&Tok::Enum)?;
+        let name = match self.bump() {
+            Tok::Ident(n) => n,
+            _ => return Err(self.unexpected(&Tok::Ident("name".into()))),
+        };
+        self.eat(&Tok::Colon)?;
+        self.eat(&Tok::Newline)?;
+        self.eat(&Tok::Indent)?;
+        let mut variants = Vec::new();
+        while *self.peek() != Tok::Dedent {
+            if *self.peek() == Tok::Eof {
+                return Err(self.perr(self.pos().line, self.pos().col, "unexpected end of file inside enum body"));
+            }
+            let vpos = self.pos();
+            let vname = match self.bump() {
+                Tok::Ident(n) => n,
+                _ => return Err(self.unexpected(&Tok::Ident("variant name".into()))),
+            };
+            let mut fields = Vec::new();
+            if *self.peek() == Tok::LParen {
+                self.bump();
+                if *self.peek() != Tok::RParen {
+                    loop {
+                        fields.push(self.ty()?);
+                        match self.peek() {
+                            Tok::Comma => {
+                                self.bump();
+                                if *self.peek() == Tok::RParen {
+                                    break;
+                                }
+                            }
+                            Tok::RParen => break,
+                            _ => return Err(self.unexpected(&Tok::RParen)),
+                        }
+                    }
+                }
+                self.eat(&Tok::RParen)?;
+            }
+            variants.push(EnumVariant { name: vname, fields, pos: vpos });
+            if *self.peek() == Tok::Newline {
+                self.bump();
+            }
+        }
+        self.bump(); // Dedent
+        if variants.is_empty() {
+            return Err(self.perr(pos.line, pos.col, format!("enum '{name}' must have at least one variant")));
+        }
+        Ok(EnumDecl { name, variants, pos })
     }
 
     fn fn_decl(&mut self, is_extern: bool) -> Result<FnDecl, Diag> {
@@ -668,6 +727,7 @@ impl Parser {
         let pos = self.pos();
         match self.peek() {
             Tok::If => self.if_stmt(),
+            Tok::Match => self.match_stmt(),
             Tok::While => {
                 self.bump();
                 let cond = self.expr()?;
@@ -849,9 +909,68 @@ impl Parser {
     /// simple statements allowed after `:` on the same line
     fn simple_stmt(&mut self) -> Result<Stmt, Diag> {
         match self.peek() {
-            Tok::If | Tok::While | Tok::For | Tok::Def | Tok::Struct => Err(self.perr(self.pos().line, self.pos().col, "compound statements cannot appear on the same line after ':'")),
+            Tok::If | Tok::While | Tok::For | Tok::Match | Tok::Def | Tok::Struct | Tok::Enum => Err(self.perr(self.pos().line, self.pos().col, "compound statements cannot appear on the same line after ':'")),
             _ => self.stmt(),
         }
+    }
+
+    fn match_stmt(&mut self) -> Result<Stmt, Diag> {
+        let pos = self.pos();
+        self.eat(&Tok::Match)?;
+        let expr = self.expr()?;
+        self.eat(&Tok::Colon)?;
+        self.eat(&Tok::Newline)?;
+        self.eat(&Tok::Indent)?;
+        let mut arms = Vec::new();
+        while *self.peek() != Tok::Dedent {
+            if *self.peek() == Tok::Eof {
+                return Err(self.perr(self.pos().line, self.pos().col, "unexpected end of file inside match body"));
+            }
+            let apos = self.pos();
+            let enum_name = match self.bump() {
+                Tok::Ident(n) => n,
+                _ => return Err(self.perr(apos.line, apos.col, "match arm must start with Enum.Variant")),
+            };
+            self.eat(&Tok::Dot)?;
+            let variant = match self.bump() {
+                Tok::Ident(n) => n,
+                _ => return Err(self.perr(self.pos().line, self.pos().col, "expected variant name after '.'")),
+            };
+            let mut bindings = Vec::new();
+            if *self.peek() == Tok::LParen {
+                self.bump();
+                if *self.peek() != Tok::RParen {
+                    loop {
+                        let bpos = self.pos();
+                        match self.bump() {
+                            Tok::Ident(n) => bindings.push(n),
+                            _ => return Err(self.perr(bpos.line, bpos.col, "match binding must be a name")),
+                        }
+                        match self.peek() {
+                            Tok::Comma => {
+                                self.bump();
+                                if *self.peek() == Tok::RParen {
+                                    break;
+                                }
+                            }
+                            Tok::RParen => break,
+                            _ => return Err(self.unexpected(&Tok::RParen)),
+                        }
+                    }
+                }
+                self.eat(&Tok::RParen)?;
+            }
+            let body = self.block()?;
+            arms.push(MatchArm { enum_name, variant, bindings, body, pos: apos });
+            while *self.peek() == Tok::Newline {
+                self.bump();
+            }
+        }
+        self.bump(); // Dedent
+        if arms.is_empty() {
+            return Err(self.perr(pos.line, pos.col, "match must have at least one arm"));
+        }
+        Ok(Stmt::Match { expr, arms, pos })
     }
 
     fn if_stmt(&mut self) -> Result<Stmt, Diag> {

@@ -517,6 +517,9 @@ struct GenC<'a> {
     sigs: HashMap<String, FnSig, FastBuild>,
     struct_fields: HashMap<String, Vec<(String, Type)>, FastBuild>,
     struct_names: HashSet<String>,
+    /// tagged unions (unreleased): name -> declaration
+    enums: HashMap<String, EnumDecl, FastBuild>,
+    enum_names: HashSet<String>,
     /// array wrapper typedefs: name -> (elem, len)
     typedefs: BTreeMap<String, (Type, usize)>,
     /// `T | None` carrier structs: name -> T (v0.40.0). Registered lazily by
@@ -609,6 +612,8 @@ impl<'a> GenC<'a> {
             sigs: HashMap::default(),
             struct_fields: HashMap::default(),
             struct_names: HashSet::new(),
+            enums: HashMap::default(),
+            enum_names: HashSet::new(),
             typedefs: BTreeMap::new(),
             opt_structs: BTreeMap::new(),
             dict_structs: BTreeMap::new(),
@@ -646,6 +651,10 @@ impl<'a> GenC<'a> {
             g.struct_names.insert(s.name.clone());
             let fields: Vec<(String, Type)> = s.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
             g.struct_fields.insert(s.name.clone(), fields);
+        }
+        for e in &program.enums {
+            g.enum_names.insert(e.name.clone());
+            g.enums.insert(e.name.clone(), e.clone());
         }
         // reserved must be complete before any c_ident call renders a name
         for k in C_KEYWORDS {
@@ -760,7 +769,7 @@ impl<'a> GenC<'a> {
             Type::None => "z".to_string(),
             Type::Opt(inner) => format!("o{}", Self::type_token(inner)),
             Type::Dict(inner) => format!("d{}", Self::type_token(inner)),
-            Type::Struct(n) => n.clone(),
+            Type::Struct(n) | Type::Enum(n) => n.clone(),
             // a tuple typedef is named after its element types, so two
             // structurally equal tuples share one C type
             Type::Tuple(elems) => {
@@ -842,7 +851,7 @@ impl<'a> GenC<'a> {
                 self.dict_structs.insert(name.clone(), (**inner).clone());
                 format!("struct {name}*")
             }
-            Type::Struct(n) => format!("struct {}", self.c_ident(n)),
+            Type::Struct(n) | Type::Enum(n) => format!("struct {}", self.c_ident(n)),
             Type::Tuple(elems) => {
                 // the C type is a typedef'd anonymous struct, so assignment,
                 // parameters and returns copy by value like any struct
@@ -1198,6 +1207,9 @@ impl<'a> GenC<'a> {
         for name in &self.struct_names {
             roots.push(format!("s:{name}"));
         }
+        for name in &self.enum_names {
+            roots.push(format!("e:{name}"));
+        }
         for name in self.typedefs.keys() {
             roots.push(format!("t:{name}"));
         }
@@ -1231,6 +1243,7 @@ impl<'a> GenC<'a> {
                 Self::type_dep_ids(inner, out);
             }
             Type::Struct(n) => out.push(format!("s:{n}")),
+            Type::Enum(n) => out.push(format!("e:{n}")),
             Type::Tuple(elems) => {
                 out.push(format!("x:ax_tuple_{}", Self::type_token(&Type::Tuple(elems.clone()))));
                 for e in elems {
@@ -1270,6 +1283,18 @@ impl<'a> GenC<'a> {
                 out.push_str(&format!("    {decl};\n"));
             }
             out.push_str("};\n");
+        } else if let Some(ename) = id.strip_prefix("e:") {
+            let decl = self.enums.get(ename).cloned().ok_or_else(|| format!("internal error: enum '{ename}' referenced but never registered"))?;
+            let mut deps = Vec::new();
+            for v in &decl.variants {
+                for ty in &v.fields {
+                    Self::type_dep_ids(ty, &mut deps);
+                }
+            }
+            for d in deps {
+                self.visit_type_node(&d, done, visiting, out)?;
+            }
+            self.emit_enum(&decl, out);
         } else if let Some(tname) = id.strip_prefix("t:") {
             let (elem, len) = self.typedefs.get(tname).cloned().ok_or_else(|| {
                 format!("internal error: typedef '{tname}' referenced but never registered")
@@ -1511,6 +1536,22 @@ impl<'a> GenC<'a> {
     /// emit `e` so it initializes a slot of type `want` (v0.40.0): a plain
     /// `T` widens into `T | None` (tag set), a `None` literal into the same
     /// struct (tag clear). Everything else passes through untouched.
+    fn emit_enum(&mut self, decl: &EnumDecl, out: &mut String) {
+        let name = self.c_ident(&decl.name);
+        let pname = format!("{name}_payload");
+        out.push_str(&format!("struct {name} {{\n    int tag;\n    union {pname} {{\n"));
+        for v in &decl.variants {
+            let vn = self.c_ident(&v.name);
+            out.push_str(&format!("        struct {{\n"));
+            for (i, t) in v.fields.iter().enumerate() {
+                let decl_s = self.c_decl(t, &format!("f{i}"));
+                out.push_str(&format!("            {decl_s};\n"));
+            }
+            out.push_str(&format!("            char _;\n        }} {vn};\n"));
+        }
+        out.push_str("        char _;\n    } payload;\n};\n");
+    }
+
     fn emit_coerced(&mut self, e: &Expr, want: &Type) -> Result<Type, String> {
         let t = self.hint(e)?;
         if let Type::Opt(inner) = want {
@@ -2126,6 +2167,45 @@ fn block_returns_all(block: &Block) -> bool {
                 self.emit_block(handler, indent)?;
                 self.line(indent, &format!("{end}:;"));
             }
+            Stmt::Match { expr, arms, .. } => {
+                let (scrut, _t) = self.emit_expr(expr)?;
+                let n = self.tmpn;
+                self.tmpn += 1;
+                let tmp = format!("ax_match{n}");
+                let enum_name = arms[0].enum_name.clone();
+                let ctype = self.c_type(&Type::Struct(enum_name.clone()));
+                self.line(indent, &format!("{ctype} {tmp};"));
+                self.line(indent, &format!("{tmp} = {scrut};"));
+                self.line(indent, &format!("switch ({tmp}.tag) {{"));
+                for arm in arms {
+                    let tag = self
+                        .enums
+                        .get(&enum_name)
+                        .and_then(|e| e.variants.iter().position(|v| v.name == arm.variant))
+                        .unwrap_or(0);
+                    let vn = self.c_ident(&arm.variant);
+                    let fields: Vec<Type> = self
+                        .enums
+                        .get(&enum_name)
+                        .and_then(|e| e.variants.iter().find(|v| v.name == arm.variant))
+                        .map(|v| v.fields.clone())
+                        .unwrap_or_default();
+                    self.line(indent + 1, &format!("case {tag}: {{"));
+                    for (i, bname) in arm.bindings.iter().enumerate() {
+                        let bty = fields.get(i).cloned().unwrap_or(Type::Int);
+                        let bc = self.c_ident(bname);
+                        let decl_s = self.c_decl(&bty, &bc);
+                        self.line(indent + 2, &format!("{decl_s};"));
+                        self.line(indent + 2, &format!("{bc} = {tmp}.payload.{vn}.f{i};"));
+                        self.declare(bname, &bty);
+                    }
+                    self.emit_block(&arm.body, indent + 2)?;
+                    self.line(indent + 2, "break;");
+                    self.line(indent + 1, "}");
+                }
+                self.line(indent + 1, "default: break;");
+                self.line(indent, "}");
+            }
             Stmt::Pass => {}
             Stmt::ExprStmt { expr } => {
                 let (e, _) = self.emit_expr(expr)?;
@@ -2577,9 +2657,23 @@ fn block_returns_all(block: &Block) -> bool {
                 Ok(Type::Str)
             }
             Expr::Field { obj, name, .. } => {
+                // no-payload tagged-union variant `Shape.Unit`
+                if let Expr::Var { name: enum_name, .. } = obj.as_ref() {
+                    if self.enum_names.contains(enum_name) && !self.locals.contains_key(enum_name) {
+                        if let Some(e) = self.enums.get(enum_name) {
+                            if let Some(tag) = e.variants.iter().position(|v| v.name == *name) {
+                                if e.variants[tag].fields.is_empty() {
+                                    let cn = self.c_ident(enum_name);
+                                    self.out.push_str(&format!("(struct {cn}){{ .tag = {tag} }}"));
+                                    return Ok(Type::Struct(enum_name.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
                 let base_ty = self.emit_field_base(obj)?;
                 let sname = match &base_ty {
-                    Type::Struct(s) => s.clone(),
+                    Type::Struct(s) | Type::Enum(s) => s.clone(),
                     other => return Err(format!("internal error: cannot access field of {other} at codegen")),
                 };
                 let fty = self
@@ -2770,6 +2864,33 @@ fn block_returns_all(block: &Block) -> bool {
         let routed = self.call_map.get(&node).map(|s| s.as_str());
         let name: &str = routed.unwrap_or(name);
         let _ = pos;
+
+        // tagged-union variant construction `Shape.Circle(...)`
+        if let Some((enum_name, variant_name)) = name.split_once('.') {
+            if self.enum_names.contains(enum_name) {
+                if let Some(e) = self.enums.get(enum_name).cloned() {
+                    if let Some(tag) = e.variants.iter().position(|v| v.name == variant_name) {
+                        let v = &e.variants[tag];
+                        let cn = self.c_ident(enum_name);
+                        let vn = self.c_ident(variant_name);
+                        self.out.push_str(&format!("(struct {cn}){{ .tag = {tag}"));
+                        if !v.fields.is_empty() {
+                            self.out.push_str(&format!(", .payload.{vn} = {{ "));
+                            for (i, a) in args.iter().enumerate() {
+                                if i > 0 {
+                                    self.out.push_str(", ");
+                                }
+                                self.out.push_str(&format!(".f{i} = "));
+                                self.emit_coerced(&a.value, &v.fields[i])?;
+                            }
+                            self.out.push_str(" }");
+                        }
+                        self.out.push_str(" }");
+                        return Ok(Type::Struct(enum_name.to_string()));
+                    }
+                }
+            }
+        }
 
         // assert / exit / command-line arguments (v0.42.0)
         if name == "assert" {
@@ -3555,6 +3676,12 @@ if matches!(op, Is | IsNot) {
                 if self.struct_names.contains(eff) {
                     return Ok(Type::Struct(eff.to_string()));
                 }
+                // tagged-union variant construction `Shape.Circle(...)`
+                if let Some((enum_name, _)) = eff.split_once('.') {
+                    if self.enum_names.contains(enum_name) {
+                        return Ok(Type::Struct(enum_name.to_string()));
+                    }
+                }
                 if eff == "print" {
                     return Ok(Type::Void);
                 }
@@ -3625,15 +3752,23 @@ if matches!(op, Is | IsNot) {
             // both branches have the same type (the checker proved it), so
             // either one answers the question
             Expr::IfExp { then_expr, .. } => self.hint(then_expr),
-            Expr::Field { obj, name, .. } => match self.hint(obj)? {
-                Type::Struct(sname) => self
-                    .struct_fields
-                    .get(&sname)
-                    .and_then(|f| f.iter().find(|(n, _)| n == name))
-                    .map(|(_, t)| t.clone())
-                    .ok_or_else(|| format!("internal error: field '{name}' in type hint")),
-                other => Err(format!("internal error: field access on {other} in type hint")),
-            },
+            Expr::Field { obj, name, .. } => {
+                // no-payload tagged-union variant `Shape.Unit`
+                if let Expr::Var { name: enum_name, .. } = obj.as_ref() {
+                    if self.enum_names.contains(enum_name) {
+                        return Ok(Type::Struct(enum_name.clone()));
+                    }
+                }
+                match self.hint(obj)? {
+                    Type::Struct(sname) | Type::Enum(sname) => self
+                        .struct_fields
+                        .get(&sname)
+                        .and_then(|f| f.iter().find(|(n, _)| n == name))
+                        .map(|(_, t)| t.clone())
+                        .ok_or_else(|| format!("internal error: field '{name}' in type hint")),
+                    other => Err(format!("internal error: field access on {other} in type hint")),
+                }
+            }
             Expr::ArrayLit { elems, .. } => {
                 if elems.is_empty() {
                     return Err("internal error: empty array literal in type hint".into());

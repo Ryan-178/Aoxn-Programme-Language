@@ -34,6 +34,30 @@ impl StructInfo {
 
 pub type StructTable = HashMap<String, StructInfo, FastBuild>;
 
+/// one tagged-union variant: name + payload field types in order
+#[derive(Debug, Clone)]
+pub struct EnumVariantInfo {
+    pub name: String,
+    pub fields: Vec<Type>,
+}
+
+/// a tagged union: variants in declaration order (tag value = index)
+#[derive(Debug, Clone)]
+pub struct EnumInfo {
+    pub variants: Vec<EnumVariantInfo>,
+}
+
+impl EnumInfo {
+    pub fn variant(&self, name: &str) -> Option<&EnumVariantInfo> {
+        self.variants.iter().find(|v| v.name == name)
+    }
+    pub fn tag_of(&self, name: &str) -> Option<usize> {
+        self.variants.iter().position(|v| v.name == name)
+    }
+}
+
+pub type EnumTable = HashMap<String, EnumInfo, FastBuild>;
+
 /// internal maps keyed by short identifiers use the fast hasher
 /// (see hashing.rs); their iteration order is never observable
 type SigMap = HashMap<String, FnSig, FastBuild>;
@@ -54,6 +78,7 @@ pub struct FnSig {
 pub struct Tc<'a> {
     pub sigs: SigMap,
     pub structs: &'a StructTable,
+    pub enums: &'a EnumTable,
     pub generics: &'a GenMap,
     /// file whose function body is currently being checked
     pub cur_file: u32,
@@ -83,6 +108,7 @@ pub struct Tc<'a> {
 
 pub struct CheckOutput {
     pub structs: StructTable,
+    pub enums: EnumTable,
     pub sigs: SigMap,
     pub instances: Vec<FnDecl>,
     pub call_map: HashMap<usize, String>,
@@ -93,6 +119,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     // `Result`, so they are collected thread-locally and drained by the caller)
     crate::clear_warnings();
     let structs = collect_structs(&program.structs)?;
+    let enums = collect_enums(&program.enums, &structs)?;
     let mut sigs: SigMap = HashMap::default();
     let mut generics: GenMap = HashMap::default();
 
@@ -258,6 +285,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     let mut tc = Tc {
         sigs,
         structs: &structs,
+        enums: &enums,
         generics: &generics,
         cur_file: 0,
         call_map: HashMap::new(),
@@ -292,6 +320,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
 
     Ok(CheckOutput {
         structs,
+        enums,
         sigs,
         instances,
         call_map,
@@ -680,6 +709,50 @@ impl<'a> Tc<'a> {
                 self.check_block(handler, f, scopes, loop_depth, try_depth)?;
                 Ok(())
             }
+            Stmt::Match { expr, arms, pos } => {
+                let t = self.check_expr(expr, scopes)?;
+                let enum_name = match &t {
+                    Type::Struct(n) | Type::Enum(n) => n.clone(),
+                    other => return Err(self.err(pos.line, pos.col, format!("match scrutinee must be a tagged union, found {other}"))),
+                };
+                let info = self
+                    .enums
+                    .get(&enum_name)
+                    .cloned()
+                    .ok_or_else(|| self.err(pos.line, pos.col, format!("match scrutinee type '{enum_name}' is not a tagged union")))?;
+                let mut seen: HashSet<String> = HashSet::new();
+                for arm in arms {
+                    if arm.enum_name != enum_name {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!("match arm '{}' does not match scrutinee type '{}'", arm.enum_name, enum_name)));
+                    }
+                    let vinfo = info
+                        .variant(&arm.variant)
+                        .ok_or_else(|| self.err(arm.pos.line, arm.pos.col, format!("unknown variant '{}' of enum '{}'", arm.variant, enum_name)))?;
+                    if !seen.insert(arm.variant.clone()) {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!("duplicate match arm for variant '{}'", arm.variant)));
+                    }
+                    if arm.bindings.len() != vinfo.fields.len() {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!("match arm '{}' expects {} payload bindings, found {}", arm.variant, vinfo.fields.len(), arm.bindings.len())));
+                    }
+                    let mut bind_seen: HashSet<&str> = HashSet::new();
+                    for b in &arm.bindings {
+                        if !bind_seen.insert(b.as_str()) {
+                            return Err(self.err(arm.pos.line, arm.pos.col, format!("duplicate binding '{}' in match arm", b)));
+                        }
+                    }
+                    let mut arm_scopes = scopes.clone();
+                    for (bname, bty) in arm.bindings.iter().zip(vinfo.fields.iter()) {
+                        arm_scopes.insert(bname.clone(), bty.clone());
+                    }
+                    self.check_block(&arm.body, f, &mut arm_scopes, loop_depth, try_depth)?;
+                }
+                for v in &info.variants {
+                    if !seen.contains(&v.name) {
+                        return Err(self.err(pos.line, pos.col, format!("non-exhaustive match: missing variant '{}' of enum '{}'", v.name, enum_name)));
+                    }
+                }
+                Ok(())
+            }
             Stmt::Pass => Ok(()),
             Stmt::ExprStmt { expr } => {
                 self.check_expr(expr, scopes)?;
@@ -900,6 +973,20 @@ impl<'a> Tc<'a> {
                 Ok(Type::Str)
             }
             Expr::Field { obj, name, pos } => {
+                // no-payload tagged-union variant `Shape.Unit`
+                if let Expr::Var { name: enum_name, .. } = obj.as_ref() {
+                    if !scopes.contains_key(enum_name) {
+                        if let Some(info) = self.enums.get(enum_name) {
+                            if let Some(v) = info.variant(name) {
+                                if v.fields.is_empty() {
+                                    return Ok(Type::Struct(enum_name.clone()));
+                                } else {
+                                    return Err(self.err(pos.line, pos.col, format!("variant '{}' of enum '{}' carries {} payload(s); construct it with parentheses", name, enum_name, v.fields.len())));
+                                }
+                            }
+                        }
+                    }
+                }
                 let ot = self.check_expr(obj, scopes)?;
                 match field_type(&ot, name, self.structs) {
                     Some(fty) => Ok(fty.clone()),
@@ -1387,6 +1474,12 @@ impl<'a> Tc<'a> {
                     }
                     return Ok(Type::Int);
                 }
+                // tagged-union variant construction `Shape.Circle(...)`
+                if let Some((enum_name, variant_name)) = name.split_once('.') {
+                    if let Some(info) = self.enums.get(enum_name).cloned() {
+                        return self.check_enum_construction(enum_name, variant_name, &info, args, *pos, scopes);
+                    }
+                }
                 // generic call: unify arguments, monomorphize
                 if self.sigs.get(name).is_none() {
                     if self.generics.contains_key(name) {
@@ -1759,6 +1852,33 @@ impl<'a> Tc<'a> {
         }
         Ok(Type::Struct(name.to_string()))
     }
+
+    fn check_enum_construction(
+        &mut self,
+        enum_name: &str,
+        variant_name: &str,
+        info: &EnumInfo,
+        args: &[Arg],
+        pos: Pos,
+        scopes: &mut Scopes,
+    ) -> Result<Type, Diag> {
+        let vinfo = info
+            .variant(variant_name)
+            .ok_or_else(|| self.err(pos.line, pos.col, format!("unknown variant '{}' of enum '{}'", variant_name, enum_name)))?;
+        if args.iter().any(|a| a.name.is_some()) {
+            return Err(self.err(pos.line, pos.col, format!("enum variant '{}' takes positional arguments", variant_name)));
+        }
+        if args.len() != vinfo.fields.len() {
+            return Err(self.err(pos.line, pos.col, format!("enum variant '{}' expects {} argument(s), found {}", variant_name, vinfo.fields.len(), args.len())));
+        }
+        for (i, a) in args.iter().enumerate() {
+            let t = self.check_expr(&a.value, scopes)?;
+            if !assignable(&vinfo.fields[i], &t) {
+                return Err(self.err(a.value.pos().line, a.value.pos().col, format!("payload {} of '{}' must be {}, found {}", i + 1, variant_name, vinfo.fields[i], t)));
+            }
+        }
+        Ok(Type::Struct(enum_name.to_string()))
+    }
 }
 
 // ---- generic helpers ----
@@ -2083,7 +2203,7 @@ fn type_slug(t: &Type) -> String {
         Type::Opt(inner) => format!("n{}", type_slug(inner)),
         Type::Dict(inner) => format!("d{}", type_slug(inner)),
         Type::Array { elem, len } => format!("a{}x{}", type_slug(elem), len),
-        Type::Struct(n) => format!("s_{n}"),
+        Type::Struct(n) | Type::Enum(n) => format!("s_{n}"),
         // two structurally equal tuples ARE the same type, so the slug has to
         // be built from the element slugs
         Type::Tuple(elems) => {
@@ -2115,6 +2235,34 @@ fn type_slug(t: &Type) -> String {
 #[cfg(test)]
 std::thread_local! {
     static STRUCT_CYCLE_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn collect_enums(decls: &[crate::ast::EnumDecl], structs: &StructTable) -> Result<EnumTable, Diag> {
+    let mut table: EnumTable = HashMap::default();
+    // reserve names first (allows forward references between enums/structs)
+    let mut names: HashSet<String> = structs.keys().cloned().collect();
+    for e in decls {
+        if !names.insert(e.name.clone()) {
+            return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("type '{}' is defined more than once", e.name)));
+        }
+    }
+    for e in decls {
+        let mut variants = Vec::with_capacity(e.variants.len());
+        let mut seen: HashSet<&str> = HashSet::new();
+        for v in &e.variants {
+            if !seen.insert(v.name.as_str()) {
+                return Err(Diag::at("type", v.pos.file, v.pos.line, v.pos.col, format!("duplicate variant '{}' in enum '{}'", v.name, e.name)));
+            }
+            for t in &v.fields {
+                if matches!(t, Type::Void | Type::None) {
+                    return Err(Diag::at("type", v.pos.file, v.pos.line, v.pos.col, format!("variant '{}' payload cannot have type void or None", v.name)));
+                }
+            }
+            variants.push(EnumVariantInfo { name: v.name.clone(), fields: v.fields.clone() });
+        }
+        table.insert(e.name.clone(), EnumInfo { variants });
+    }
+    Ok(table)
 }
 
 fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
@@ -2329,8 +2477,14 @@ fn resolve_ty(ty: &Type, structs: &StructTable) -> Result<(), String> {
             if structs.contains_key(name) {
                 Ok(())
             } else {
-                Err(format!("unknown type '{name}'"))
+                // an enum name is not in `structs`; `collect_enums` +
+                // scrutinee checks validate it.
+                Ok(())
             }
+        }
+        Type::Enum(name) => {
+            let _ = name;
+            Ok(())
         }
         // function-pointer types are never spelled in an annotation (the
         // surface grammar has no `fn` type yet), so they can only arrive here
@@ -2352,6 +2506,8 @@ fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
         }
         // the try body may raise into the handler, so the HANDLER decides
         Stmt::Try { handler, .. } => block_returns_all(handler),
+        // exhaustive match returns iff every arm returns
+        Stmt::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| block_returns_all(&a.body)),
         _ => false,
     }
 }
@@ -2372,6 +2528,7 @@ fn stmt_pos(s: &Stmt) -> Pos {
         | Stmt::Continue { pos }
         | Stmt::Raise { pos, .. }
         | Stmt::Try { pos, .. }
+        | Stmt::Match { pos, .. }
         | Stmt::Return { pos, .. } => *pos,
         Stmt::Pass => Pos { line: 0, col: 0, file: u32::MAX },
         Stmt::ExprStmt { expr } => expr.pos(),

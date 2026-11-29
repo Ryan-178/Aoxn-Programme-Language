@@ -50,7 +50,10 @@ index over the NUL-terminated key, so hostile keys can force collisions and
 degrade lookups toward a scan (the classic hash-flooding trade-off); probing
 still terminates, the table keeps load <= 1/2, and no access is unchecked.
 Concatenation leaks; no GC or
-general memory-safety guarantee exists. Regex lacks a step budget and can take
+general memory-safety guarantee exists. Tagged-union `match` is exhaustive
+and arity-checked by the checker; payload bindings are bound by value, and
+variants are constructed fully by name, so no uninitialized payload or
+unchecked tag can reach the emitted C. Regex lacks a step budget and can take
 exponential time; use OS resource limits. Compiler recursion has stack limits.
 Malformed source is reported as diagnostics (worst case an `internal` stage),
 never a compiler panic; `tests/robustness.rs` pins that with deterministic
@@ -132,7 +135,9 @@ Intel macOS 无独立原生证据。
 只生成绑定，被忽略模块仍编译。工具用 argv 非 shell，但程序/FFI/网络/线程有用户权限，
 请用系统/容器隔离。路径/环境/链接配置由用户控制；缓存可信可替换原生代码，不可与
 不可信用户共享。零编译器依赖不消除其他供应链风险。C extern 固定参数，int=C long long、
-bool=C int，错误声明可产生 UB；Rust 只支持精确标量 ABI。字符串 NUL 结尾且边界 clamp，
+bool=C int，错误声明可产生 UB；Rust 只支持精确标量 ABI。带载荷标签联合的 `match`
+由检查器做穷尽与参数个数校验，载荷按值绑定，构造需给全全部载荷，无未初始化
+载荷或未检查 tag 能进入生成的 C。字符串 NUL 结尾且边界 clamp，
 数组/裸内存不检查。sizeof/addr_of 无生命周期/所有权检查，结构体参数是副本；元组元素
 只能用编译期字面量下标读取且由检查器做范围校验（越界下标无法进入生成的 C），元组按值
 复制；推导式降为生成辅助函数，按源自身长度迭代（定长数组的静态 N、字典的实时键数，
