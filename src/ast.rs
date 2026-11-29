@@ -17,6 +17,10 @@ pub enum Type {
     Dict(Box<Type>),
     Array { elem: Box<Type>, len: usize },
     Struct(String),
+    /// a tagged union (unreleased): `enum Shape: Circle(float) / Unit`.
+    /// Each variant carries zero or more payload fields; the C representation
+    /// is a struct with an int tag and a union of payload structs.
+    Enum(String),
     /// `(T1, T2, ...)` — a tuple (unreleased). Structural: two spellings are
     /// the same type when their element types match. The C representation is
     /// an anonymous struct (`ax_tuple_<tokens>`), so assignment/param/return
@@ -44,7 +48,7 @@ impl std::fmt::Display for Type {
             Type::Dict(inner) => write!(f, "dict[{inner}]"),
             Type::Array { elem, len } if *len == GENERIC_LEN => write!(f, "[{elem}; N]"),
             Type::Array { elem, len } => write!(f, "[{elem}; {len}]"),
-            Type::Struct(name) => write!(f, "{name}"),
+            Type::Struct(name) | Type::Enum(name) => write!(f, "{name}"),
             Type::Tuple(elems) => {
                 write!(f, "(")?;
                 for (i, e) in elems.iter().enumerate() {
@@ -76,7 +80,7 @@ impl Type {
     }
 
     pub fn is_compound(&self) -> bool {
-        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_))
+        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Enum(_) | Type::Tuple(_))
     }
 }
 
@@ -92,6 +96,7 @@ pub struct Pos {
 pub struct Program {
     pub imports: Vec<ImportDecl>,
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub funcs: Vec<FnDecl>,
     /// CSS assets reached through `import`, bundled at load time and injected
     /// into `funcs` as the `styles()` accessors (see `crate::assets`).
@@ -166,6 +171,34 @@ pub const GENERIC_LEN: usize = usize::MAX;
 pub struct StructDecl {
     pub name: String,
     pub fields: Vec<Param>,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    /// Payload field types in declaration order. Empty for a unit variant.
+    pub fields: Vec<Type>,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    /// The enum type name, e.g. `Shape` in `Shape.Circle(...)`.
+    pub enum_name: String,
+    /// The variant name, e.g. `Circle`.
+    pub variant: String,
+    /// Payload bindings in order. Empty for a unit variant; length must match
+    /// the variant's field count.
+    pub bindings: Vec<String>,
+    pub body: Block,
     pub pos: Pos,
 }
 
@@ -275,6 +308,12 @@ pub enum Stmt {
         body: Block,
         err_name: Option<String>,
         handler: Block,
+        pos: Pos,
+    },
+    /// `match expr:` with exhaustive variant arms (unreleased tagged unions).
+    Match {
+        expr: Expr,
+        arms: Vec<MatchArm>,
         pos: Pos,
     },
     Pass,

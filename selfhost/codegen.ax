@@ -451,7 +451,7 @@ def type_token(g: Gen, ty: int) -> string:
             s = s + "_" + type_token(g, ty_fn_param(g.c, ty, k))
             k = k + 1
         return s
-    if t == TY_STRUCT():
+    if t == TY_STRUCT() or t == TY_ENUM():
         return ty_sname(g.c, ty)
     if t == TY_ARRAY():
         return "a" + type_token(g, ty_elem(g.c, ty)) + "_" + str(ty_len(g.c, ty))
@@ -549,7 +549,7 @@ def c_type_name(g: Gen, ty: int) -> string:
             ps = ps + c_type_name(g, ty_fn_param(g.c, ty, k))
             k = k + 1
         return rt + " (*)(" + ps + ")"
-    if t == TY_STRUCT():
+    if t == TY_STRUCT() or t == TY_ENUM():
         return "struct " + c_ident(g, ty_sname(g.c, ty))
     if t == TY_ARRAY():
         return typedef_name(g, ty)
@@ -1246,9 +1246,68 @@ def emit_stmt(g: Gen, stmt: int, indent: int) -> Gen:
         return line(g, indent, "break;")
     if t == N_CONTINUE():
         return line(g, indent, "continue;")
+    if t == N_MATCH():
+        return emit_match(g, stmt, indent)
     if t == N_PASS():
         return g
     return gerr(g, "codegen: unsupported statement (tag " + str(t) + ")")
+
+def emit_match(g: Gen, stmt: int, indent: int) -> Gen:
+    scrut = node_child(g.c.p, stmt)
+    g = emit_expr(g, scrut)
+    if g.err == 1:
+        return g
+    scrut_text = g.text
+    g = fresh_tmp(g)
+    tmp = g.tmpname
+    # scrutinee type name
+    enum_name = ""
+    if ty_tag(g.c, hint_of(g, scrut)) == TY_ENUM():
+        enum_name = ty_sname(g.c, hint_of(g, scrut))
+    arm = node_next(g.c.p, scrut)
+    # determine enum name from first arm if hint failed
+    if enum_name == "":
+        a0 = node_child(g.c.p, arm)
+        enum_name = node_sval(g.c.p, a0)
+    ct = "struct " + c_ident(g, enum_name)
+    g = line(g, indent, ct + " " + tmp + ";")
+    g = line(g, indent, tmp + " = " + scrut_text + ";")
+    g = line(g, indent, "switch (" + tmp + ".tag) {")
+    while arm != -1 and g.err == 0:
+        a_child = node_child(g.c.p, arm)
+        variant = node_sval(g.c.p, arm)
+        vtag = enum_variant_tag(g.c, enum_name, variant)
+        vn = c_ident(g, variant)
+        g = line(g, indent + 1, "case " + str(vtag) + ": {")
+        # payload bindings
+        b = node_next(g.c.p, a_child)
+        bcount = 0
+        block = -1
+        while b != -1:
+            if node_tag(g.c.p, b) == N_BLOCK():
+                block = b
+                break
+            if node_tag(g.c.p, b) == N_VAR():
+                bty = enum_variant_field(g.c, vtag, bcount)
+                bname = node_sval(g.c.p, b)
+                bc = c_ident(g, bname)
+                g = line(g, indent + 2, c_decl_name(g, bty, bc) + ";")
+                g = line(g, indent + 2, bc + " = " + tmp + ".payload." + vn + ".f" + str(bcount) + ";")
+                g = declare(g, bname, bty)
+                bcount = bcount + 1
+            b = node_next(g.c.p, b)
+        if block != -1:
+            g = emit_block(g, block, indent + 2)
+        g = line(g, indent + 2, "break;")
+        g = line(g, indent + 1, "}")
+        arm = node_next(g.c.p, arm)
+    g = line(g, indent + 1, "default: break;")
+    g = line(g, indent, "}")
+    return g
+
+def hint_of(g: Gen, e: int) -> int:
+    h = hint_expr(g, e)
+    return h.rt
 
 def emit_let(g: Gen, stmt: int, indent: int) -> Gen:
     name = node_sval(g.c.p, stmt)
@@ -1932,6 +1991,17 @@ def arith_op(op: int) -> string:
     return "%"
 
 def emit_field_expr(g: Gen, e: int) -> Gen:
+    # no-payload tagged-union variant `Shape.Unit`
+    obj = node_child(g.c.p, e)
+    fname = node_sval(g.c.p, e)
+    if node_tag(g.c.p, obj) == N_VAR():
+        enum_name = node_sval(g.c.p, obj)
+        if enum_known(g.c, enum_name) == 1:
+            vtag = enum_variant_tag(g.c, enum_name, fname)
+            if vtag >= 0 and vec_get(g.c.e_field_len, vtag) == 0:
+                g.text = "(struct " + c_ident(g, enum_name) + "){ .tag = " + str(vtag) + " }"
+                g.rk = RK_INT()
+                return g
     g = emit_field_base(g, node_child(g.c.p, e))
     if g.err == 1:
         return g
@@ -2142,6 +2212,44 @@ def emit_array_rep(g: Gen, e: int, count: int) -> Gen:
 
 def emit_call(g: Gen, e: int) -> Gen:
     name = node_sval(g.c.p, e)
+    # tagged-union variant construction `Shape.Circle(...)`
+    has_dot = 0
+    dscan = 0
+    while dscan < len(name):
+        if str_sub(name, dscan, dscan + 1) == ".":
+            has_dot = 1
+        dscan = dscan + 1
+    if has_dot == 1:
+        dot = 0
+        while dot < len(name) and str_sub(name, dot, dot + 1) != ".":
+            dot = dot + 1
+        enum_name = str_sub(name, 0, dot)
+        variant_name = str_sub(name, dot + 1, len(name))
+        if enum_known(g.c, enum_name) == 1:
+            vtag = enum_variant_tag(g.c, enum_name, variant_name)
+            cn = c_ident(g, enum_name)
+            vn = c_ident(g, variant_name)
+            text = "(struct " + cn + "){ .tag = " + str(vtag)
+            flen = vec_get(g.c.e_field_len, vtag)
+            if flen > 0:
+                text = text + ", .payload." + vn + " = { "
+                a = node_child(g.c.p, e)
+                i = 0
+                while a != -1 and i < flen:
+                    if i > 0:
+                        text = text + ", "
+                    fty = enum_variant_field(g.c, vtag, i)
+                    g = emit_coerced(g, node_child(g.c.p, a), fty)
+                    if g.err == 1:
+                        return g
+                    text = text + ".f" + str(i) + " = " + g.text
+                    i = i + 1
+                    a = node_next(g.c.p, a)
+                text = text + " }"
+            text = text + " }"
+            g.text = text
+            g.rk = RK_INT()
+            return g
     if name == "argc":
         g.used_argv = 1
         g.text = "ax_argc"

@@ -81,6 +81,40 @@ d = p.x + p.y           # field access
 - Construction requires all fields, by name, in any order; types must match.
 - Struct and function names share one namespace.
 
+## Tagged unions (unreleased)
+
+A tagged union (also called an `enum`) declares a named type whose value is
+one of several variants. Each variant may carry zero or more payload fields.
+
+```Aoxn
+enum Shape:
+    Circle(float)
+    Rect(float, float)
+    Unit
+```
+
+Construct a variant with `Name.Variant(args)`. A variant with no payload is
+written `Name.Variant` (no parentheses). `match` selects a variant; it must be
+exhaustive and payload bindings are bound by value in order:
+
+```Aoxn
+def area(s: Shape) -> float:
+    match s:
+        Shape.Circle(r):
+            return 3.14 * r * r
+        Shape.Rect(w, h):
+            return w * h
+        Shape.Unit:
+            return 0.0
+```
+
+`match` is a statement. Every variant must have exactly one arm; unknown
+variants, duplicate arms, wrong payload arity, and non-exhaustive matches are
+type errors. The C backend lowers a tagged union to a struct with an integer
+`tag` plus a union `payload`. A tagged union is still a value type: it copies
+on assignment/parameter/return. `Any` is not added; this is a closed set of
+variants known at compile time.
+
 ## Strings
 
 ```Aoxn
@@ -205,7 +239,7 @@ data: [int; 50000] = [0] * 50000    # Python-style replication
 
 ## Program structure
 
-A program is a list of `import`, `struct`, `def`, and `extern def`
+A program is a list of `import`, `struct`, `enum`, `def`, and `extern def`
 declarations; execution starts at `main`.
 
 ```Aoxn
@@ -1145,7 +1179,7 @@ Ordered by how much they cost the language's Python parity.
    plan (all 31 Python stdlib modules, batched and feasibility-rated, plus the
    15 third-party libraries in 閹?) is in `docs/stdlib-todo.md`; its 閹? lists the
    language-level constraints each module runs into (the self-host critical
-   path, argv, the int-only `Vec`, the absence of `enum`/tagged unions, and the
+   path, argv, the int-only `Vec`, and the
    missing `inf`/`nan` literals). **`docs/language-gaps.md` is the companion**:
    it maps every gap in this roadmap to the libraries it blocks, the files a
    change would touch, its cost, and a ranked order for closing them.

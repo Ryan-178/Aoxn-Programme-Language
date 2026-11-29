@@ -53,6 +53,7 @@ pub struct Module {
     /// is its canonical path.
     pub key: String,
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub funcs: Vec<FnDecl>,
     pub imports: Vec<Import>,
     /// true when this module is a `.rs` Rust bridge: its externs are backed by
@@ -76,6 +77,7 @@ pub struct Import {
 /// symbol table about modules.
 pub struct Flattened {
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub funcs: Vec<FnDecl>,
     /// flat global name -> the name its module declares it under
     pub source_names: HashMap<String, String>,
@@ -91,6 +93,7 @@ impl Flattened {
     fn source_type(&self, t: &Type) -> Type {
         match t {
             Type::Struct(n) => Type::Struct(self.source_name(n)),
+            Type::Enum(n) => Type::Enum(self.source_name(n)),
             Type::Opt(i) => Type::Opt(Box::new(self.source_type(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.source_type(i))),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.source_type(elem)), len: *len },
@@ -105,7 +108,7 @@ impl Flattened {
     /// A copy whose declarations are named the way their modules spell them.
     /// Bodies are dropped: the outline reads signatures, and keeping them
     /// would mean rewriting expressions too for no gain.
-    pub fn with_source_names(&self) -> (Vec<StructDecl>, Vec<FnDecl>) {
+    pub fn with_source_names(&self) -> (Vec<StructDecl>, Vec<EnumDecl>, Vec<FnDecl>) {
         let structs: Vec<StructDecl> = self
             .structs
             .iter()
@@ -117,6 +120,23 @@ impl Flattened {
                     .map(|f| Param { name: f.name.clone(), ty: self.source_type(&f.ty), pos: f.pos, default: None })
                     .collect(),
                 pos: s.pos,
+            })
+            .collect();
+        let enums: Vec<EnumDecl> = self
+            .enums
+            .iter()
+            .map(|e| EnumDecl {
+                name: self.source_name(&e.name),
+                variants: e
+                    .variants
+                    .iter()
+                    .map(|v| EnumVariant {
+                        name: v.name.clone(),
+                        fields: v.fields.iter().map(|t| self.source_type(t)).collect(),
+                        pos: v.pos,
+                    })
+                    .collect(),
+                pos: e.pos,
             })
             .collect();
         let funcs: Vec<FnDecl> = self
@@ -137,7 +157,7 @@ impl Flattened {
                 pos: f.pos,
             })
             .collect();
-        (structs, funcs)
+        (structs, enums, funcs)
     }
 }
 
@@ -204,12 +224,15 @@ fn prefix_of(key: &str) -> String {
 /// Every top-level name a module exports, functions before structs (the order
 /// `m.f()` and `m.Foo` are looked up in; neither depends on it).
 fn exports(m: &Module) -> Vec<(String, bool)> {
-    let mut v = Vec::with_capacity(m.funcs.len() + m.structs.len());
+    let mut v = Vec::with_capacity(m.funcs.len() + m.structs.len() + m.enums.len());
     for f in &m.funcs {
         v.push((f.name.clone(), false));
     }
     for s in &m.structs {
         v.push((s.name.clone(), true));
+    }
+    for e in &m.enums {
+        v.push((e.name.clone(), false));
     }
     v
 }
@@ -455,6 +478,9 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
         for s in &mut m.structs {
             rewrite_struct(s, &binds[i], &members);
         }
+        for e in &mut m.enums {
+            rewrite_enum(e, &binds[i], &members);
+        }
     }
 
     // --- 4. flatten ------------------------------------------------------
@@ -506,10 +532,12 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
     }
     let mut slots: Vec<Option<Module>> = mods.into_iter().map(Some).collect();
     let mut structs = Vec::new();
+    let mut enums = Vec::new();
     let mut funcs = Vec::new();
     for &i in order {
         if let Some(m) = slots[i].take() {
             structs.extend(m.structs);
+            enums.extend(m.enums);
             for f in m.funcs {
                 if f.is_extern && skip_extern.contains(&(i, f.name.clone())) {
                     continue;
@@ -526,7 +554,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
             source_names.insert(mem.flat.clone(), orig.clone());
         }
     }
-    Ok(Flattened { structs, funcs, source_names })
+    Ok(Flattened { structs, enums, funcs, source_names })
 }
 
 fn add_binding(map: &mut HashMap<String, (usize, String)>, local: String, src: (usize, String), pos: Pos, errs: &mut Vec<Diag>) {
@@ -715,6 +743,16 @@ fn rewrite_struct(s: &mut StructDecl, b: &Bindings, members: &[HashMap<String, M
     }
 }
 
+fn rewrite_enum(e: &mut EnumDecl, b: &Bindings, members: &[HashMap<String, Member>]) {
+    let ctx = Ctx { b, members, locals: HashSet::new() };
+    e.name = ctx.plain(&e.name);
+    for v in &mut e.variants {
+        for t in &mut v.fields {
+            *t = ctx.ty(t);
+        }
+    }
+}
+
 impl<'a> Ctx<'a> {
     /// An unqualified name: a binding if there is one, otherwise left alone so
     /// typecheck reports it exactly as it always has.
@@ -742,6 +780,7 @@ impl<'a> Ctx<'a> {
     fn ty(&self, t: &Type) -> Type {
         match t {
             Type::Struct(name) => Type::Struct(self.name_in(name)),
+            Type::Enum(name) => Type::Enum(self.name_in(name)),
             Type::Opt(i) => Type::Opt(Box::new(self.ty(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.ty(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.ty(e)).collect()),
@@ -815,6 +854,13 @@ impl<'a> Ctx<'a> {
                 self.block(body);
                 self.block(handler);
             }
+            Stmt::Match { expr, arms, .. } => {
+                self.expr(expr);
+                for arm in arms {
+                    arm.enum_name = self.plain(&arm.enum_name);
+                    self.block(&mut arm.body);
+                }
+            }
             Stmt::ExprStmt { expr } => self.expr(expr),
             Stmt::MultiLet { expr, .. } => self.expr(expr),
             Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Pass => {}
@@ -829,6 +875,15 @@ impl<'a> Ctx<'a> {
                 }
             }
             Expr::Call { name, args, pos, lit_id } => {
+                // enum variant construction `Shape.Circle(...)`: rename the
+                // enum segment, keep the variant.
+                if let Some((first, rest)) = name.split_once('.') {
+                    if !self.locals.contains(first) {
+                        if let Some(flat) = self.b.names.get(first) {
+                            *name = format!("{flat}.{rest}");
+                        }
+                    }
+                }
                 if let Some(flat) = self.value(name) {
                     *name = flat;
                 } else if let Some(mem) = self.qualified(name) {

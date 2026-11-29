@@ -619,3 +619,5 @@ docs/spec.md  tests/pipeline.rs
 - [`stdlib-todo.md`](stdlib-todo.md) —— 46 个库的排期与可行性；本文档是它的「为什么」
 - [`spec.md`](spec.md) —— 语言规范；本文档标注的 roadmap 条目对应它的 1–9 条
 - [`selfhost.md`](selfhost.md) —— 历史评估及当前源码/测试入口；§4 区分固定点与直接 parity
+
+> **Update (unreleased v1.0 batch 1):** tagged unions landed: `enum` with payload variants + exhaustive `match`, see docs/spec.md section Tagged unions. `Any` remains absent; `Variant`/`object` spellings remain non-goals.

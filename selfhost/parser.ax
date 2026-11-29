@@ -61,6 +61,18 @@ def N_PASS() -> int:
 def N_STRUCT() -> int:
     return 16
 
+def N_ENUM() -> int:
+    return 500
+
+def N_VARIANT() -> int:
+    return 501
+
+def N_MATCH() -> int:
+    return 502
+
+def N_MATCHARM() -> int:
+    return 503
+
 def N_FIELD() -> int:
     return 17
 
@@ -445,6 +457,8 @@ def parse_program(p: PState) -> PState:
             p = parse_fn(p, 1)
         elif k == TK_STRUCT():
             p = parse_struct(p)
+        elif k == TK_ENUM():
+            p = parse_enum(p)
         else:
             p = perr(p, "expected 'import', 'def' or 'struct' at top level")
             break
@@ -726,6 +740,61 @@ def parse_struct(p: PState) -> PState:
     p.res_node = n
     return p
 
+def parse_enum(p: PState) -> PState:
+    decl_line = ppos_line(p)
+    decl_col = ppos_col(p)
+    p = pbump(p)
+    name = ""
+    if pk(p) == TK_IDENT():
+        name = tk_sval(p.st, p.idx)
+        p = pbump(p)
+    else:
+        p = perr(p, "expected enum name")
+        return p
+    p = new_node(p, N_ENUM(), name, 0)
+    n = p.res_node
+    vec_set(p.n_line, n, decl_line)
+    vec_set(p.n_col, n, decl_col)
+    p = peat(p, TK_COLON(), "':'")
+    p = peat(p, TK_NEWLINE(), "newline after enum header")
+    p = peat(p, TK_INDENT(), "an indented enum body")
+    while pk(p) != TK_DEDENT():
+        if p.err == 1:
+            break
+        if pk(p) == TK_EOF():
+            p = perr(p, "unexpected end of file inside enum body")
+            break
+        vname = ""
+        if pk(p) == TK_IDENT():
+            vname = tk_sval(p.st, p.idx)
+            p = pbump(p)
+        else:
+            p = perr(p, "expected variant name")
+            break
+        p = new_node(p, N_VARIANT(), vname, 0)
+        vn = p.res_node
+        if pk(p) == TK_LPAREN():
+            p = pbump(p)
+            if pk(p) != TK_RPAREN():
+                while true:
+                    p = parse_ty(p)
+                    if p.err == 1:
+                        break
+                    p = append_child(p, vn, p.res_node)
+                    if pk(p) == TK_COMMA():
+                        p = pbump(p)
+                        if pk(p) == TK_RPAREN():
+                            break
+                    else:
+                        break
+            p = peat(p, TK_RPAREN(), "')'")
+        p = append_child(p, n, vn)
+        if pk(p) == TK_NEWLINE():
+            p = pbump(p)
+    p = pbump(p)  # DEDENT
+    p.res_node = n
+    return p
+
 # ---- types ----
 # N for a generic length is encoded as ival -1
 
@@ -902,6 +971,8 @@ def parse_stmt(p: PState) -> PState:
     stmt_col = ppos_col(p)
     if k == TK_IF():
         return parse_if(p)
+    if k == TK_MATCH():
+        return parse_match(p)
     if k == TK_WHILE():
         p = pbump(p)
         p = parse_expr(p)
@@ -1087,9 +1158,84 @@ def is_lvalue(p: PState, e: int) -> int:
 
 def parse_simple_stmt(p: PState) -> PState:
     k = pk(p)
-    if k == TK_IF() or k == TK_WHILE() or k == TK_FOR() or k == TK_DEF() or k == TK_STRUCT():
+    if k == TK_IF() or k == TK_WHILE() or k == TK_FOR() or k == TK_MATCH() or k == TK_DEF() or k == TK_STRUCT() or k == TK_ENUM():
         return perr(p, "compound statements cannot appear on the same line after ':'")
     return parse_stmt(p)
+
+def parse_match(p: PState) -> PState:
+    match_line = ppos_line(p)
+    match_col = ppos_col(p)
+    p = pbump(p)
+    p = parse_expr(p)
+    if p.err == 1:
+        return p
+    scrut = p.res_node
+    p = new_node(p, N_MATCH(), "match", 0)
+    n = p.res_node
+    vec_set(p.n_line, n, match_line)
+    vec_set(p.n_col, n, match_col)
+    p = set_child(p, n, scrut)
+    p = peat(p, TK_COLON(), "':'")
+    p = peat(p, TK_NEWLINE(), "newline after match header")
+    p = peat(p, TK_INDENT(), "an indented match body")
+    while pk(p) != TK_DEDENT():
+        if p.err == 1:
+            break
+        if pk(p) == TK_EOF():
+            p = perr(p, "unexpected end of file inside match body")
+            break
+        enum_name = ""
+        if pk(p) == TK_IDENT():
+            enum_name = tk_sval(p.st, p.idx)
+            p = pbump(p)
+        else:
+            p = perr(p, "match arm must start with Enum.Variant")
+            break
+        p = peat(p, TK_DOT(), "'.'")
+        variant = ""
+        if pk(p) == TK_IDENT():
+            variant = tk_sval(p.st, p.idx)
+            p = pbump(p)
+        else:
+            p = perr(p, "expected variant name")
+            break
+        p = new_node(p, N_MATCHARM(), variant, 0)
+        arm = p.res_node
+        p = append_child(p, arm, n_field_name(p, enum_name))
+        if pk(p) == TK_LPAREN():
+            p = pbump(p)
+            if pk(p) != TK_RPAREN():
+                while true:
+                    bname = ""
+                    if pk(p) == TK_IDENT():
+                        bname = tk_sval(p.st, p.idx)
+                        p = pbump(p)
+                    else:
+                        p = perr(p, "match binding must be a name")
+                        break
+                    p = new_node(p, N_VAR(), bname, 0)
+                    p = append_child(p, arm, p.res_node)
+                    if pk(p) == TK_COMMA():
+                        p = pbump(p)
+                        if pk(p) == TK_RPAREN():
+                            break
+                    else:
+                        break
+            p = peat(p, TK_RPAREN(), "')'")
+        p = parse_block(p)
+        if p.err == 1:
+            break
+        p = append_child(p, arm, p.res_node)
+        p = append_child(p, n, arm)
+        while pk(p) == TK_NEWLINE():
+            p = pbump(p)
+    p = pbump(p)  # DEDENT
+    p.res_node = n
+    return p
+
+def n_field_name(p: PState, name: string) -> int:
+    p = new_node(p, N_STR(), name, 0)
+    return p.res_node
 
 def parse_if(p: PState) -> PState:
     p = pbump(p)

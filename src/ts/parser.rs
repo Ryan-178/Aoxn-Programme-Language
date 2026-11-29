@@ -128,7 +128,7 @@ pub fn parse(file: u32, src: &str) -> Result<Program, Diag> {
     for f in funcs.iter_mut() {
         fill_block(&mut f.body, &p.fn_opts, &p.fn_params);
     }
-    Ok(Program { imports, structs, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
+    Ok(Program { imports, structs, enums: Vec::new(), funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
 }
 
 impl Parser {
@@ -1734,6 +1734,12 @@ fn fill_stmt(st: &mut Stmt, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: 
             fill_expr(expr, opts, totals)
         }
         Stmt::Return { expr: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Raise { .. } | Stmt::Try { .. } => {}
+        Stmt::Match { expr, arms, .. } => {
+            fill_expr(expr, opts, totals);
+            for arm in arms {
+                fill_block(&mut arm.body, opts, totals);
+            }
+        }
         Stmt::ExprStmt { expr } => fill_expr(expr, opts, totals),
         // tuples are an Aoxn-only form; the TS front end never produces one
         Stmt::MultiLet { expr, .. } => fill_expr(expr, opts, totals),

@@ -36,6 +36,9 @@ def TY_ARRAY() -> int:
 def TY_STRUCT() -> int:
     return 7
 
+def TY_ENUM() -> int:
+    return 500
+
 # a generic type parameter (name in t_sname); only inside generic signatures
 def TY_VAR() -> int:
     return 8
@@ -93,6 +96,12 @@ struct CState:
     sf_struct: Vec
     sf_name: Vec
     sf_ty: Vec
+    # tagged-union variants
+    e_name: Vec
+    e_variant: Vec
+    e_ty: Vec
+    e_field_start: Vec
+    e_field_len: Vec
     # function signatures
     fn_name: Vec
     fn_nparam: Vec
@@ -209,6 +218,11 @@ def checker_state() -> CState:
         sf_struct=vec_new(),
         sf_name=vec_new(),
         sf_ty=vec_new(),
+        e_name=vec_new(),
+        e_variant=vec_new(),
+        e_ty=vec_new(),
+        e_field_start=vec_new(),
+        e_field_len=vec_new(),
         fn_name=vec_new(),
         fn_nparam=vec_new(),
         fn_ret=vec_new(),
@@ -320,7 +334,7 @@ def ty_eq(c: CState, a: int, b: int) -> int:
                 return 0
             i = i + 1
         return 1
-    if t == TY_STRUCT():
+    if t == TY_STRUCT() or t == TY_ENUM():
         if ty_sname(c, a) == ty_sname(c, b):
             return 1
         return 0
@@ -656,6 +670,41 @@ def struct_known(c: CState, name: string) -> int:
         i = i + 1
     return 0
 
+def enum_known(c: CState, name: string) -> int:
+    i = 0
+    while i < c.e_name.len:
+        if as_string(vec_get(c.e_name, i)) == name:
+            return 1
+        i = i + 1
+    return 0
+
+def enum_variant_tag(c: CState, enum_name: string, variant: string) -> int:
+    i = 0
+    while i < c.e_name.len:
+        if as_string(vec_get(c.e_name, i)) == enum_name:
+            if as_string(vec_get(c.e_variant, i)) == variant:
+                return i
+        i = i + 1
+    return -1
+
+def enum_variant_count(c: CState, enum_name: string) -> int:
+    n = 0
+    i = 0
+    while i < c.e_name.len:
+        if as_string(vec_get(c.e_name, i)) == enum_name:
+            n = n + 1
+        i = i + 1
+    return n
+
+def enum_variant_field(c: CState, variant_idx: int, field_idx: int) -> int:
+    if variant_idx < 0 or variant_idx >= c.e_name.len:
+        return -1
+    start = vec_get(c.e_field_start, variant_idx)
+    lenf = vec_get(c.e_field_len, variant_idx)
+    if field_idx < 0 or field_idx >= lenf:
+        return -1
+    return vec_get(c.e_ty, start + field_idx)
+
 def field_lookup(c: CState, sname: string, fname: string) -> CState:
     c.res_ok = 0
     c.r_ty = -1
@@ -774,6 +823,8 @@ def resolve_ty_node(c: CState, ty: int) -> CState:
             c = alloc_ty(c, TY_VAR(), 0, 0, name)
         elif struct_known(c, name) == 1:
             c = alloc_ty(c, TY_STRUCT(), 0, 0, name)
+        elif enum_known(c, name) == 1:
+            c = alloc_ty(c, TY_ENUM(), 0, 0, name)
         else:
             return cerr(c, "unknown type '" + name + "'")
     else:
@@ -822,6 +873,45 @@ def struct_cycle(c: CState, name: string, path: Vec) -> Cycle:
                     return Cycle(hit=1, path=vec_pop(mine))
         i = i + 1
     return Cycle(hit=0, path=vec_pop(mine))
+
+def collect_enums(c: CState) -> CState:
+    root = c.p.root
+    ch = node_child(c.p, root)
+    while ch != -1 and c.err == 0:
+        if node_tag(c.p, ch) == N_ENUM():
+            ename = node_sval(c.p, ch)
+            if struct_known(c, ename) == 1 or enum_known(c, ename) == 1:
+                return cerr(c, "type '" + ename + "' is defined more than once")
+            v = node_child(c.p, ch)
+            while v != -1 and c.err == 0:
+                vname = node_sval(c.p, v)
+                # duplicate variant check
+                i = 0
+                while i < c.e_name.len:
+                    if as_string(vec_get(c.e_name, i)) == ename:
+                        if as_string(vec_get(c.e_variant, i)) == vname:
+                            return cerr(c, "duplicate variant '" + vname + "' in enum '" + ename + "'")
+                    i = i + 1
+                # payload types
+                field_start = c.e_ty.len
+                field_len = 0
+                payload = node_child(c.p, v)
+                while payload != -1 and c.err == 0:
+                    c = resolve_ty_node(c, payload)
+                    if c.err == 1:
+                        return c
+                    if ty_tag(c, c.r_ty) == TY_VOID() or ty_tag(c, c.r_ty) == TY_NONE():
+                        return cerr(c, "variant '" + vname + "' payload cannot have type void or None")
+                    c.e_ty = vec_push(c.e_ty, c.r_ty)
+                    field_len = field_len + 1
+                    payload = node_next(c.p, payload)
+                c.e_name = vec_push(c.e_name, as_ptr(ename))
+                c.e_variant = vec_push(c.e_variant, as_ptr(vname))
+                c.e_field_start = vec_push(c.e_field_start, field_start)
+                c.e_field_len = vec_push(c.e_field_len, field_len)
+                v = node_next(c.p, v)
+        ch = node_next(c.p, ch)
+    return c
 
 def collect_structs(c: CState) -> CState:
     root = c.p.root
@@ -1091,6 +1181,26 @@ def stmt_guarantees_return(c: CState, stmt: int, try_depth: int) -> int:
         if try_depth == 0:
             return 1
         return 0
+    if t == N_MATCH():
+        scrut = node_child(c.p, stmt)
+        arm = node_next(c.p, scrut)
+        all = 1
+        while arm != -1:
+            # find body block among arm children
+            a_child = node_child(c.p, arm)
+            blk = node_next(c.p, a_child)
+            while blk != -1:
+                if node_tag(c.p, blk) == N_BLOCK():
+                    break
+                blk = node_next(c.p, blk)
+            if blk == -1:
+                all = 0
+            elif block_returns_all(c, blk, try_depth) == 0:
+                all = 0
+            arm = node_next(c.p, arm)
+        if arm == -1 and all == 1:
+            return 1
+        return 0
     if t == N_TRY():
         handler = node_child(c.p, stmt)
         handler = node_next(c.p, handler)
@@ -1319,12 +1429,75 @@ def check_stmt(c: CState, stmt: int) -> CState:
             c = scope_push(c, node_sval(c.p, stmt), c.t_str)
         c = check_block(c, handler)
         return c
+    if t == N_MATCH():
+        return check_match(c, stmt)
     if t == N_PASS():
         return c
     if t == N_EXPRSTMT():
         c = check_expr(c, node_child(c.p, stmt))
         return c
     return cerr(c, "unknown statement in the arena (tag " + str(t) + ")")
+
+def check_match(c: CState, stmt: int) -> CState:
+    scrut = node_child(c.p, stmt)
+    c = check_expr(c, scrut)
+    if c.err == 1:
+        return c
+    if ty_tag(c, c.r_ty) != TY_ENUM():
+        return cerr(c, "match scrutinee must be a tagged union, found " + ty_display(c, c.r_ty))
+    enum_name = ty_sname(c, c.r_ty)
+    total = enum_variant_count(c, enum_name)
+    seen = vec_new()
+    arm = node_next(c.p, scrut)
+    while arm != -1 and c.err == 0:
+        a_child = node_child(c.p, arm)
+        a_enum = node_sval(c.p, a_child)
+        variant = node_sval(c.p, arm)
+        if a_enum != enum_name:
+            return cerr(c, "match arm '" + a_enum + "' does not match scrutinee type '" + enum_name + "'")
+        vtag = enum_variant_tag(c, enum_name, variant)
+        if vtag < 0:
+            return cerr(c, "unknown variant '" + variant + "' of enum '" + enum_name + "'")
+        # duplicate arm check
+        d = 0
+        while d < seen.len:
+            if as_string(vec_get(seen, d)) == variant:
+                return cerr(c, "duplicate match arm for variant '" + variant + "'")
+            d = d + 1
+        seen = vec_push(seen, as_ptr(variant))
+        # payload bindings: children after the enum-name node, before the block
+        sc_len = c.sc_name.len
+        b = node_next(c.p, a_child)
+        bcount = 0
+        block = -1
+        while b != -1:
+            if node_tag(c.p, b) == N_BLOCK():
+                block = b
+                break
+            if node_tag(c.p, b) == N_VAR():
+                fty = enum_variant_field(c, vtag, bcount)
+                c = scope_push(c, node_sval(c.p, b), fty)
+                bcount = bcount + 1
+            b = node_next(c.p, b)
+        # field count check
+        vinfo = vtag
+        flen = vec_get(c.e_field_len, vinfo)
+        if bcount != flen:
+            return cerr(c, "match arm '" + variant + "' expects " + str(flen) + " payload bindings, found " + str(bcount))
+        if block == -1:
+            return cerr(c, "match arm missing body")
+        c = check_block(c, block)
+        if c.err == 1:
+            return c
+        # restore scope
+        while c.sc_name.len > sc_len:
+            c.sc_name = vec_pop(c.sc_name)
+            c.sc_ty = vec_pop(c.sc_ty)
+        arm = node_next(c.p, arm)
+    # exhaustiveness
+    if seen.len != total:
+        return cerr(c, "non-exhaustive match: missing variant(s) of enum '" + enum_name + "'")
+    return c
 
 # `x is None` / `x is not None`: which variable narrows and what each branch
 # sees. Mirrors narrow_target in the Rust checker.
@@ -1550,6 +1723,19 @@ def check_expr(c: CState, e: int) -> CState:
     if t == N_INDEX():
         return lvalue_ty(c, e)
     if t == N_FIELDACCESS():
+        # no-payload tagged-union variant `Shape.Unit`
+        obj = node_child(c.p, e)
+        fname = node_sval(c.p, e)
+        if node_tag(c.p, obj) == N_VAR():
+            enum_name = node_sval(c.p, obj)
+            if enum_known(c, enum_name) == 1:
+                vtag = enum_variant_tag(c, enum_name, fname)
+                if vtag >= 0:
+                    if vec_get(c.e_field_len, vtag) == 0:
+                        c = alloc_ty(c, TY_ENUM(), 0, 0, enum_name)
+                        return c
+                    else:
+                        return cerr(c, "variant '" + fname + "' of enum '" + enum_name + "' carries payload; construct it with parentheses")
         return lvalue_ty(c, e)
     if t == N_ARRAYLIT():
         return check_arraylit(c, e)
@@ -1787,6 +1973,39 @@ def check_call(c: CState, e: int) -> CState:
     while a != -1:
         nargs = nargs + 1
         a = node_next(c.p, a)
+    # tagged-union variant construction `Shape.Circle(...)`
+    has_dot = 0
+    dscan = 0
+    while dscan < len(name):
+        if str_sub(name, dscan, dscan + 1) == ".":
+            has_dot = 1
+        dscan = dscan + 1
+    if has_dot == 1:
+        dot = 0
+        while dot < len(name) and str_sub(name, dot, dot + 1) != ".":
+            dot = dot + 1
+        enum_name = str_sub(name, 0, dot)
+        variant_name = str_sub(name, dot + 1, len(name))
+        if enum_known(c, enum_name) == 1:
+            vtag = enum_variant_tag(c, enum_name, variant_name)
+            if vtag < 0:
+                return cerr(c, "unknown variant '" + variant_name + "' of enum '" + enum_name + "'")
+            flen = vec_get(c.e_field_len, vtag)
+            if nargs != flen:
+                return cerr(c, "enum variant '" + variant_name + "' expects " + str(flen) + " argument(s), found " + str(nargs))
+            a = arg
+            i = 0
+            while a != -1 and c.err == 0:
+                c = check_expr(c, node_child(c.p, a))
+                if c.err == 1:
+                    return c
+                fty = enum_variant_field(c, vtag, i)
+                if assignable(c, fty, c.r_ty) == 0:
+                    return cerr(c, "payload " + str(i + 1) + " of '" + variant_name + "' must be " + ty_display(c, fty) + ", found " + ty_display(c, c.r_ty))
+                i = i + 1
+                a = node_next(c.p, a)
+            c = alloc_ty(c, TY_ENUM(), 0, 0, enum_name)
+            return c
 
     # ---- builtins ----
     if name == "argc":
@@ -2460,6 +2679,9 @@ def check_all(c0: CState) -> CState:
         if c.p.err == 1:
             return cerr(c, "parse error: " + c.p.errmsg)
     c = collect_structs(c)
+    if c.err == 1:
+        return c
+    c = collect_enums(c)
     if c.err == 1:
         return c
     c = collect_sigs(c)

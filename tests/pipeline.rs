@@ -100,6 +100,71 @@ fn hello_world() {
 }
 
 #[test]
+fn tagged_union_construct_and_exhaustive_match() {
+    let out = build_and_run(
+        r#"
+        enum Shape:
+            Circle(float)
+            Rect(float, float)
+            Unit
+
+        def area(s: Shape) -> float:
+            match s:
+                Shape.Circle(r):
+                    return 3.14 * r * r
+                Shape.Rect(w, h):
+                    return w * h
+                Shape.Unit:
+                    return 0.0
+
+        def main() -> int:
+            print(area(Shape.Circle(1.0)))
+            print(area(Shape.Rect(2.0, 3.0)))
+            print(area(Shape.Unit))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "3.140000\n6.000000\n0.000000\n");
+}
+
+#[test]
+fn tagged_union_match_requires_exhaustiveness() {
+    let msg = expect_compile_error(
+        r#"
+        enum Shape:
+            Circle(float)
+            Unit
+
+        def main() -> int:
+            s = Shape.Unit
+            match s:
+                Shape.Circle(r):
+                    print(r)
+            return 0
+        "#,
+    );
+    assert!(msg.contains("non-exhaustive match"), "{msg}");
+}
+
+#[test]
+fn tagged_union_match_rejects_unknown_variant() {
+    let msg = expect_compile_error(
+        r#"
+        enum Shape:
+            Unit
+
+        def main() -> int:
+            s = Shape.Unit
+            match s:
+                Shape.Circle:
+                    pass
+            return 0
+        "#,
+    );
+    assert!(msg.contains("unknown variant"), "{msg}");
+}
+
+#[test]
 fn arithmetic_and_precedence() {
     let out = build_and_run(
         r#"
