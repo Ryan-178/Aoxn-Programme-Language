@@ -5,6 +5,130 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### References: explicit, non-escaping `ref` parameters and bindings
+
+`docs/language-gaps.md` A1 ("no reference type") is closed. Value semantics stay
+the default — `b = a` is a copy, a parameter is a copy, a `return` is a copy —
+and a reference exists in exactly two positions: as the whole type of a
+**parameter** (`def bump(n: ref int)`) and as a **local binding** (`r = ref x`).
+That restriction is half the safety argument: a reference cannot outlive the
+call it was passed into or the function it was bound in. The other half is
+that the checker proves a reference binding is bound at every use. So there
+is no borrow checker and no dangling pointer.
+
+```Aoxn
+def bump(n: ref int):
+    n = n + 1                 # writes the CALLER's variable
+
+def swap[T](a: ref T, b: ref T):
+    t = a
+    a = b
+    b = t
+
+def leaf_count(v: ref Vec, i: int) -> int:
+    v = vec_push(v, i)        # re-points the caller's handle slot
+    if i == 0:
+        return 1
+    return 1 + leaf_count(ref v, i - 1)
+```
+
+- **The word is required at both ends.** `f(ref x)` for a `ref` parameter;
+  `f(x)` is a `type` error and so is `ref x` handed to a value parameter, so a
+  call that may modify its argument says so where the reader looks.
+- **`ref T` reads as `T`**: operators, indexing, field access, loops and
+  comprehension bodies need no reference form.
+- **A reference binding is definitely bound at every use.** `r = ref x`
+  inside a branch, a loop body or a `try` body binds it on that path only.
+  A use the checker cannot reach by a path that executed a bind — a read, a
+  write through it, or `ref r` — is a `type` error ("reference 'r' may be
+  unbound here"), because the binding's storage is a pointer and nothing
+  would have put an object in it yet. A binding made in both arms of an `if`
+  survives it, and an arm that always leaves contributes nothing to the
+  join. Reference *parameters* are bound by the call and never subject to
+  this.
+- **It never escapes.** A reference cannot be returned, stored in a struct
+  field / array / tuple / dict, used as a cast target, or passed through a
+  function pointer; a function with a `ref` parameter cannot be a value; a
+  `ref` parameter cannot have a default value; `addr_of(r)` on a reference
+  variable is refused (it already is an address). A nullable, a dict and a
+  function pointer cannot be named. Each is a named `type` error.
+- **`extern def` refuses `ref`.** A C out-parameter has the width of its own
+  declaration (Aoxn `int` is 64 bits; most Win32/CRT out-parameters are not),
+  so `ref int` would be a promise about bytes C does not make. The existing
+  crossing stands: `addr_of(x)` as an `int`.
+- **Generics**: `def swap[T](a: ref T, b: ref T)` binds `T` to the object type
+  and `ref [T; N]` instantiates per element type and length; a bare type
+  parameter never binds to a reference.
+- **`ref` is identifier-led**, like `dict` / `fn` / `as`: a struct, a variable,
+  a parameter or a function may still be called `ref`, and `ref as int` /
+  `ref is None` keep reading a variable.
+- **W001** counts a write through a reference as a use of the binding.
+
+Representation is the plain pointer translation — a `ref` parameter is `T*`,
+every use is `(*r)`, a `ref` argument is `&obj` — with no runtime and no
+generated identifier, so a program that does not use `ref` emits byte-identical
+C and the fixed point needs no stage-2 mirror.
+
+**Self-hosted boundary.** References are Rust-compiler-only. Unlike tuples and
+comprehensions they are NOT refused by construction: `ref` is identifier-led,
+so the generic parse errors would let one program through — one that also
+declares a variable called `ref`, where `r = ref x` parses as `r = ref` plus a
+stray `x` and compiles into a different program. `selfhost/parser.ax` now
+refuses `ref T` and `ref x` **by name** with the same one-token lookahead the
+Rust parser uses, so a reference program is a refusal in every stage.
+
+New pins: twelve `ref_*` cases in `tests/pipeline.rs` (write-through for
+scalars, structs, nested fields, array elements and strings; generic `swap`;
+the `ref Vec` push-and-recurse shape that `language-gaps.md` names as the
+v0.39.2 crash; aliasing, re-binding and forwarding; definite binding on both
+sides of an `if`, around loops and `try`, with eleven rejections; reads
+through operators, comprehensions and `ref [T; N]`; the W001 rule; every
+rejection; the C text; `ref` as a name) and a section of
+`tests/selfhost_cli.rs` that drives five
+reference spellings through both the Rust-built and the self-built CLI and
+compares the C of a program that only uses the word as a name.
+
+### A `try` whose body can complete is not an exit
+
+One verdict — "does every path through this block leave it?" — is read by
+all-paths-return, by "no unreachable statements", by the nullable merge after
+an `if`, and now by the definitely-bound set of a reference binding. For a
+`try` it was "the handler decides", which is only half the rule: the body may
+simply complete, and control then continues after the `try`. Found while
+proving the rule above, and it reached further than references:
+
+- **A write through an unbound reference was accepted.** An `if` whose arm
+  was `try: pass / except: return 0` and whose `else` bound `r = ref x` was
+  followed by an accepted `r = 7` — a write through whatever the binding's
+  storage happened to hold. It is now "reference 'r' may be unbound here".
+- **A function could fall off the end of a non-void body.** `try: pass /
+  except: return 1` as the whole body of an `-> int` function passed the
+  all-paths-return rule. It is rejected now.
+- **A valid program was rejected as unreachable.** The same `try` followed by
+  `return 2` produced "unreachable statement after 'return'". That `return 2`
+  is reachable and compiles now.
+- **The emitter's copy of the verdict counted a top-level `return` only.**
+  An arm that left by `raise` — `if p is None: raise "none"` — narrowed `p`
+  for the checker and not for the emitter, so the accepted program died with
+  "internal error: field access on P | None in type hint" (or a struct in
+  arithmetic for clang to reject). `codegen_c::block_returns_all` is now the
+  checker's function, not a second copy.
+
+The rule: a `try` leaves only when its body can only end in a `return` or a
+`raise` AND its handler always leaves. A `raise` always leaves the block
+being asked about — whether a `try` outside it catches it is that `try`'s
+own analysis. `break`, `continue` and `exit` are not tracked, which can only
+reject (a binding made in an arm that breaks may be reported unbound after
+the loop; bind it before the loop). `selfhost/typecheck.ax` mirrors the rule
+(`block_ends_in_exit`) and `c_block_returns_all` in `selfhost/codegen.ax`
+calls the self-hosted checker's verdict, so both stages accept and emit the
+same programs. Only programs with a narrowing `if` whose arm leaves without
+a top-level `return` can be affected, and for them the change is
+one-directional: what the old emitter refused (it had a `T | None` in hand —
+"internal error: cannot access field of P | None") compiles now. Pinned by
+`a_try_whose_body_can_complete_is_not_an_exit` and the two `try`-arm cases
+of `ref_bindings_must_be_definitely_bound`.
+
 ### Nullable returns and narrowed struct fields
 
 Two conformance bugs in the `T | None` carrier path, both surfaced by the new

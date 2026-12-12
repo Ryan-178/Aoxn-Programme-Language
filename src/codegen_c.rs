@@ -174,6 +174,8 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
             }
             Expr::Unary { expr, .. } => walk_expr(expr, raised, calls),
             Expr::Cast { expr, .. } => walk_expr(expr, raised, calls),
+            // `ref a[i()]`: the path to the object is an expression too
+            Expr::RefOf { expr, .. } => walk_expr(expr, raised, calls),
             Expr::Index { arr, idx, .. } => {
                 walk_expr(arr, raised, calls);
                 walk_expr(idx, raised, calls);
@@ -264,7 +266,7 @@ fn visit_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
                 visit_expr(&a.value, f);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => visit_expr(expr, f),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => visit_expr(expr, f),
         Expr::Binary { lhs, rhs, .. } => {
             visit_expr(lhs, f);
             visit_expr(rhs, f);
@@ -364,7 +366,7 @@ fn collect_free(e: &Expr, bound: &mut Vec<String>, locals: &Locals, out: &mut BT
                 collect_free(&a.value, bound, locals, out);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => collect_free(expr, bound, locals, out),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => collect_free(expr, bound, locals, out),
         Expr::Binary { lhs, rhs, .. } => {
             collect_free(lhs, bound, locals, out);
             collect_free(rhs, bound, locals, out);
@@ -760,6 +762,11 @@ impl<'a> GenC<'a> {
             Type::None => "z".to_string(),
             Type::Opt(inner) => format!("o{}", Self::type_token(inner)),
             Type::Dict(inner) => format!("d{}", Self::type_token(inner)),
+            // `r` + the token of the object type (unreleased, A1). No C type
+            // is named after it — a reference is spelled `T*` inline — but
+            // the token must exist and must not collide with the others, so
+            // a `ref` inside a generic instance key stays distinct.
+            Type::Ref(inner) => format!("r{}", Self::type_token(inner)),
             Type::Struct(n) => n.clone(),
             // a tuple typedef is named after its element types, so two
             // structurally equal tuples share one C type
@@ -843,6 +850,16 @@ impl<'a> GenC<'a> {
                 format!("struct {name}*")
             }
             Type::Struct(n) => format!("struct {}", self.c_ident(n)),
+            // a reference is the C pointer to the object's representation
+            // (unreleased, A1): `struct Point*`, `long long*`, `char**` for a
+            // `ref string` (the slot that holds the `char*`), the array /
+            // tuple typedefs' pointers. The checker keeps `ref` off every
+            // type whose C spelling is not a plain declarator (`fn(..)`), so
+            // appending `*` is always well formed.
+            Type::Ref(inner) => {
+                let base = self.c_type(inner);
+                format!("{base}*")
+            }
             Type::Tuple(elems) => {
                 // the C type is a typedef'd anonymous struct, so assignment,
                 // parameters and returns copy by value like any struct
@@ -1578,10 +1595,19 @@ impl<'a> GenC<'a> {
     }
 
     /// the codegen mirror of the checker's `block_returns_all`: did every path
-/// through this block leave it? (Only `return` matters for the nullable
-/// narrowing's exit rule; `raise` joins later, in v0.40.0's exception work.)
+/// through this block leave it? It IS the checker's function, not a second
+/// copy. The latch in the `Stmt::If` arm decides which narrowed type the code
+/// after an `if` reads, and the checker types that same code with its own
+/// verdict — so the two may never disagree. This copy used to count a
+/// top-level `return` only ("`raise` joins later"), and an arm that left by
+/// `raise`, by a nested `if` or by a `try` read as falling through: the
+/// checker accepted `p.x` on the narrowed type and the emitter then had a
+/// `P | None` in hand ("internal error: field access on P | None in type
+/// hint", or a struct in arithmetic for clang to reject). Mirrored by
+/// `c_block_returns_all` in `selfhost/codegen.ax`, which now calls the
+/// self-hosted checker's `block_returns_all` the same way.
 fn block_returns_all(block: &Block) -> bool {
-    block.stmts.iter().any(|s| matches!(s, Stmt::Return { .. }))
+    crate::typecheck::block_returns_all(block)
 }
 
 /// the codegen mirror of the checker's `narrow_target`: does this
@@ -1668,7 +1694,7 @@ fn block_returns_all(block: &Block) -> bool {
                 args.iter().any(|a| self.expr_may_raise(&a.value))
             }
             Expr::Binary { lhs, rhs, .. } => self.expr_may_raise(lhs) || self.expr_may_raise(rhs),
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => self.expr_may_raise(expr),
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => self.expr_may_raise(expr),
             Expr::Index { arr, idx, .. } => self.expr_may_raise(arr) || self.expr_may_raise(idx),
             Expr::Slice { base, from, to, .. } => {
                 self.expr_may_raise(base)
@@ -1901,21 +1927,56 @@ fn block_returns_all(block: &Block) -> bool {
     fn emit_stmt_inner(&mut self, stmt: &Stmt, indent: usize) -> Result<(), String> {
         match stmt {
             Stmt::Let { name, ty, expr, .. } => {
+                // `r = ref p` (unreleased, language-gaps A1): bind or re-bind
+                // a REFERENCE. The right side is an address, not a value, so
+                // the pointer slot itself is assigned; the object it names
+                // lives in this frame or in one that outlives it (the checker
+                // allows no other source), which is why nothing here needs a
+                // lifetime.
+                if let Expr::RefOf { expr: target, .. } = expr {
+                    let rt = match self.locals.get(name).cloned() {
+                        Some(t) => t,
+                        None => match ty.clone() {
+                            Some(t) => t,
+                            None => self.hint(expr)?,
+                        },
+                    };
+                    let (text, _) = self.emit_ref_text(target)?;
+                    self.declare(name, &rt);
+                    self.line(indent, &format!("{} = {text};", self.c_ident(name)));
+                    return Ok(());
+                }
                 // the binding type comes from a prior binding, else the
                 // annotation, else the initializer itself. `hint` is asked
                 // for LAZILY: an empty dict literal (`d: dict[int] = {}`) has
                 // no entry to infer from and errors inside `hint`, yet the
                 // annotation already answers the question.
-                let bind_ty = match self.locals.get(name) {
-                    Some(t) => t.clone(),
+                //
+                // `slot` is where the value goes: the variable itself, or —
+                // for a reference variable — the object it names (`p = e`
+                // writes THROUGH `p`; re-binding it needs `ref` on the right).
+                let (bind_ty, slot) = match self.locals.get(name).cloned() {
+                    Some(Type::Ref(inner)) => (*inner, format!("(*{})", self.c_ident(name))),
+                    Some(t) => (t, self.c_ident(name)),
                     None => match ty.clone() {
-                        Some(t) => t,
-                        None => self.hint(expr)?,
+                        // the checker rejects `r: ref T = <value>`: a pointer
+                        // cannot start life by storing a value through itself
+                        Some(Type::Ref(_)) => {
+                            return Err(format!(
+                                "internal error: reference binding '{name}' initialized with a value at line {}",
+                                expr.pos().line
+                            ));
+                        }
+                        Some(t) => (t, self.c_ident(name)),
+                        None => {
+                            let t = self.hint(expr)?;
+                            (t, self.c_ident(name))
+                        }
                     },
                 };
                 self.declare(name, &bind_ty);
                 if let Expr::DictLit { entries, .. } = expr {
-                    self.emit_dict_literal_into(entries, &bind_ty, &self.c_ident(name), indent)?;
+                    self.emit_dict_literal_into(entries, &bind_ty, &slot, indent)?;
                     // the view update below still applies to the binding
                     if self.narrowed.contains_key(name) {
                         self.narrowed.remove(name);
@@ -1924,7 +1985,7 @@ fn block_returns_all(block: &Block) -> bool {
                 }
                 let (rhs, t) = self.emit_coerced_expr(expr, &bind_ty)?;
                 debug_assert_eq!(t, bind_ty, "let binding type drift");
-                self.line(indent, &format!("{} = {rhs};", self.c_ident(name)));
+                self.line(indent, &format!("{slot} = {rhs};"));
                 // re-narrow the view after a (re-)binding (mirror of the
                 // checker): `b = None` is a Let, and the branch now sees None
                 if self.narrowed.contains_key(name) {
@@ -2299,6 +2360,15 @@ fn block_returns_all(block: &Block) -> bool {
                     .cloned()
                     .ok_or_else(|| format!("internal error: unknown variable '{name}' at codegen"))?;
                 let n = self.c_ident(name);
+                // a reference variable's OBJECT is the lvalue (unreleased,
+                // A1): `p.x = 1` and `p = 1` both write the object `p` names,
+                // so the path starts at `(*p)`. The pointer itself is never
+                // written through this route; `p = ref q` is handled in the
+                // Let arm.
+                if let Type::Ref(inner) = t {
+                    self.out.push_str(&format!("(*{n})"));
+                    return Ok((*inner).clone());
+                }
                 self.out.push_str(&n);
                 Ok(t)
             }
@@ -2457,6 +2527,14 @@ fn block_returns_all(block: &Block) -> bool {
                 Ok(Type::Str)
             }
             Expr::Var { name, .. } => match self.locals.get(name).cloned() {
+                // a reference variable READS the object it names (unreleased,
+                // A1): every value position sees `(*p)` typed `T`, so no
+                // other arm needs to know a reference exists
+                Some(Type::Ref(inner)) => {
+                    let n = self.c_ident(name);
+                    self.out.push_str(&format!("(*{n})"));
+                    Ok((*inner).clone())
+                }
                 Some(t) => {
                     // narrowed by `is None` (v0.40.0): the read yields the
                     // inner value (or the absence), never the tagged struct.
@@ -2725,7 +2803,32 @@ fn block_returns_all(block: &Block) -> bool {
                 }
             },
             Expr::Binary { op, lhs, rhs, .. } => self.emit_binary(*op, lhs, rhs),
+            // `ref e` is not a value expression (unreleased, A1). The checker
+            // admits it only as a `ref` argument (emitted by `emit_call`) and
+            // as the right side of a reference binding (`Stmt::Let`), and
+            // both read the target through `emit_ref_text`.
+            Expr::RefOf { pos, .. } => Err(format!(
+                "internal error: `ref` expression in value position at line {}",
+                pos.line
+            )),
         }
+    }
+
+    /// The ADDRESS of the object `target` names, as C text (unreleased,
+    /// language-gaps A1) — the operand of a `ref` argument and of a reference
+    /// binding. A reference variable forwards its own pointer (`ref p` is
+    /// the object `p` names, not the slot holding `p`); every other target is
+    /// an lvalue path, whose text is the C lvalue, and `&` of that is its
+    /// address (`&(*p).data[i]` through a reference, `&s.field` from a plain
+    /// variable). The checker has already proved the path is addressable.
+    fn emit_ref_text(&mut self, target: &Expr) -> Result<(String, Type), String> {
+        if let Expr::Var { name, .. } = target {
+            if let Some(Type::Ref(inner)) = self.locals.get(name).cloned() {
+                return Ok((self.c_ident(name), Type::Ref(inner)));
+            }
+        }
+        let (text, t) = self.emit_lvalue_text(target)?;
+        Ok((format!("&{text}"), Type::Ref(Box::new(t))))
     }
 
     /// borrow the field expressions (never clone: expression text is emitted
@@ -3241,6 +3344,22 @@ fn block_returns_all(block: &Block) -> bool {
                 None
             };
             match want {
+                // a `ref` parameter receives the ADDRESS of its argument
+                // (unreleased, A1). The checker admits only a `ref e`
+                // argument here and only for a `ref` parameter, so the two
+                // spellings cannot be swapped by mistake.
+                Some(Type::Ref(_)) => {
+                    let Expr::RefOf { expr: target, .. } = &a.value else {
+                        return Err(format!(
+                            "internal error: reference parameter {} of '{}' called without a `ref` argument at line {}",
+                            i + 1,
+                            name,
+                            pos.line
+                        ));
+                    };
+                    let (text, _) = self.emit_ref_text(target)?;
+                    self.out.push_str(&text);
+                }
                 Some(w) => {
                     self.emit_coerced(&a.value, &w)?;
                 }
@@ -3515,6 +3634,9 @@ if matches!(op, Is | IsNot) {
             Expr::Bool(..) => Ok(Type::Bool),
             Expr::Str(..) => Ok(Type::Str),
             Expr::Var { name, .. } => match self.locals.get(name).cloned() {
+                // a reference variable used as a value IS the object it names
+                // (unreleased, A1): its value type is the referenced type
+                Some(Type::Ref(inner)) => Ok((*inner).clone()),
                 Some(t) => {
                     // a narrowed read is the inner type (v0.40.0)
                     match self.narrowed.get(name) {
@@ -3530,6 +3652,16 @@ if matches!(op, Is | IsNot) {
                     None => Err(format!("internal error: unknown variable '{name}' in type hint")),
                 },
             },
+            // `ref e` has the reference type of the object `e` names
+            // (unreleased, A1); the checker has already proved `e` is one
+            Expr::RefOf { expr, .. } => {
+                if let Expr::Var { name, .. } = expr.as_ref() {
+                    if let Some(Type::Ref(inner)) = self.locals.get(name) {
+                        return Ok(Type::Ref(inner.clone()));
+                    }
+                }
+                Ok(Type::Ref(Box::new(self.hint(expr)?)))
+            }
             Expr::NoneLit(_) => Ok(Type::None),
             Expr::DictLit { entries, .. } => match entries.first() {
                 Some((_, v)) => {

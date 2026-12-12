@@ -729,7 +729,64 @@ def parse_struct(p: PState) -> PState:
 # ---- types ----
 # N for a generic length is encoded as ival -1
 
+# `ref` — references (unreleased, language-gaps A1) — is Rust-compiler-only,
+# like tuples and comprehensions. Those two are refused by construction (the
+# stage-2 grammar has no `(a, b)` display and no `for` inside a display), but
+# `ref` is IDENTIFIER-LED like `dict`/`fn`/`as`: left to the generic errors,
+# `r = ref x` parses as `r = ref` plus a stray expression `x`, and in a
+# program that also declares a variable named `ref` that is a DIFFERENT
+# program — a silent divergence, which is the one thing stage-2 must never
+# do. So the operator shape is refused BY NAME, with the same one-token
+# lookahead the Rust parser uses to tell it from a variable of that name:
+# `ref = 3`, `ref(i)`, `ref[0]`, `ref.f`, `ref as int` and `ref is None`
+# still read a variable called `ref`.
+
+def REF_UNSUPPORTED() -> string:
+    return "references (`ref`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
+
+# the sval of the token after the current one, clamped like pk2
+def pk2_sval(p: PState) -> string:
+    n = p.idx + 1
+    if n > p.st.kinds.len - 1:
+        n = p.st.kinds.len - 1
+    return tk_sval(p.st, n)
+
+# is the current token the `ref` of a `ref T` type?
+def is_ref_type(p: PState) -> int:
+    if pk(p) != TK_IDENT():
+        return 0
+    if tk_sval(p.st, p.idx) != "ref":
+        return 0
+    k2 = pk2(p)
+    if k2 == TK_TYINT() or k2 == TK_TYFLOAT() or k2 == TK_TYBOOL() or k2 == TK_TYSTRING() or k2 == TK_TYVOID():
+        return 1
+    if k2 == TK_NONE() or k2 == TK_IDENT() or k2 == TK_LBRACKET() or k2 == TK_LPAREN():
+        return 1
+    return 0
+
+# is the current token the prefix `ref` of a `ref x` expression?
+def is_ref_operator(p: PState) -> int:
+    if pk(p) != TK_IDENT():
+        return 0
+    if tk_sval(p.st, p.idx) != "ref":
+        return 0
+    k2 = pk2(p)
+    if k2 == TK_IDENT():
+        # `as` / `is` are identifier-led operators, so `ref as int` and
+        # `ref is None` name a variable
+        s2 = pk2_sval(p)
+        if s2 == "as" or s2 == "is":
+            return 0
+        return 1
+    if k2 == TK_INT() or k2 == TK_FLOAT() or k2 == TK_STR() or k2 == TK_FSTR():
+        return 1
+    if k2 == TK_TRUE() or k2 == TK_FALSE() or k2 == TK_NONE() or k2 == TK_LBRACE():
+        return 1
+    return 0
+
 def parse_ty(p: PState) -> PState:
+    if is_ref_type(p) == 1:
+        return perr(p, REF_UNSUPPORTED())
     k = pk(p)
     base = -1
     if k == TK_IDENT() and tk_sval(p.st, p.idx) == "dict" and pk2(p) == TK_LBRACKET():
@@ -1470,6 +1527,9 @@ def parse_mul(p: PState) -> PState:
     return p
 
 def parse_unary(p: PState) -> PState:
+    # `ref x` in expression position: refused by name (see is_ref_type)
+    if is_ref_operator(p) == 1:
+        return perr(p, REF_UNSUPPORTED())
     k = pk(p)
     if k == TK_MINUS():
         p = pbump(p)

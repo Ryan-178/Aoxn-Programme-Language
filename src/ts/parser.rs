@@ -1530,6 +1530,9 @@ impl Parser {
             Expr::Var { name, .. } => self.vars.get(name).cloned(),
             Expr::Cast { to, .. } => Some(to.clone()),
             Expr::SizeOf { .. } => Some(Type::Int),
+            // never produced by the TS front end (a reference is Aoxn-only,
+            // language-gaps A1); the arm exists so the match stays total
+            Expr::RefOf { .. } => None,
             Expr::Unary { op, expr, .. } => match op {
                 UnOp::Not => Some(Type::Bool),
                 // TypeScript's `~` is a bitwise NOT over `number`, which is
@@ -1786,6 +1789,8 @@ fn fill_expr(e: &mut Expr, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: &
             fill_expr(rhs, opts, totals);
         }
         Expr::Cast { expr, .. } => fill_expr(expr, opts, totals),
+        // never produced by the TS front end (language-gaps A1)
+        Expr::RefOf { expr, .. } => fill_expr(expr, opts, totals),
         Expr::SizeOf { .. } => {}
         Expr::Index { arr, idx, .. } => {
             fill_expr(arr, opts, totals);

@@ -29,6 +29,14 @@ pub enum Type {
     /// `fn(int, string) -> int` in diagnostics — the surface grammar has no
     /// `fn` type annotation yet, so the type is inferred, never spelled.
     FnPtr { ret: Box<Type>, params: Vec<Type> },
+    /// `ref T` (unreleased, language-gaps A1) — a NON-ESCAPING reference to
+    /// one live `T`. It may only be a parameter type or a local binding, so
+    /// every reference points into the frame that holds it or into an outer
+    /// one — which is what makes it safe without a borrow checker. In a value
+    /// position a `ref T` variable READS AND WRITES the object it names; the
+    /// reference itself is only visible where `ref e` is spelled. The C
+    /// representation is `T*`.
+    Ref(Box<Type>),
 }
 
 impl std::fmt::Display for Type {
@@ -65,6 +73,7 @@ impl std::fmt::Display for Type {
                 }
                 write!(f, ") -> {ret}")
             }
+            Type::Ref(inner) => write!(f, "ref {inner}"),
         }
     }
 }
@@ -392,6 +401,14 @@ pub enum Expr {
         cond: Option<Box<Expr>>,
         pos: Pos,
     },
+    /// `ref x` (unreleased, language-gaps A1) — the address of a live
+    /// lvalue, typed `ref T`. It has exactly two legal positions: a `ref`
+    /// parameter's argument (`bump(ref p)`) and the right side of a
+    /// reference binding (`r = ref p`). Anywhere else it is a type error,
+    /// which is the whole escape plan: a reference cannot be returned,
+    /// stored in a field or an array, put in a dict or handed to a function
+    /// pointer, so it never outlives the object it names.
+    RefOf { expr: Box<Expr>, pos: Pos },
 }
 
 impl Expr {
@@ -414,7 +431,8 @@ impl Expr {
             | Expr::Cast { pos, .. }
             | Expr::SizeOf { pos, .. }
             | Expr::TupleLit { pos, .. }
-            | Expr::Comp { pos, .. } => *pos,
+            | Expr::Comp { pos, .. }
+            | Expr::RefOf { pos, .. } => *pos,
         }
     }
 

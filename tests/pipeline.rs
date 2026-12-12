@@ -5940,3 +5940,848 @@ fn comprehension_c_text_is_stable_across_processes() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---- references: `ref` parameters and bindings (unreleased, language-gaps A1) ----
+
+/// A `ref` parameter names the CALLER's object: a write through it is a write
+/// to the variable, field or element the call spelled, with no copy on the
+/// way in. That makes it the one place in the language where "the same object
+/// seen from two places" is not a heap handle — and the plain-struct
+/// parameter right beside it still copies.
+#[test]
+fn ref_parameters_write_through_to_the_caller() {
+    let out = build_and_run(
+        r#"
+        struct Point:
+            x: int
+            y: int
+
+        struct Box:
+            pos: Point
+            hits: [int; 3]
+
+        def bump(n: ref int):
+            n = n + 1
+
+        def move(p: ref Point, dx: int, dy: int):
+            p.x = p.x + dx
+            p.y += dy
+
+        def poke(b: ref Box, i: int):
+            b.pos.x = 99
+            b.hits[i] = 7
+            move(ref b.pos, 1, 2)
+
+        def swap[T](a: ref T, b: ref T):
+            t = a
+            a = b
+            b = t
+
+        def fill(s: ref string):
+            s = "filled"
+
+        def relay(n: ref int):
+            bump(ref n)
+
+        def by_value(p: Point):
+            p.x = -1
+
+        def main() -> int:
+            n = 0
+            bump(ref n)
+            bump(ref n)
+            print("n", n)
+            p = Point(x=1, y=2)
+            move(ref p, 10, 20)
+            print("p", p.x, p.y)
+            b = Box(pos=Point(x=0, y=0), hits=[0, 0, 0])
+            poke(ref b, 1)
+            print("b", b.pos.x, b.pos.y, b.hits[0], b.hits[1], b.hits[2])
+            a = 3
+            c = 4
+            swap(ref a, ref c)
+            print("swap", a, c)
+            p1 = Point(x=5, y=6)
+            p2 = Point(x=7, y=8)
+            swap(ref p1, ref p2)
+            print("swap", p1.x, p1.y, p2.x, p2.y)
+            s = ""
+            fill(ref s)
+            print("s", s)
+            relay(ref n)
+            print("relay", n)
+            xs = [1, 2, 3]
+            swap(ref xs[0], ref xs[2])
+            print("swap", xs[0], xs[1], xs[2])
+            copy = p
+            copy.x = 1234
+            by_value(p)
+            print("copy", copy.x, p.x)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "n 2\np 11 22\nb 100 2 0 7 0\nswap 4 3\nswap 7 8 5 6\ns filled\nrelay 3\nswap 3 2 1\ncopy 1234 11\n"
+    );
+}
+
+/// `r = ref x` binds a local REFERENCE and `r = e` then writes THROUGH it: the
+/// right side alone tells the two apart (a value assigns to the object, `ref`
+/// re-points the binding). Two references to one object see each other's
+/// writes (`other = 7` lands in `n`, which `r` reads). Re-pointing a
+/// reference PARAMETER inside the callee moves only the callee's own pointer —
+/// the caller's object is untouched.
+#[test]
+fn ref_bindings_alias_re_bind_and_forward() {
+    let out = build_and_run(
+        r#"
+        struct Point:
+            x: int
+            y: int
+
+        def bump(n: ref int):
+            n = n + 1
+
+        def rebind_inside(n: ref int):
+            m = 100
+            n = ref m
+            n = n + 1
+
+        def main() -> int:
+            n = 0
+            r = ref n
+            r = 100
+            print(n)
+            other = ref n
+            other = 7
+            print(r, n)
+            m = 5
+            r = ref m
+            r = 42
+            print(n, m)
+            q = Point(x=1, y=1)
+            rq = ref q
+            rq.x = 8
+            rq.y += 2
+            print(q.x, q.y)
+            bump(ref r)
+            print(m)
+            a = [1, 2]
+            ra = ref a[1]
+            ra = 9
+            print(a[0], a[1])
+            x = 1
+            rebind_inside(ref x)
+            print(x)
+            return 0
+        "#,
+    );
+    assert_eq!(out, "100\n7 7\n7 42\n8 3\n43\n1 9\n1\n");
+}
+
+/// The shape language-gaps A1 names as the gap's own crash. A function that
+/// pushes onto a `Vec` AND recurses could not hand the live handle back, so
+/// the v0.39.2 cycle detector threaded its path by value and dangled
+/// (0xC0000374). With `ref Vec` the callee writes the caller's handle slot
+/// (`v = vec_push(v, i)` re-points the caller's `v`) and returns a scalar.
+#[test]
+fn ref_vec_push_and_recurse_returns_a_scalar() {
+    let out = build_and_run_with_stdlib(
+        r#"
+        def leaf_count(v: ref Vec, i: int) -> int:
+            v = vec_push(v, i)
+            if i == 0:
+                return 1
+            return 1 + leaf_count(ref v, i - 1)
+
+        def total(v: ref Vec) -> int:
+            t = 0
+            for i in range(vec_len(v)):
+                t = t + vec_get(v, i)
+            return t
+
+        def main() -> int:
+            v = vec_new()
+            n = leaf_count(ref v, 3)
+            print(n, vec_len(v), total(ref v))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "4 4 6\n");
+}
+
+/// A `ref T` variable reads as `T` everywhere — operators, indexing, a
+/// `for` loop's source, a comprehension body — so no other construct needs a
+/// reference form, and an index through one writes the object. The generic
+/// `ref [T; N]` instantiates per element type AND length, and the path a
+/// `ref` names is evaluated once, at the call.
+#[test]
+fn ref_reads_are_reads_of_the_object() {
+    let out = build_and_run(
+        r#"
+        def first_ref[T, N](a: ref [T; N]) -> T:
+            return a[0]
+
+        def noisy(i: int) -> int:
+            print("index evaluated once")
+            return i
+
+        def bump(n: ref int):
+            n = n + 1
+
+        def main() -> int:
+            xs = [10, 20, 30]
+            ys = [1.5, 2.5]
+            print(first_ref(ref xs), first_ref(ref ys), sizeof(ref int))
+            t = (1, 2)
+            r = ref t
+            print(r[0], r[1])
+            arr = [1, 2, 3]
+            bump(ref xs[noisy(0)])
+            print(xs[0], xs[1], xs[2])
+            q = 5
+            rq = ref q
+            doubled = [rq * 2 for x in arr]
+            print(doubled[0], doubled[1], doubled[2], q)
+            w = 0
+            rw = ref w
+            rw = 7
+            print(w)
+            nums = [1, 2, 3]
+            rnums = ref nums
+            total = 0
+            for x in rnums:
+                total = total + x
+            rnums[1] = 20
+            print(total, nums[1])
+            return 0
+        "#,
+    );
+    assert_eq!(out, "10 1.500000 8\n1 2\nindex evaluated once\n11 20 30\n10 10 10 5\n7\n6 20\n");
+}
+
+/// W001 counts a write THROUGH a reference as a use — a reference that is
+/// only ever assigned through is doing its job — while a reference binding
+/// that is never touched again is still a leftover.
+#[test]
+fn ref_write_through_counts_as_a_use_for_the_unused_lint() {
+    let compile = |src: &str| {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst) + std::process::id() as usize;
+        let dir = std::env::temp_dir().join("Aoxn-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe: PathBuf = dir.join(format!("t{id}{EXE}"));
+        let _ = aoxn::take_warnings(); // start clean on this thread
+        let src = dedent(src);
+        build_exe(&src, &exe, true).expect("compiles");
+        let _ = std::fs::remove_file(&exe);
+        aoxn::take_warnings()
+    };
+
+    let warnings = compile(
+        r#"
+        def main() -> int:
+            w = 0
+            rw = ref w
+            rw = 7
+            print(w)
+            return 0
+        "#,
+    );
+    assert!(warnings.is_empty(), "a write through a reference is a use: {warnings:?}");
+
+    let warnings = compile(
+        r#"
+        def main() -> int:
+            w = 0
+            rw = ref w
+            print(w)
+            return 0
+        "#,
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, Some("W001"));
+    assert!(warnings[0].message.contains("'rw'"), "{}", warnings[0].message);
+}
+
+/// The word is required at BOTH ends. A `ref` parameter called with a plain
+/// value, or a value parameter handed `ref x`, is an error — otherwise
+/// `bump(p)` would silently write through to the caller's object, and a call
+/// that can modify its argument would not say so where the reader looks.
+#[test]
+fn ref_needs_the_word_at_both_ends() {
+    let cases = [
+        (
+            "def bump(n: ref int):\n    n = n + 1\n\ndef main() -> int:\n    x = 1\n    bump(x)\n    return 0\n",
+            "argument 1 of 'bump' is a reference parameter (`ref int`): pass `ref <variable>`",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef bump(n: ref int):\n    n = n + 1\n\ndef main() -> int:\n    p = P(x=1)\n    bump(p.x)\n    return 0\n",
+            "argument 1 of 'bump' is a reference parameter (`ref int`): pass `ref <variable>`",
+        ),
+        (
+            "def ident(x: int) -> int:\n    return x\n\ndef main() -> int:\n    x = 1\n    y = ident(ref x)\n    return 0\n",
+            "argument 1 of 'ident' takes a value, not a reference: remove the `ref`",
+        ),
+        (
+            "def ident[T](x: T) -> T:\n    return x\n\ndef main() -> int:\n    x = 1\n    y = ident(ref x)\n    return 0\n",
+            "argument 1 of 'ident' takes a value, not a reference: remove the `ref`",
+        ),
+        (
+            "def swap[T](a: ref T, b: ref T):\n    t = a\n    a = b\n    b = t\n\ndef main() -> int:\n    x = 1\n    y = 2\n    swap(ref x, y)\n    return 0\n",
+            "argument 2 of 'swap' is a reference parameter (`ref T`)",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+/// A reference never outlives the object it names, and the checker holds that
+/// line everywhere a reference could be STORED or could LEAVE: a return
+/// value, a struct field, an array / dict / tuple element, an `extern def`, a
+/// function-pointer value, a cast, `addr_of` — and in every value position
+/// inside an expression. Each is a named type error, so nothing here reaches
+/// codegen, let alone clang.
+#[test]
+fn ref_never_escapes() {
+    const NOT_STORED: &str = "a `ref` can only be the whole type of a parameter or of a binding (`ref T`); it is never stored inside another type";
+    const NOT_A_VALUE: &str = "`ref x` is only valid as the argument of a `ref` parameter";
+    let cases: &[(&str, &str)] = &[
+        // --- leaving ---
+        (
+            "def f(n: int) -> ref int:\n    return 0\n\ndef main() -> int:\n    return 0\n",
+            "function 'f' cannot return a reference",
+        ),
+        (
+            "def f[T](x: T) -> ref T:\n    return x\n\ndef main() -> int:\n    return 0\n",
+            "function 'f' cannot return a reference",
+        ),
+        (
+            "extern def poke(n: ref int)\n\ndef main() -> int:\n    return 0\n",
+            "extern function 'poke' cannot take a reference parameter",
+        ),
+        (
+            "def bump(n: ref int):\n    n = n + 1\n\ndef main() -> int:\n    cb = bump\n    return 0\n",
+            "function 'bump' takes a reference parameter, so it cannot be used as a value",
+        ),
+        // --- stored ---
+        (
+            "struct S:\n    r: ref int\n\ndef main() -> int:\n    return 0\n",
+            "field 'r' cannot hold a reference",
+        ),
+        (
+            "struct S:\n    a: [ref int; 2]\n\ndef main() -> int:\n    return 0\n",
+            NOT_STORED,
+        ),
+        ("def f(xs: [ref int; 2]):\n    pass\n\ndef main() -> int:\n    return 0\n", NOT_STORED),
+        ("def f(d: dict[ref int]):\n    pass\n\ndef main() -> int:\n    return 0\n", NOT_STORED),
+        ("def f(t: (int, ref int)):\n    pass\n\ndef main() -> int:\n    return 0\n", NOT_STORED),
+        (
+            "def main() -> int:\n    a: [ref int; 2] = [1, 2]\n    return 0\n",
+            NOT_STORED,
+        ),
+        // `{}` takes its value type from the annotation alone, so this is the
+        // one stored position an initializer would never disagree with
+        (
+            "def main() -> int:\n    d: dict[ref int] = {}\n    return 0\n",
+            NOT_STORED,
+        ),
+        (
+            "def main() -> int:\n    t: (int, ref int) = (1, 2)\n    return 0\n",
+            NOT_STORED,
+        ),
+        // --- not a value ---
+        ("def main() -> int:\n    x = 1\n    print(ref x)\n    return 0\n", NOT_A_VALUE),
+        ("def main() -> int:\n    x = 1\n    y = ref x + 1\n    return 0\n", NOT_A_VALUE),
+        ("def main() -> int:\n    x = 1\n    a = [ref x, 2]\n    return 0\n", NOT_A_VALUE),
+        (
+            "struct P:\n    x: int\n\ndef main() -> int:\n    a = 1\n    p = P(x=ref a)\n    return 0\n",
+            NOT_A_VALUE,
+        ),
+        (
+            "def twice(x: int) -> int:\n    return x + x\n\ndef main() -> int:\n    cb = twice\n    x = 1\n    y = cb(ref x)\n    return 0\n",
+            NOT_A_VALUE,
+        ),
+        (
+            "def main() -> int:\n    x = 1\n    y = x as ref int\n    return 0\n",
+            "`ref` cannot be a cast target",
+        ),
+        // --- no object to name ---
+        ("def main() -> int:\n    r = ref 5\n    return 0\n", "a temporary value has no address"),
+        (
+            "def f() -> int:\n    return 1\n\ndef main() -> int:\n    r = ref f()\n    return 0\n",
+            "a temporary value has no address",
+        ),
+        (
+            "def main() -> int:\n    r = ref nothing\n    return 0\n",
+            "'nothing' is not a variable",
+        ),
+        (
+            "def main() -> int:\n    v: int | None = 5\n    if v is not None:\n        r = ref v\n        print(r)\n    return 0\n",
+            "cannot take a reference to 'v'",
+        ),
+        (
+            "def main() -> int:\n    d: dict[int] = {\"a\": 1}\n    r = ref d\n    return 0\n",
+            "a dict is already a shared handle",
+        ),
+        (
+            "def twice(x: int) -> int:\n    return x + x\n\ndef main() -> int:\n    cb = twice\n    r = ref cb\n    return 0\n",
+            "a function pointer is a plain value",
+        ),
+        // a reference variable IS an address: hand it on, do not take it
+        (
+            "def main() -> int:\n    x = 1\n    r = ref x\n    p = addr_of(r)\n    return 0\n",
+            "'r' is already a reference",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+/// A reference binding is declared by binding it (`r = ref x`), never by
+/// annotating a value into it, and it keeps the type it was bound with: a
+/// value of another type cannot go through it and `ref` cannot re-point it
+/// across types.
+#[test]
+fn ref_bindings_keep_one_type() {
+    let cases = [
+        (
+            "def main() -> int:\n    x = 1\n    r: ref int = x\n    return 0\n",
+            "a reference binding is initialized with an object to name, not with a value: write 'r = ref <variable>'",
+        ),
+        (
+            "def main() -> int:\n    x = 1\n    r = ref x\n    r = \"text\"\n    return 0\n",
+            "cannot assign a value of type string through 'r: ref int'",
+        ),
+        (
+            "def main() -> int:\n    x = 1\n    s = \"a\"\n    r = ref x\n    r = ref s\n    return 0\n",
+            "cannot re-bind 'r' as ref string: it is already ref int",
+        ),
+        (
+            "def main() -> int:\n    x = 1\n    r = ref x\n    r: int = 2\n    return 0\n",
+            "cannot re-declare 'r' as int: it is already ref int",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+/// A reference binding must be DEFINITELY BOUND at every use. Bindings are
+/// function-scoped and nothing tracks initialisation, so the scope table
+/// alone would accept a reference declared inside an `if` and written through
+/// after it — an uninitialised pointer. The checker keeps the set of bound
+/// references through the function: both arms of an `if` are intersected (an
+/// arm that always exits contributes nothing, so the other arm's bindings are
+/// what survive), and a loop or `try` body keeps nothing it binds.
+#[test]
+fn ref_bindings_must_be_definitely_bound() {
+    let out = build_and_run(
+        r#"
+        def pick(c: bool) -> int:
+            x = 1
+            y = 2
+            if c:
+                r = ref x
+            else:
+                r = ref y
+            r = 50
+            return x + y
+
+        def late(c: bool) -> int:
+            x = 1
+            if c:
+                return 0
+            else:
+                r = ref x
+            r = 5
+            return x
+
+        def chain(k: int) -> int:
+            a = 1
+            b = 2
+            d = 4
+            if k == 1:
+                r = ref a
+            elif k == 2:
+                r = ref b
+            else:
+                r = ref d
+            r = r * 10
+            return a + b + d
+
+        def looped() -> int:
+            s = 0
+            i = 0
+            while i < 3:
+                t = ref s
+                t = t + i
+                i = i + 1
+            return s
+
+        # an arm that always leaves contributes nothing to the join: a `try`
+        # arm leaves only when its body cannot simply complete (it ends in a
+        # raise the handler catches, or in a return) AND its handler leaves
+        def arm_raises(c: bool) -> int:
+            x = 1
+            if c:
+                try:
+                    raise "stop"
+                except:
+                    return 0
+            else:
+                r = ref x
+            r = 9
+            return x
+
+        def arm_returns(c: bool) -> int:
+            x = 1
+            if c:
+                try:
+                    return 3
+                except:
+                    return 4
+            else:
+                r = ref x
+            r = 8
+            return x
+
+        def main() -> int:
+            print(pick(True), pick(False))
+            print(late(True), late(False))
+            print(chain(1), chain(2), chain(3))
+            print(looped())
+            print(arm_raises(True), arm_raises(False))
+            print(arm_returns(True), arm_returns(False))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "52 51\n0 5\n16 25 43\n3\n0 9\n3 8\n");
+
+    const UNBOUND: &str = "reference 'r' may be unbound here";
+    let cases = [
+        // declared in one branch, written through after it
+        (
+            "def main() -> int:\n    x = 1\n    c = True\n    if c:\n        r = ref x\n    r = 5\n    return 0\n",
+            UNBOUND,
+        ),
+        // ... or read after it
+        (
+            "def main() -> int:\n    x = 1\n    c = True\n    if c:\n        r = ref x\n    print(r)\n    return 0\n",
+            UNBOUND,
+        ),
+        // a binding made in the then-branch is not visible in the else-branch
+        (
+            "def main() -> int:\n    x = 1\n    c = True\n    if c:\n        r = ref x\n    else:\n        r = 5\n    return 0\n",
+            UNBOUND,
+        ),
+        // a loop body may run zero times
+        (
+            "def main() -> int:\n    x = 1\n    i = 0\n    while i < 3:\n        r = ref x\n        i = i + 1\n    r = 5\n    return 0\n",
+            UNBOUND,
+        ),
+        (
+            "def main() -> int:\n    x = 1\n    for i in range(0):\n        r = ref x\n    r = 5\n    return 0\n",
+            UNBOUND,
+        ),
+        // a try body may stop at any statement, and the handler may not run
+        (
+            "def main() -> int:\n    x = 1\n    try:\n        r = ref x\n    except:\n        pass\n    r = 5\n    return 0\n",
+            UNBOUND,
+        ),
+        (
+            "def main() -> int:\n    x = 1\n    try:\n        pass\n    except:\n        r = ref x\n    r = 5\n    return 0\n",
+            UNBOUND,
+        ),
+        // the same rule on the nullable-narrowing form of `if`
+        (
+            "def main() -> int:\n    x = 1\n    v: int | None = 5\n    if v is not None:\n        r = ref x\n    r = 5\n    return 0\n",
+            UNBOUND,
+        ),
+        // forwarding an unbound reference is a use too
+        (
+            "def bump(n: ref int):\n    n = n + 1\n\ndef main() -> int:\n    x = 1\n    c = True\n    if c:\n        r = ref x\n    bump(ref r)\n    return 0\n",
+            UNBOUND,
+        ),
+        // an arm holding `try: pass / except: return 0` does NOT always leave:
+        // the body completes and control joins with `r` never bound. The exit
+        // rule used to read it as "the handler decides" and accept this write
+        // through an uninitialised pointer
+        (
+            "def main() -> int:\n    x = 1\n    c = True\n    if c:\n        try:\n            pass\n        except:\n            return 0\n    else:\n        r = ref x\n    r = 7\n    return 0\n",
+            UNBOUND,
+        ),
+        (
+            "def main() -> int:\n    x = 1\n    c = True\n    if c:\n        try:\n            x = 2\n        except:\n            return 0\n    else:\n        r = ref x\n    print(r)\n    return 0\n",
+            UNBOUND,
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+/// One exit verdict serves three rules — all-paths-return, "no unreachable
+/// statements", and the nullable merge after an `if` — and a `try` whose BODY
+/// can simply complete is not an exit: control then continues after the
+/// `try`. The verdict used to be "the handler decides" alone, which read
+/// `try: pass / except: return 1` as leaving. That rejected a valid program
+/// as "unreachable", let a function fall off the end of a non-void body, and
+/// told the narrowing merge the arm had left — so the checker accepted
+/// `p.x` on a `P | None` that codegen then could not emit (an `internal`
+/// error, or a struct in arithmetic for clang to reject).
+#[test]
+fn a_try_whose_body_can_complete_is_not_an_exit() {
+    let out = build_and_run(
+        r#"
+        struct P:
+            x: int
+            y: int
+
+        def returns_in_both(p: P) -> int:
+            try:
+                return 1
+            except:
+                return 2
+
+        # the body ends in a raise the handler catches, and the handler leaves
+        def raises_into_handler(p: P) -> int:
+            try:
+                raise "stop"
+            except:
+                return 3
+
+        # the body completes: the `return 2` after the `try` IS reachable
+        def falls_through(p: P) -> int:
+            try:
+                pass
+            except:
+                return 1
+            return 2
+
+        # a `try` arm that always leaves makes what follows the else-path
+        def narrowed(p: P | None) -> int:
+            if p is None:
+                try:
+                    raise "none"
+                except:
+                    return 0
+            return p.x
+
+        def narrowed_by_return(p: P | None) -> int:
+            if p is None:
+                try:
+                    return 5
+                except:
+                    return 6
+            return p.x
+
+        # a raise inside an arm leaves it even when an outer try catches it
+        def caught_outside(p: P | None) -> int:
+            try:
+                if p is None:
+                    raise "none"
+                return p.x
+            except:
+                return -1
+
+        def main() -> int:
+            a = P(x=7, y=8)
+            print(returns_in_both(a), raises_into_handler(a), falls_through(a))
+            print(narrowed(None), narrowed(a))
+            print(narrowed_by_return(None), narrowed_by_return(a))
+            print(caught_outside(None), caught_outside(a))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "1 3 2\n0 7\n5 7\n-1 7\n");
+
+    // all-paths-return: the body completes, and the function ends without a value
+    let msg = expect_compile_error(
+        "def f() -> int:\n    try:\n        pass\n    except:\n        return 1\n\ndef main() -> int:\n    return 0\n",
+    );
+    assert!(
+        msg.contains("function 'f' returns int but does not return a value on all paths"),
+        "unexpected diagnostic: {msg}"
+    );
+    // ... nested one level deeper, with an `if` whose arms both end in a raise
+    let msg = expect_compile_error(
+        "def f(c: bool) -> int:\n    try:\n        if c:\n            raise \"a\"\n        else:\n            raise \"b\"\n    except:\n        pass\n\ndef main() -> int:\n    return 0\n",
+    );
+    assert!(
+        msg.contains("does not return a value on all paths"),
+        "unexpected diagnostic: {msg}"
+    );
+    // a handler that may fall through is not an exit either
+    let msg = expect_compile_error(
+        "def f() -> int:\n    try:\n        raise \"a\"\n    except:\n        pass\n\ndef main() -> int:\n    return 0\n",
+    );
+    assert!(
+        msg.contains("does not return a value on all paths"),
+        "unexpected diagnostic: {msg}"
+    );
+
+    // the narrowing merge: the arm does not leave, so `p` is `P | None` again
+    // -- a `type` error, never an `internal` one
+    let src = dedent(
+        r#"
+        struct P:
+            x: int
+            y: int
+
+        def f(p: P | None) -> int:
+            if p is None:
+                try:
+                    pass
+                except:
+                    return 0
+            return p.x
+
+        def main() -> int:
+            return 0
+        "#,
+    );
+    let id = COUNTER.fetch_add(1, Ordering::SeqCst) + std::process::id() as usize;
+    let dir = std::env::temp_dir().join("Aoxn-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe: PathBuf = dir.join(format!("t{id}{EXE}"));
+    let diags = build_exe(&src, &exe, true).expect_err("the arm does not leave: p is still nullable");
+    assert_eq!(diags[0].stage, "type", "unexpected stage: {diags:?}");
+    assert!(
+        diags[0].message.contains("type P | None has no field 'x'"),
+        "unexpected diagnostic: {diags:?}"
+    );
+}
+
+/// Types a reference cannot name are refused as declarations too, each with
+/// the reason: a nullable slot is a tagged carrier, a dict is already a
+/// handle, and a reference to a reference has nothing to be a shortcut for.
+#[test]
+fn ref_parameter_types_must_be_nameable() {
+    let cases = [
+        (
+            "def f(n: ref int | None):\n    pass\n\ndef main() -> int:\n    return 0\n",
+            "ref int | None is not a type",
+        ),
+        (
+            "def f(d: ref dict[int]):\n    pass\n\ndef main() -> int:\n    return 0\n",
+            "ref dict[int] is not a type: a dict is already a shared handle",
+        ),
+        (
+            "def f(cb: ref fn(int) -> int):\n    pass\n\ndef main() -> int:\n    return 0\n",
+            "ref fn(int) -> int is not a type: a function pointer is a plain value",
+        ),
+        (
+            "def f(n: ref ref int):\n    pass\n\ndef main() -> int:\n    return 0\n",
+            "ref ref int is not a type",
+        ),
+        (
+            "def f(n: ref void):\n    pass\n\ndef main() -> int:\n    return 0\n",
+            "ref void is not a type",
+        ),
+        (
+            "def f(n: ref Nope):\n    pass\n\ndef main() -> int:\n    return 0\n",
+            "unknown type 'Nope'",
+        ),
+        (
+            "def f(n: ref int = 5):\n    pass\n\ndef main() -> int:\n    return 0\n",
+            "parameter 'n' is a reference and cannot have a default value",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+/// `ref` is identifier-led, like `dict` / `fn` / `as`: it is the operator only
+/// where a variable cannot be followed by what comes next. A struct, a
+/// variable, an array and a parameter may all still be called `ref`, and
+/// `ref as int` / `ref is None` keep reading a variable.
+#[test]
+fn the_word_ref_stays_usable_as_a_name() {
+    let out = build_and_run(
+        r#"
+        struct ref:
+            v: int
+
+        def takes(ref: int) -> int:
+            return ref * 2
+
+        def var_named_ref() -> int:
+            ref = 3
+            ref += 1
+            n = ref as int
+            print(ref, n, ref * 2, -ref)
+            print(ref == 4, ref < 9 and ref > 1)
+            print(takes(ref))
+            return ref
+
+        def nullable_named_ref() -> int:
+            ref: int | None = None
+            if ref is None:
+                print("none")
+            return 0
+
+        def arr_named_ref() -> int:
+            ref = [1, 2, 3]
+            ref[1] = 9
+            print(ref[0], ref[1], ref[2], len(ref))
+            return 0
+
+        def struct_named_ref() -> int:
+            r: ref = ref(v=7)
+            print(r.v)
+            return 0
+
+        def main() -> int:
+            x = var_named_ref()
+            nullable_named_ref()
+            arr_named_ref()
+            struct_named_ref()
+            print(x)
+            return 0
+        "#,
+    );
+    assert_eq!(out, "4 4 8 -4\ntrue true\n8\nnone\n1 9 3 3\n7\n4\n");
+}
+
+/// The C is the obvious translation and nothing else: a `ref` parameter is a
+/// pointer, every use of a reference is `(*r)`, a `ref` argument is `&obj`,
+/// and a reference binding assigns the pointer. There is no runtime and no
+/// generated name of its own — nothing about a reference derives from a
+/// memory address, so the cross-process reproducibility pin above
+/// (`c_text_is_stable_across_processes`) needs no addition for it.
+#[test]
+fn ref_c_text_is_the_pointer_translation() {
+    let c = aoxn::compile_to_c(
+        "def bump(n: ref int):\n    n = n + 1\n\n\
+         def swap[T](a: ref T, b: ref T):\n    t = a\n    a = b\n    b = t\n\n\
+         def main() -> int:\n    x = 1\n    bump(ref x)\n    r = ref x\n    r = 5\n    \
+         p = 3\n    q = 4\n    swap(ref p, ref q)\n    print(x, p, q)\n    return 0\n",
+        true,
+    )
+    .expect("compiles");
+    // the parameter IS a pointer, and the body writes through it
+    assert!(c.contains("void bump(long long* n) {"), "{c}");
+    assert!(c.contains("(*n) = (((*n)) + (1LL));"), "{c}");
+    // the generic instance is per referenced type (`swap.i` -> swap_i)
+    assert!(c.contains("void swap_i(long long* a, long long* b) {"), "{c}");
+    assert!(c.contains("t = (*a);"), "{c}");
+    assert!(c.contains("(*a) = (*b);"), "{c}");
+    // a `ref` argument is the address of the lvalue it names
+    assert!(c.contains("bump(&x);"), "{c}");
+    assert!(c.contains("swap_i(&p, &q);"), "{c}");
+    // a reference binding assigns the POINTER; a value assignment goes through
+    assert!(c.contains("long long* r;"), "{c}");
+    assert!(c.contains("r = &x;"), "{c}");
+    assert!(c.contains("(*r) = 5LL;"), "{c}");
+    // no runtime of its own
+    assert!(!c.contains("ax_ref"), "{c}");
+}

@@ -79,6 +79,15 @@ pub struct Tc<'a> {
     local_decls: Vec<(String, usize, usize)>,
     /// locals READ somewhere in the function being checked (W001)
     local_reads: HashSet<String>,
+    /// reference bindings that are DEFINITELY BOUND at the statement being
+    /// checked (unreleased, language-gaps A1): every `ref` parameter plus
+    /// each `r = ref x` that every path to this point has executed.
+    /// Bindings are function-scoped and nothing else tracks initialisation,
+    /// so `scopes` alone would accept a reference declared inside an `if` and
+    /// written through after it — an uninitialised pointer. Branches are
+    /// checked on saved copies of this set and intersected afterwards; a
+    /// loop or `try` body keeps nothing it binds.
+    ref_bound: HashSet<String, FastBuild>,
 }
 
 pub struct CheckOutput {
@@ -153,6 +162,19 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
             if p.ty == Type::Void {
                 return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("parameter '{}' cannot have type void", p.name)));
             }
+            // A `ref` parameter is bound to the CALLER's object (unreleased,
+            // language-gaps A1). A default would have to be the address of
+            // some object, and there is none to name at a call that omits the
+            // argument — so there is no value a default could honestly have.
+            if matches!(p.ty, Type::Ref(_)) && p.default.is_some() {
+                return Err(Diag::at(
+                    "type",
+                    p.pos.file,
+                    p.pos.line,
+                    p.pos.col,
+                    format!("parameter '{}' is a reference and cannot have a default value: every call must name the object it refers to", p.name),
+                ));
+            }
             // v0.40.0: an `extern def` is a C declaration, and the surface has
             // no way to spell a C function-pointer parameter. Function
             // pointers live in Aoxn values; cross the FFI boundary through
@@ -165,6 +187,25 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                         p.pos.line,
                         p.pos.col,
                         format!("extern function '{}' cannot take a function-pointer parameter; pass its address as an int", f.name),
+                    ));
+                }
+                // A `ref` parameter is an Aoxn calling convention (unreleased,
+                // A1): the CALLER is forced to spell `ref x`. A C function
+                // has no such rule, and a C out-parameter has whatever width
+                // its declaration says (Aoxn `int` is 64 bits; most Win32 and
+                // CRT out-parameters are not), so `ref int` would be a
+                // promise about bytes the C side does not make. The existing
+                // crossing is the honest one: a raw address as an `int`.
+                if let Type::Ref(_) = p.ty {
+                    return Err(Diag::at(
+                        "type",
+                        p.pos.file,
+                        p.pos.line,
+                        p.pos.col,
+                        format!(
+                            "extern function '{}' cannot take a reference parameter: a C out-parameter has the width of its own declaration (Aoxn int is 64 bits) — pass a raw address as an int (addr_of(x)) and read it with load_i64",
+                            f.name
+                        ),
                     ));
                 }
                 // an extern is a C declaration, so there is no Aoxn call site
@@ -180,6 +221,15 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     ));
                 }
             }
+        }
+        if contains_ref(&f.ret) {
+            return Err(Diag::at(
+                "type",
+                f.pos.file,
+                f.pos.line,
+                f.pos.col,
+                format!("function '{}' cannot return a reference: a reference never outlives the object it names, so it cannot leave through a return value", f.name),
+            ));
         }
         resolve_ty(&f.ret, &structs).map_err(|m| Diag::at("type", f.pos.file, f.pos.line, f.pos.col, m))?;
         // Python's rule, enforced because the alternative is a hole: a
@@ -242,6 +292,15 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                 format!("a generic function cannot have a default parameter value (found '{}')", p.name),
             ));
         }
+        if contains_ref(&f.ret) {
+            return Err(Diag::at(
+                "type",
+                f.pos.file,
+                f.pos.line,
+                f.pos.col,
+                format!("function '{}' cannot return a reference: a reference never outlives the object it names, so it cannot leave through a return value", f.name),
+            ));
+        }
         if sigs.contains_key(&f.name) || generics.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("function '{}' is defined more than once", f.name)));
         }
@@ -268,6 +327,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         trace: std::env::var("AOXN_TC_TRACE").is_ok(),
         local_decls: Vec::new(),
         local_reads: HashSet::new(),
+        ref_bound: HashSet::default(),
     };
 
     // pass 3: check concrete non-extern bodies
@@ -353,6 +413,13 @@ impl<'a> Tc<'a> {
         // per-function warning state (W001): what was bound, what was read
         self.local_decls.clear();
         self.local_reads.clear();
+        // a `ref` parameter is bound by the call; nothing else is yet
+        self.ref_bound = f
+            .params
+            .iter()
+            .filter(|p| matches!(p.ty, Type::Ref(_)))
+            .map(|p| p.name.clone())
+            .collect();
         let returns_all = self.check_block(&f.body, f, &mut scopes, 0, 0)?;
         // strict rule: non-void functions must return a value on every path
         if f.ret != Type::Void && !returns_all {
@@ -411,6 +478,35 @@ impl<'a> Tc<'a> {
     ) -> Result<(), Diag> {
         match stmt {
             Stmt::Let { name, ty, expr, pos } => {
+                // `r = ref p` binds — or re-binds — a REFERENCE (unreleased,
+                // language-gaps A1). It is the one `=` whose right side is
+                // not a value: the left side is a `ref` binding and it starts
+                // naming the object on the right. Every other `=` onto a
+                // `ref` variable (the arm just below) writes THROUGH the
+                // reference instead, so the spellings can never be confused.
+                if let Expr::RefOf { .. } = expr {
+                    let rt = self.check_ref_of(expr, scopes)?;
+                    if let Some(prev) = scopes.get(name) {
+                        if *prev != rt {
+                            return Err(self.err(pos.line, pos.col, format!("cannot re-bind '{name}' as {rt}: it is already {prev}")));
+                        }
+                    } else {
+                        if let Some(ann) = ty {
+                            if *ann != rt {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "cannot initialize '{name}: {ann}' with a reference of type {rt}"
+                                )));
+                            }
+                        }
+                        scopes.insert(name.clone(), rt);
+                        // W001 bookkeeping: this is a NEW local
+                        self.local_decls.push((name.clone(), pos.line, pos.col));
+                    }
+                    // a bind (fresh or re-pointing) is the one statement that
+                    // makes the reference definitely bound from here on
+                    self.ref_bound.insert(name.clone());
+                    return Ok(());
+                }
                 // An empty dict literal has no entry to infer a value type
                 // from, so it takes it from the annotation — which is exactly
                 // what the "needs an annotation" diagnostic tells the user to
@@ -422,6 +518,31 @@ impl<'a> Tc<'a> {
                 };
                 if t == Type::Void {
                     return Err(self.err(pos.line, pos.col, format!("cannot bind a void expression to '{name}'")));
+                }
+                // `p = e` on a reference variable writes THROUGH it
+                // (unreleased, A1): the object it names takes the value and
+                // the reference goes on naming the same object. Re-binding
+                // needs the explicit `ref` on the right, handled above.
+                if let Some(Type::Ref(inner)) = scopes.get(name) {
+                    self.require_bound(name, *pos)?;
+                    let inner = inner.clone();
+                    if let Some(ann) = ty {
+                        if *ann != Type::Ref(inner.clone()) {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "cannot re-declare '{name}' as {ann}: it is already ref {inner}"
+                            )));
+                        }
+                    }
+                    if !assignable(&inner, &t) {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "cannot assign a value of type {t} through '{name}: ref {inner}'"
+                        )));
+                    }
+                    // writing through a reference uses the binding (W001): a
+                    // reference that is only ever written through is doing
+                    // its job, it is not a leftover
+                    self.local_reads.insert(name.clone());
+                    return Ok(());
                 }
                 match scopes.get(name) {
                     Some(dt) => {
@@ -453,6 +574,25 @@ impl<'a> Tc<'a> {
                     None => {
                         // first binding: annotation (if present) must match the initializer
                         if let Some(ann) = ty {
+                            // `ref` may be the WHOLE annotation of a binding
+                            // and nothing else (unreleased, A1). Inside
+                            // another type it would be a stored reference —
+                            // and the empty-dict shortcut above would accept
+                            // `d: dict[ref int] = {}` without an initializer
+                            // to disagree with it.
+                            if contains_ref(ann) && !matches!(ann, Type::Ref(_)) {
+                                return Err(self.err(pos.line, pos.col, REF_NOT_STORED));
+                            }
+                            // `r: ref T = <value>` would declare a pointer and
+                            // store a VALUE into the slot it does not yet
+                            // have: the first write would be through an
+                            // uninitialised pointer. A reference starts its
+                            // life by being bound to an object (`r = ref p`).
+                            if matches!(ann, Type::Ref(_)) {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "a reference binding is initialized with an object to name, not with a value: write '{name} = ref <variable>'"
+                                )));
+                            }
                             if !assignable(ann, &t) {
                                 return Err(self.err(pos.line, pos.col, format!(
                                         "cannot initialize '{name}: {ann}' with an expression of type {t}"
@@ -541,6 +681,13 @@ impl<'a> Tc<'a> {
                 if t != Type::Bool {
                     return Err(self.err(pos.line, pos.col, format!("'if' condition must be bool, found {t}")));
                 }
+                // reference bindings (unreleased, A1): a branch binds on its
+                // own path only. Each block is checked on the set as it stood
+                // BEFORE the `if`, and what the arms leave behind is merged
+                // afterwards by `merge_bound` — checking the `else` block with
+                // the then-branch's bindings still in the set would accept a
+                // reference there that only the other branch ever bound.
+                let bound_before = self.ref_bound.clone();
                 // nullable narrowing (v0.40.0): `if x is None:` gives the
                 // then-branch `None` and the else-branch `T` (swapped for
                 // `is not None`). Only a bare variable narrows — anything
@@ -554,6 +701,7 @@ impl<'a> Tc<'a> {
                         self.narrow_scope(scopes, &var, &then_ty);
                         let r = self.check_block(then_block, f, scopes, loop_depth, try_depth);
                         self.restore_scope(scopes, &var, saved.clone());
+                        let then_bound = self.swap_bound(bound_before.clone());
                         r?;
                         // a then-branch that always exits (return/raise) makes
                         // the code after the `if` the else-branch (v0.40.0)
@@ -561,8 +709,11 @@ impl<'a> Tc<'a> {
                         match else_block {
                             Some(eb) => {
                                 self.narrow_scope(scopes, &var, &else_ty);
+                                let else_exits = block_returns_all(eb);
                                 let r = self.check_block(eb, f, scopes, loop_depth, try_depth);
                                 self.restore_scope(scopes, &var, saved);
+                                let else_bound = self.swap_bound(bound_before.clone());
+                                self.ref_bound = Self::merge_bound(&bound_before, then_bound, Some(else_bound), then_exits, else_exits);
                                 r?;
                                 if then_exits && !block_returns_all(eb) {
                                     self.narrow_scope(scopes, &var, &else_ty);
@@ -578,9 +729,16 @@ impl<'a> Tc<'a> {
                         }
                     }
                     None => {
-                        self.check_block(then_block, f, scopes, loop_depth, try_depth)?;
+                        let then_exits = block_returns_all(then_block);
+                        let r = self.check_block(then_block, f, scopes, loop_depth, try_depth);
+                        let then_bound = self.swap_bound(bound_before.clone());
+                        r?;
                         if let Some(eb) = else_block {
-                            self.check_block(eb, f, scopes, loop_depth, try_depth)?;
+                            let else_exits = block_returns_all(eb);
+                            let r = self.check_block(eb, f, scopes, loop_depth, try_depth);
+                            let else_bound = self.swap_bound(bound_before.clone());
+                            self.ref_bound = Self::merge_bound(&bound_before, then_bound, Some(else_bound), then_exits, else_exits);
+                            r?;
                         }
                     }
                 }
@@ -591,7 +749,12 @@ impl<'a> Tc<'a> {
                 if t != Type::Bool {
                     return Err(self.err(pos.line, pos.col, format!("'while' condition must be bool, found {t}")));
                 }
-                self.check_block(body, f, scopes, loop_depth + 1, try_depth)?;
+                // the body may run zero times: a reference bound inside stays
+                // inside (unreleased, A1)
+                let bound_before = self.ref_bound.clone();
+                let r = self.check_block(body, f, scopes, loop_depth + 1, try_depth);
+                self.ref_bound = bound_before;
+                r?;
                 Ok(())
             }
             Stmt::For { var, iter, body, pos } => {
@@ -635,7 +798,12 @@ impl<'a> Tc<'a> {
                         scopes.insert(var.clone(), var_ty);
                     }
                 }
-                self.check_block(body, f, scopes, loop_depth + 1, try_depth)?;
+                // like `while`: the body may run zero times, so a reference
+                // bound inside it does not survive the loop (unreleased, A1)
+                let bound_before = self.ref_bound.clone();
+                let r = self.check_block(body, f, scopes, loop_depth + 1, try_depth);
+                self.ref_bound = bound_before;
+                r?;
                 Ok(())
             }
             Stmt::Break { pos } => {
@@ -672,12 +840,21 @@ impl<'a> Tc<'a> {
                 Ok(())
             }
             Stmt::Try { body, err_name, handler, pos: _ } => {
-                self.check_block(body, f, scopes, loop_depth, try_depth + 1)?;
+                // the body may stop at ANY of its statements and land in the
+                // handler, so neither block's reference bindings survive the
+                // `try` (unreleased, A1); the handler is checked on the set
+                // as it stood before it
+                let bound_before = self.ref_bound.clone();
+                let r = self.check_block(body, f, scopes, loop_depth, try_depth + 1);
+                self.ref_bound = bound_before.clone();
+                r?;
                 // the handler's binding (when spelled) is the raised message
                 if let Some(name) = err_name {
                     scopes.insert(name.clone(), Type::Str);
                 }
-                self.check_block(handler, f, scopes, loop_depth, try_depth)?;
+                let r = self.check_block(handler, f, scopes, loop_depth, try_depth);
+                self.ref_bound = bound_before;
+                r?;
                 Ok(())
             }
             Stmt::Pass => Ok(()),
@@ -702,6 +879,53 @@ impl<'a> Tc<'a> {
                 scopes.remove(var);
             }
         }
+    }
+
+    /// A reference variable is USED: it must be definitely bound here
+    /// (unreleased, language-gaps A1). `ref_bound` is what makes a reference
+    /// more than "a pointer the checker saw bound once": every path to this
+    /// statement has executed its `r = ref x`, so it names an object.
+    fn require_bound(&self, name: &str, pos: Pos) -> Result<(), Diag> {
+        if self.ref_bound.contains(name) {
+            return Ok(());
+        }
+        Err(self.err(
+            pos.line,
+            pos.col,
+            format!(
+                "reference '{name}' may be unbound here: it is bound inside a branch or loop that can be skipped, \
+                 so at this point it may name nothing yet (bind it before the branch, in every branch, or keep every use inside it)"
+            ),
+        ))
+    }
+
+    /// swap the definitely-bound reference set and return the previous one
+    /// (each branch of an `if` is checked on its own copy)
+    fn swap_bound(&mut self, into: HashSet<String, FastBuild>) -> HashSet<String, FastBuild> {
+        std::mem::replace(&mut self.ref_bound, into)
+    }
+
+    /// What an `if` leaves definitely bound (unreleased, A1): a binding made
+    /// in BOTH arms survives it, and an arm that always exits never falls
+    /// through, so the other arm's bindings are what reach the join. With no
+    /// `else` arm at all the caller keeps the set from before the `if`.
+    fn merge_bound(
+        before: &HashSet<String, FastBuild>,
+        then_bound: HashSet<String, FastBuild>,
+        else_bound: Option<HashSet<String, FastBuild>>,
+        then_exits: bool,
+        else_exits: bool,
+    ) -> HashSet<String, FastBuild> {
+        let Some(else_bound) = else_bound else {
+            return before.clone();
+        };
+        if then_exits && !else_exits {
+            return else_bound;
+        }
+        if else_exits && !then_exits {
+            return then_bound;
+        }
+        then_bound.intersection(&else_bound).cloned().collect()
     }
 
     fn lvalue_type(&mut self, target: &Expr, scopes: &mut Scopes) -> Result<Type, Diag> {
@@ -766,6 +990,18 @@ impl<'a> Tc<'a> {
 
     fn check_expr(&mut self, expr: &Expr, scopes: &mut Scopes) -> Result<Type, Diag> {
         match expr {
+            // `ref e` is not a value (unreleased, A1). It is accepted in
+            // exactly two places, each checked where it is legal: a `ref`
+            // parameter's argument (`check_arg_against`) and the right side
+            // of a reference binding (`Stmt::Let`). Reaching here means it
+            // was written somewhere else — an array, a call that takes a
+            // value, a return, a condition — and every one of those would
+            // let the reference outlive the object it names.
+            Expr::RefOf { pos, .. } => Err(self.err(
+                pos.line,
+                pos.col,
+                "`ref x` is only valid as the argument of a `ref` parameter or as the value bound to a `ref` variable (`r = ref x`)",
+            )),
             Expr::SizeOf { ty, pos } => {
                 // sizeof(T) (unreleased): the C representation's byte size.
                 // void/None have no value representation; an uninferred
@@ -780,6 +1016,16 @@ impl<'a> Tc<'a> {
                 Ok(Type::Int)
             }
             Expr::Cast { expr: inner, to, pos } => {
+                // no type of a conversion may carry a reference: a reference
+                // is BOUND to a live object (`r = ref x`), never produced by
+                // a conversion — and a function-pointer type that named one
+                // would promise a `ref` at the call site that an indirect
+                // call has no way to enforce
+                if contains_ref(to) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "`ref` cannot be a cast target: a reference is bound to an object with `r = ref x`, never produced by a conversion (`{to}`)"
+                    )));
+                }
                 let from = self.check_expr(inner, scopes)?;
                 let ok = matches!(
                     (&from, to),
@@ -808,6 +1054,17 @@ impl<'a> Tc<'a> {
             Expr::Bool(..) => Ok(Type::Bool),
             Expr::NoneLit(..) => Ok(Type::None),
             Expr::Var { name, pos } => match scopes.get(name).cloned() {
+                // A `ref T` variable used as a value IS the object it names
+                // (unreleased, A1): every read below sees `T`, so operators,
+                // calls, field access and indexing need no ref arm at all.
+                // Writing through it is `Stmt::Let`/`Stmt::Assign` on the same
+                // name; the reference itself shows only in `ref p` and in a
+                // `ref` argument, which read the declaration directly.
+                Some(Type::Ref(inner)) => {
+                    self.require_bound(name, *pos)?;
+                    self.local_reads.insert(name.clone());
+                    Ok((*inner).clone())
+                }
                 Some(t) => {
                     // W001: reading a local counts as a use. `x += e` reaches
                     // here through the parser's desugaring (`x = x + e`), so
@@ -820,10 +1077,21 @@ impl<'a> Tc<'a> {
                 // the declaration. Locals shadow globals because `scopes` is
                 // consulted first.
                 None => match self.sigs.get(name) {
-                    Some(sig) => Ok(Type::FnPtr {
-                        ret: Box::new(sig.ret.clone()),
-                        params: sig.params.clone(),
-                    }),
+                    Some(sig) => {
+                        // a function with a `ref` parameter cannot be a
+                        // value: its function-pointer type would have to
+                        // carry `ref`, and an indirect call cannot enforce
+                        // the `ref x` spelling at the call site
+                        if sig.params.iter().any(|p| matches!(p, Type::Ref(_))) {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "function '{name}' takes a reference parameter, so it cannot be used as a value (a function-pointer type cannot carry `ref`)"
+                            )));
+                        }
+                        Ok(Type::FnPtr {
+                            ret: Box::new(sig.ret.clone()),
+                            params: sig.params.clone(),
+                        })
+                    }
                     None => Err(self.err(pos.line, pos.col, format!("unknown variable '{name}'"))),
                 },
             },
@@ -1348,6 +1616,18 @@ impl<'a> Tc<'a> {
                     if !target.is_lvalue() {
                         return Err(self.err(target.pos().line, target.pos().col, "addr_of requires an lvalue (a variable, field, or array element); a temporary has no address"));
                     }
+                    // a `ref` variable already IS an address (unreleased, A1):
+                    // taking one would hand out the address of the POINTER
+                    // slot (a `T**` read back as the object's type). Forward
+                    // the reference instead; a path through it (`p.x`) is an
+                    // ordinary lvalue and goes on to the rule below.
+                    if let Expr::Var { name, .. } = target {
+                        if matches!(scopes.get(name), Some(Type::Ref(_))) {
+                            return Err(self.err(target.pos().line, target.pos().col, format!(
+                                "'{name}' is already a reference: pass it on with `ref {name}` (or bind it with `r = ref {name}`) instead of taking its address"
+                            )));
+                        }
+                    }
                     let t = self.check_expr(target, scopes)?;
                     // a nullable local is an ax_opt wrapper in C, not the
                     // inner value — even inside a narrowed branch. Handing
@@ -1445,16 +1725,8 @@ impl<'a> Tc<'a> {
                         )));
                 }
                 for (i, a) in args.iter().enumerate() {
-                    let t = self.check_expr(&a.value, scopes)?;
-                    if !assignable(&self.sigs[name].params[i], &t) {
-                        return Err(self.err(a.value.pos().line, a.value.pos().col, format!(
-                                "argument {} of '{}' must be {}, found {}",
-                                i + 1,
-                                name,
-                                self.sigs[name].params[i],
-                                t
-                            )));
-                    }
+                    let want = self.sigs[name].params[i].clone();
+                    self.check_arg_against(&a.value, &want, i, name, scopes)?;
                 }
                 Ok(self.sigs[name].ret.clone())
             }
@@ -1626,6 +1898,137 @@ impl<'a> Tc<'a> {
         }
     }
 
+    /// One argument of a direct call against its parameter (unreleased, A1
+    /// added the two `ref` shapes; the value shape is the rule that has
+    /// always been here, with its diagnostic unchanged).
+    ///
+    /// A `ref` parameter is the one place a reference may be handed over, and
+    /// the call must SAY so: `f(ref x)` for a `ref` parameter, plain `f(x)`
+    /// for a value one. Requiring the word at the call is what makes a call
+    /// that can modify its argument readable at the call site — without it,
+    /// `bump(p)` would silently write through to the caller's object.
+    fn check_arg_against(&mut self, value: &Expr, want: &Type, i: usize, callee: &str, scopes: &mut Scopes) -> Result<(), Diag> {
+        match (want, value) {
+            (Type::Ref(_), Expr::RefOf { .. }) => {
+                let rt = self.check_ref_of(value, scopes)?;
+                if *want != rt {
+                    return Err(self.err(
+                        value.pos().line,
+                        value.pos().col,
+                        format!("argument {} of '{}' must be {want}, found {rt}", i + 1, callee),
+                    ));
+                }
+            }
+            (Type::Ref(inner), _) => {
+                let t = self.check_expr(value, scopes)?;
+                return Err(self.err(value.pos().line, value.pos().col, format!(
+                    "argument {} of '{}' is a reference parameter (`ref {inner}`): pass `ref <variable>` so the call shows that the argument may be modified (found a value of type {t})",
+                    i + 1,
+                    callee
+                )));
+            }
+            (_, Expr::RefOf { pos, .. }) => {
+                return Err(self.err(
+                    pos.line,
+                    pos.col,
+                    format!("argument {} of '{}' takes a value, not a reference: remove the `ref`", i + 1, callee),
+                ));
+            }
+            _ => {
+                let t = self.check_expr(value, scopes)?;
+                if !assignable(want, &t) {
+                    return Err(self.err(
+                        value.pos().line,
+                        value.pos().col,
+                        format!("argument {} of '{}' must be {want}, found {t}", i + 1, callee),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// type of the `ref e` expression `expr` (which the caller matched):
+    /// `ref T` where `T` is the type of the object `e` names
+    fn check_ref_of(&mut self, expr: &Expr, scopes: &mut Scopes) -> Result<Type, Diag> {
+        let Expr::RefOf { expr: target, pos } = expr else {
+            return Err(self.err(expr.pos().line, expr.pos().col, "internal: check_ref_of on a non-ref expression"));
+        };
+        self.ref_target_type(target, *pos, scopes)
+    }
+
+    /// The type of the reference `target` yields — or why it cannot yield one
+    /// (unreleased, language-gaps A1).
+    ///
+    /// What may be named: a plain variable (a parameter or a local, its
+    /// object lives in the caller's or in this frame), a struct field, an
+    /// array element, or a path of those. A `ref` variable forwards the
+    /// object IT names — `ref p` is that object, never the pointer slot.
+    /// What may not: a temporary (nothing owns it once the expression is
+    /// done), and a nullable variable or anything inside one (its slot is a
+    /// tagged carrier, so "the value" has no single address — the same
+    /// reason `addr_of` refuses one, narrowed or not).
+    fn ref_target_type(&mut self, target: &Expr, pos: Pos, scopes: &mut Scopes) -> Result<Type, Diag> {
+        if let Expr::Var { name, .. } = target {
+            // forwarding: `ref p` passes the pointer on
+            if let Some(Type::Ref(inner)) = scopes.get(name).cloned() {
+                self.require_bound(name, pos)?;
+                self.local_reads.insert(name.clone());
+                return Ok(Type::Ref(inner));
+            }
+            // the DECLARED type decides (narrowing rewrites `scopes` in
+            // place while a branch is checked; the declaration rides
+            // `self.narrowed`)
+            let declared = self.narrowed.get(name).cloned().or_else(|| scopes.get(name).cloned());
+            let t = match declared {
+                Some(t) => t,
+                None => {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "'{name}' is not a variable: a reference names a variable, a struct field or an array element"
+                    )));
+                }
+            };
+            if !is_refable(&t) {
+                return Err(self.err(pos.line, pos.col, format!("cannot take a reference to '{name}': it is {t} and {}", unrefable_why(&t))));
+            }
+            // naming the object is using it (W001): a call that writes
+            // through the reference is the read the binding was for
+            self.local_reads.insert(name.clone());
+            return Ok(Type::Ref(Box::new(t)));
+        }
+        if !target.is_lvalue() {
+            return Err(self.err(
+                pos.line,
+                pos.col,
+                "a `ref` needs a variable, a struct field or an array element to name: a temporary value has no address",
+            ));
+        }
+        // the path's root decides: a nullable root is refused even inside a
+        // narrowed branch
+        let mut root = target;
+        loop {
+            match root {
+                Expr::Field { obj, .. } => root = obj,
+                Expr::Index { arr, .. } => root = arr,
+                _ => break,
+            }
+        }
+        if let Expr::Var { name, .. } = root {
+            let declared = self.narrowed.get(name).cloned().or_else(|| scopes.get(name).cloned());
+            if matches!(declared, Some(Type::Opt(_))) {
+                return Err(self.err(pos.line, pos.col, format!(
+                    "cannot take a reference into '{name}': it is {} and a nullable slot is a tagged carrier, not the value",
+                    declared.unwrap_or(Type::Void)
+                )));
+            }
+        }
+        let t = self.check_expr(target, scopes)?;
+        if !is_refable(&t) {
+            return Err(self.err(pos.line, pos.col, format!("cannot take a reference to a value of type {t}: {}", unrefable_why(&t))));
+        }
+        Ok(Type::Ref(Box::new(t)))
+    }
+
     /// `a if c else b` (v0.51.0). The condition is `bool` like every other
     /// condition, and both branches must have the SAME type — Aoxn has no
     /// implicit conversion, and admitting a pair that only "unifies" would
@@ -1671,20 +2074,46 @@ impl<'a> Tc<'a> {
         // check arguments, then unify against declared param types
         let mut arg_types: Vec<Type> = Vec::with_capacity(args.len());
         for a in args {
-            arg_types.push(self.check_expr(&a.value, scopes)?);
+            // a `ref` argument contributes its REFERENCE type (unreleased,
+            // A1), so `def swap[T](a: ref T, b: ref T)` unifies `T` with the
+            // type of the object named — the same body then serves every type
+            let t = match &a.value {
+                Expr::RefOf { .. } => self.check_ref_of(&a.value, scopes)?,
+                other => self.check_expr(other, scopes)?,
+            };
+            arg_types.push(t);
         }
         let mut subst_t: HashMap<String, Type> = HashMap::new();
         let mut n: Option<usize> = None;
         for (i, at) in arg_types.iter().enumerate() {
             let g = &self.generics[name];
-            if !unify(&g.params[i].ty, at, &g.type_params, &mut subst_t, &mut n) {
+            // `ref x` handed to a VALUE parameter (unreleased, A1): the word
+            // is the mismatch, so say that rather than "must be T"
+            if matches!(at, Type::Ref(_)) && !matches!(g.params[i].ty, Type::Ref(_)) {
                 return Err(self.err(args[i].value.pos().line, args[i].value.pos().col, format!(
-                        "argument {} of '{}' must be {}, found {}",
+                    "argument {} of '{}' takes a value, not a reference: remove the `ref`",
+                    i + 1,
+                    name
+                )));
+            }
+            if !unify(&g.params[i].ty, at, &g.type_params, &mut subst_t, &mut n) {
+                // the one mismatch worth naming: a value handed to a `ref`
+                // parameter is missing the word, not the type
+                if matches!(g.params[i].ty, Type::Ref(_)) && !matches!(at, Type::Ref(_)) {
+                    return Err(self.err(args[i].value.pos().line, args[i].value.pos().col, format!(
+                        "argument {} of '{}' is a reference parameter (`{}`): pass `ref <variable>` so the call shows that the argument may be modified (found a value of type {at})",
                         i + 1,
                         name,
-                        g.params[i].ty,
-                        at
+                        g.params[i].ty
                     )));
+                }
+                return Err(self.err(args[i].value.pos().line, args[i].value.pos().col, format!(
+                    "argument {} of '{}' must be {}, found {}",
+                    i + 1,
+                    name,
+                    g.params[i].ty,
+                    at
+                )));
             }
         }
         let ret = subst_type(&self.generics[name].ret, &subst_t, n).map_err(|m| self.err(pos.line, pos.col, m))?;
@@ -1697,6 +2126,12 @@ impl<'a> Tc<'a> {
             inst.type_params = Vec::new();
             for p in &mut inst.params {
                 p.ty = subst_type(&p.ty, &subst_t, n).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
+                // `ref T` is legal as a declaration; the instantiated type
+                // still has to be one a reference can name (`ref int | None`,
+                // `ref dict[int]` and `ref fn(..)` are not)
+                if matches!(p.ty, Type::Ref(_)) {
+                    resolve_ty(&p.ty, self.structs).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
+                }
             }
             inst.ret = ret.clone();
             let lp = self.generics[name].len_param.clone();
@@ -1773,6 +2208,16 @@ fn unify(
     n: &mut Option<usize>,
 ) -> bool {
     match declared {
+        // a `ref` unifies with a `ref` only, element-wise (unreleased, A1):
+        // `def swap[T](a: ref T, b: ref T)` binds T to the object type
+        Type::Ref(de) => match actual {
+            Type::Ref(ae) => unify(de, ae, params, subst_t, n),
+            _ => false,
+        },
+        // a type parameter binds to a VALUE type: `def f[T](x: T)` is never
+        // instantiated with `ref int`, because the instance would then hold
+        // a reference in a position the caller never spelled `ref` for
+        Type::Struct(d) if params.contains(d) && matches!(actual, Type::Ref(_)) => false,
         Type::Struct(d) if params.contains(d) => match subst_t.get(d) {
             Some(prev) => prev == actual,
             None => {
@@ -1813,6 +2258,7 @@ fn unify(
 fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, n: Option<usize>) -> Result<Type, String> {
     match t {
         Type::Struct(d) => Ok(subst_t.get(d).cloned().unwrap_or_else(|| t.clone())),
+        Type::Ref(inner) => Ok(Type::Ref(Box::new(subst_type(inner, subst_t, n)?))),
         Type::Array { elem, len } => {
             let e = subst_type(elem, subst_t, n)?;
             let l = if *len == GENERIC_LEN {
@@ -1880,9 +2326,47 @@ fn has_generic_len(t: &Type) -> bool {
     match t {
         Type::Array { elem, len } => *len == GENERIC_LEN || has_generic_len(elem),
         Type::Tuple(elems) => elems.iter().any(has_generic_len),
+        Type::Ref(inner) => has_generic_len(inner),
         _ => false,
     }
 }
+
+/// may a value of this type be named by a reference? (unreleased, A1) The
+/// answer is "yes" for every type with a plain C value representation that a
+/// variable can simply hold.
+fn is_refable(t: &Type) -> bool {
+    matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str | Type::Struct(_) | Type::Array { .. } | Type::Tuple(_))
+}
+
+/// why a value of type `t` cannot be named by a reference (unreleased, A1)
+fn unrefable_why(t: &Type) -> &'static str {
+    match t {
+        Type::Dict(_) => "a dict is already a shared handle (every copy sees the same entries), so passing it by value already shares it",
+        Type::Opt(_) | Type::None => "a nullable slot is a tagged carrier, not the value — bind the value to a plain local first (`v = x` inside an `is not None` branch)",
+        Type::FnPtr { .. } => "a function pointer is a plain value (its raw address is to_int(f))",
+        Type::Void => "void has no value to name",
+        _ => "only an int, float, bool, string, struct, array or tuple value can be named",
+    }
+}
+
+/// does this type mention a `ref` anywhere? (unreleased, A1) A reference may
+/// be the whole type of a parameter or of an annotated binding and nothing
+/// else, so every position that STORES a type asks this.
+fn contains_ref(t: &Type) -> bool {
+    match t {
+        Type::Ref(_) => true,
+        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) => contains_ref(elem),
+        Type::Tuple(elems) => elems.iter().any(contains_ref),
+        Type::FnPtr { ret, params } => contains_ref(ret) || params.iter().any(contains_ref),
+        _ => false,
+    }
+}
+
+/// The "you cannot put a `ref` there" sentence (unreleased, A1). ONE text,
+/// for the same reason `slice_msg` is one text: a rule that reads differently
+/// depending on which arm fired reads as two rules.
+const REF_NOT_STORED: &str =
+    "a `ref` can only be the whole type of a parameter or of a binding (`ref T`); it is never stored inside another type";
 
 /// How many leading parameters a call MUST pass (v0.51.0): the ones with no
 /// default. The declaration check already rejects a defaulted parameter
@@ -1898,7 +2382,7 @@ fn required_arity(params: &[Param]) -> usize {
 fn first_var_naming(e: &Expr, is_forbidden: &dyn Fn(&str) -> bool) -> Option<String> {
     match e {
         Expr::Var { name, .. } => is_forbidden(name).then(|| name.clone()),
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => first_var_naming(expr, is_forbidden),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => first_var_naming(expr, is_forbidden),
         Expr::Binary { lhs, rhs, .. } => first_var_naming(lhs, is_forbidden).or_else(|| first_var_naming(rhs, is_forbidden)),
         Expr::Index { arr, idx, .. } => first_var_naming(arr, is_forbidden).or_else(|| first_var_naming(idx, is_forbidden)),
         Expr::Slice { base, from, to, .. } => first_var_naming(base, is_forbidden)
@@ -1988,7 +2472,7 @@ fn subst_expr(e: &mut Expr, subst_t: &HashMap<String, Type>, n: Option<usize>, l
         Expr::Var { name, .. } if Some(name.as_str()) == len_param && n.is_some() => {
             *e = Expr::Int(n.unwrap() as i64, Pos { line: 0, col: 0, file: u32::MAX });
         }
-        Expr::Unary { expr, .. } => subst_expr(expr, subst_t, n, len_param)?,
+        Expr::Unary { expr, .. } | Expr::RefOf { expr, .. } => subst_expr(expr, subst_t, n, len_param)?,
         Expr::Binary { lhs, rhs, .. } => {
             subst_expr(lhs, subst_t, n, len_param)?;
             subst_expr(rhs, subst_t, n, len_param)?;
@@ -2082,6 +2566,9 @@ fn type_slug(t: &Type) -> String {
         Type::None => "z".into(),
         Type::Opt(inner) => format!("n{}", type_slug(inner)),
         Type::Dict(inner) => format!("d{}", type_slug(inner)),
+        // a reference to T is `r` + T's slug: `swap[T](a: ref T)` and a
+        // by-value twin never share an instance name
+        Type::Ref(inner) => format!("r{}", type_slug(inner)),
         Type::Array { elem, len } => format!("a{}x{}", type_slug(elem), len),
         Type::Struct(n) => format!("s_{n}"),
         // two structurally equal tuples ARE the same type, so the slug has to
@@ -2138,6 +2625,19 @@ fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
             resolve_ty(&f.ty, &table).map_err(|m| Diag::at("type", f.pos.file, f.pos.line, f.pos.col, m))?;
             if f.ty == Type::Void {
                 return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("field '{}' cannot have type void", f.name)));
+            }
+            // A field outlives the call that stored into it. A reference in a
+            // field could therefore name a frame that has already gone (or a
+            // struct that was copied, leaving the pointer behind), which is
+            // the dangling this language does not have — so it is not one.
+            if contains_ref(&f.ty) {
+                return Err(Diag::at(
+                    "type",
+                    f.pos.file,
+                    f.pos.line,
+                    f.pos.col,
+                    format!("field '{}' cannot hold a reference: {REF_NOT_STORED}", f.name),
+                ));
             }
             fields.push((f.name.clone(), f.ty.clone()));
         }
@@ -2299,15 +2799,34 @@ mod struct_cycle_tests {
 
 /// validate a type annotation: struct names must exist, arrays recurse
 fn resolve_ty(ty: &Type, structs: &StructTable) -> Result<(), String> {
+    resolve_ty_at(ty, structs, true)
+}
+
+/// `resolve_ty` with the one bit of context a `ref` needs (unreleased, A1):
+/// `ref_ok` says whether a `ref` may stand at THIS node. It is true only for
+/// the whole type of a parameter or of an annotated binding. Inside an
+/// array, a tuple, a nullable or a dict a `ref` would be a STORED reference,
+/// and a stored reference outlives the call it was taken in — so each of
+/// those recurses with `false`.
+fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), String> {
     match ty {
+        Type::Ref(inner) => {
+            if !ref_ok {
+                return Err(REF_NOT_STORED.into());
+            }
+            if !is_refable(inner) {
+                return Err(format!("ref {inner} is not a type: {}", unrefable_why(inner)));
+            }
+            resolve_ty_at(inner, structs, false)
+        }
         Type::Int | Type::Float | Type::Bool | Type::Str | Type::Void | Type::None => Ok(()),
-        Type::Array { elem, .. } => resolve_ty(elem, structs),
+        Type::Array { elem, .. } => resolve_ty_at(elem, structs, false),
         Type::Tuple(elems) => {
             for e in elems {
                 if *e == Type::Void {
                     return Err("void cannot be a tuple element type".into());
                 }
-                resolve_ty(e, structs)?;
+                resolve_ty_at(e, structs, false)?;
             }
             Ok(())
         }
@@ -2315,14 +2834,14 @@ fn resolve_ty(ty: &Type, structs: &StructTable) -> Result<(), String> {
             if **inner == Type::Void {
                 Err("void cannot be nullable".into())
             } else {
-                resolve_ty(inner, structs)
+                resolve_ty_at(inner, structs, false)
             }
         }
         Type::Dict(inner) => {
             if **inner == Type::Void {
                 Err("void cannot be a dict value type".into())
             } else {
-                resolve_ty(inner, structs)
+                resolve_ty_at(inner, structs, false)
             }
         }
         Type::Struct(name) => {
@@ -2350,14 +2869,50 @@ fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
             block_returns_all(then_block)
                 && else_block.as_ref().map(|e| block_returns_all(e)).unwrap_or(false)
         }
-        // the try body may raise into the handler, so the HANDLER decides
-        Stmt::Try { handler, .. } => block_returns_all(handler),
+        // The try body may raise into the handler, so the handler decides
+        // whether a RAISE leaves — but only once the body is known to end in a
+        // `return` or a `raise`. A body that can simply complete falls through
+        // to the statement AFTER the `try`, so "the handler decides" on its own
+        // read `try: pass / except: return 0` as an exit. Three rules read this
+        // verdict — all-paths-return, the nullable merge after an `if`, and the
+        // definitely-bound set of a reference binding (unreleased, A1) — and
+        // the last one made it a memory-safety hole: an `if` whose arm was such
+        // a `try` and whose `else` bound `r = ref x` was followed by an
+        // accepted write through an unbound reference.
+        Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_returns_all(handler),
         _ => false,
     }
 }
 
-fn block_returns_all(block: &Block) -> bool {
+/// Does every path through this block leave it? The one exit verdict behind
+/// all-paths-return, "no unreachable statements", the nullable merge after an
+/// `if` and the definitely-bound set of a reference binding — and the emitter
+/// reads the same function (`codegen_c::block_returns_all`), because the
+/// narrowed type it latches after an `if` must be the one the checker typed.
+/// A `raise` always leaves the block being asked about: whether it is caught
+/// by a `try` OUTSIDE that block is the caller's business (a handler is
+/// checked on the bindings as they stood before the `try`), and a `try`
+/// INSIDE it is decided by the `Stmt::Try` arm, which needs depth 0 here.
+pub(crate) fn block_returns_all(block: &Block) -> bool {
     block.stmts.iter().any(|s| stmt_guarantees_return(s, 0))
+}
+
+/// Every path through this block ends in a `return` or a `raise` — for the
+/// body of a `try`, where a raise lands in that try's own handler (unreleased).
+fn block_ends_in_exit(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_ends_in_exit)
+}
+
+fn stmt_ends_in_exit(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } | Stmt::Raise { .. } => true,
+        Stmt::If { then_block, else_block, .. } => {
+            block_ends_in_exit(then_block)
+                && else_block.as_ref().map(|e| block_ends_in_exit(e)).unwrap_or(false)
+        }
+        Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_ends_in_exit(handler),
+        _ => false,
+    }
 }
 
 fn stmt_pos(s: &Stmt) -> Pos {

@@ -36,6 +36,7 @@ the deviation is called out explicitly below.
 | `dict[V]`| string-keyed map of V (v0.40.0) | heap handle (`struct ax_dict_V*`) |
 | `T \| None` | nullable T; the only union form (v0.40.0) | carrier struct (value + tag) |
 | `fn(A, ...) -> R` | function pointer (v0.40.0) | raw address |
+| `ref T` | non-escaping reference to one live `T` (unreleased) | C `T*` — a parameter or a local binding only |
 | `Name`   | struct (see below)       | generated C struct |
 
 No implicit conversions. `int` and `float` never mix silently; `%` is
@@ -189,12 +190,22 @@ sort(["b", "a"])      # T = string, N = 2
 - Operations on `T` are checked per instance: `sort` requires `<` on `T`
   (int, float, string work; structs do not).
 - Generic functions cannot be `main` or `extern`.
+- A `ref T` parameter (unreleased, see
+  [References](#references-unreleased)) unifies `T` with the **object** type:
+  `def swap[T](a: ref T, b: ref T)` is one body for every type. `T` itself
+  never binds to a reference — `id(ref x)` for `def id[T](x: T)` is an error.
 
 ## Value semantics (arrays and structs)
 
 Assignment, parameter passing, and returns **copy** the whole aggregate value
-through generated C structs and explicit copies. There is no general reference
-type or struct-address operator. Raw-memory builtins and function pointers exist,
+through generated C structs and explicit copies. Nothing is shared
+implicitly and there is no default reference semantics. The two explicit ways
+to reach an object instead of a copy leave what `=` means untouched:
+`addr_of(x)` (unreleased) yields a raw address for the load/store builtins,
+and a `ref T` **parameter** or **binding** (unreleased, see
+[References](#references-unreleased)) names one live object for the scope it
+is declared in — `b = a` is still a copy, and a `ref` can never be stored,
+returned, or left behind. Raw-memory builtins and function pointers exist,
 but do not turn an aggregate assignment into shared reference semantics:
 
 ```Aoxn
@@ -478,7 +489,11 @@ mul   := unary (("*" | "/" | "//" | "%") unary)*
 # `unary` wraps `power` (Python's `factor`), which is what puts `~`/`-`/`+`
 # ABOVE `**` in precedence, so `-2 ** 2` is `-(2 ** 2)`. The first spelling
 # had `unary` inside the left side and computed `(-2) ** 2` = 4.
-unary := ("~" | "-" | "+") unary | power          # NO `not` here (v0.52.0)
+# `ref x` (unreleased) takes a POSTFIX operand, not a unary one: `ref a.b[i]`
+# names that element, and `ref a + b` is `(ref a) + b` — a reference has no
+# arithmetic of its own, `+` reads the object. It is not a general factor, so
+# `ref -x` does not parse. Identifier-led: see References.
+unary := ("~" | "-" | "+") unary | "ref" postfix | power   # NO `not` here (v0.52.0)
 power := postfix ("**" unary)?                    # right-associative (v0.51.0)
 primary := INT | FLOAT | STRING | True | False | FSTRING
          | IDENT ("(" args ")")? | "(" expr ")"
@@ -595,6 +610,13 @@ out-of-range value is rejected with the maximum spelled in its own radix.
 - A non-void function must return a value on **all** paths (`if/elif/else`
   where every branch returns satisfies this). A `raise` counts as an exit 闁?
   except inside a try body, where the handler decides.
+- One verdict — *does every path through this block leave it?* — serves that
+  rule, the next one, and the nullable merge after an `if`. A `try` statement
+  leaves only when its body can only end in a `return` or a `raise` **and**
+  its handler always leaves: a body that can simply complete continues after
+  the `try`, so `try: pass` / `except: return 1` is not an exit. A `raise`
+  always leaves the block being asked about; whether a `try` outside it
+  catches it is that `try`'s own analysis.
 - No unreachable statements (rejected at compile time).
 - A name may be declared only once; annotations on re-assignment must match.
 
@@ -656,7 +678,8 @@ IO in Aoxn itself; they perform no checks.
   the owner. A struct parameter's address is the callee's own COPY (value
   semantics are unchanged); the address is only valid while the owner lives.
   Rejected: temporaries, strings (use `as_ptr`), function pointers (use
-  `to_int`), dicts (already a handle), and anything rooted at a nullable
+  `to_int`), dicts (already a handle), a reference variable (it already IS an
+  address — hand it on with `ref r`), and anything rooted at a nullable
   local — even inside a narrowed branch, because the C slot is the `ax_opt`
   wrapper, not the inner value.
 
@@ -664,7 +687,9 @@ Like the load/store family, `addr_of` performs no lifetime checks: it is the
 escape hatch for systems code, not a reference type. Nothing is passed "by
 reference" implicitly — an explicit address plus `memcpy`/load/store is how a
 container copies a struct in wholesale (the unreleased batch removed the language-level
-blocker; the stdlib `Vec` itself still moves 8-byte slots).
+blocker; the stdlib `Vec` itself still moves 8-byte slots). The typed and
+checked way to name a caller's object is a `ref` parameter (see
+[References](#references-unreleased)); `addr_of` stays the untyped one.
 
 ## Error channel (v0.39.0)
 
@@ -776,9 +801,20 @@ The rule: **whenever a callee may grow a `Vec` it was given, the caller must
 get the handle back.** Return it (`-> Vec`), return it inside a result struct,
 or take the `Vec` as a field of a state struct and use the write-back
 discipline (`c = f(c)`). A function that pushes and then recurses cannot
-return a bare `int` for exactly this reason. This is the same aliasing
-discipline the rest of the raw-memory section already imposes, and it is the
-price of not having references.
+return a bare `int` for exactly this reason — **unless it takes the `Vec` as
+`ref Vec`** (unreleased, see [References](#references-unreleased)): the callee
+then re-points the caller's own handle slot and may return whatever it likes.
+
+```Aoxn
+def leaf_count(v: ref Vec, i: int) -> int:
+    v = vec_push(v, i)            # writes the CALLER's `v`, then recurses
+    if i == 0:
+        return 1
+    return 1 + leaf_count(ref v, i - 1)
+```
+
+By value the rule above still holds, and it is the same aliasing discipline
+the rest of the raw-memory section already imposes.
 
 ## Exceptions (v0.40.0)
 
@@ -810,7 +846,9 @@ except as e:
   propagates outward 闁?re-raise is how a handler adds context.
 - `except:` without `as` discards the message.
 - `raise` counts as an exit for the all-paths-return rule 闁?except in a try
-  body, where the handler decides.
+  body, where the handler decides. A `try` is an exit only when its body can
+  only end in a `return` or a `raise` **and** its handler always leaves — the
+  body may simply complete, and control then continues after the `try`.
 - The runtime is two statics (a pending flag + the message), a `goto` to the
   handler label or the frame's unwind label, and a slot check after every
   statement that called a raiser. Which calls may raise is a fixpoint over
@@ -976,8 +1014,121 @@ ks = {k: 1 for k in d}                    # a dict iterates its KEYS
 - The helper names derive from a counter and captured locals are sorted by
   name, so the C text is reproducible across processes (no addresses).
 - The self-hosted compiler does not parse `for` inside a display and reports
-  a clean parse error; programs without comprehensions emit unchanged C, so
-  the fixed point is unaffected.
+  a clean parse error; programs without comprehensions emit unchanged C, so the
+  fixed point is unaffected.
+
+## References (unreleased)
+
+Language-gaps A1 ("no reference type") is closed as an **explicit,
+non-escaping reference** — not as default reference semantics. Value
+semantics stay the default: `b = a` is a copy, a parameter is a copy, a
+`return` is a copy. A `ref` is the one deliberate way to name an object that
+already exists, and it is safe without a borrow checker for two reasons:
+**it cannot outlive the call it was passed into or the function it was bound
+in**, and **every use is definitely preceded by its binding** — the checker
+tracks the bound set through `if`/`else`, loops and `try`, so a reference
+never names nothing.
+
+```Aoxn
+def bump(n: ref int):                 # a `ref` parameter ...
+    n = n + 1                         # ... writes the caller's variable
+
+def swap[T](a: ref T, b: ref T):      # generic in the OBJECT type
+    t = a
+    a = b
+    b = t
+
+def main() -> int:
+    x = 1
+    bump(ref x)                       # the call SAYS `ref` (it must)
+    print(x)                          # 2
+    r = ref x                         # a reference binding ...
+    r = 5                             # ... is written THROUGH (x is 5)
+    y = 2
+    r = ref y                         # `ref` on the right RE-POINTS r
+    r = 7                             # y is 7; x is still 5
+    p = Point(x=1, y=2)
+    swap(ref p.x, ref p.y)            # fields and array elements name fine
+    return 0
+```
+
+- **Where a reference may exist**: as the whole type of a **parameter
+  (`ref T`)** and as a **local binding (`r = ref x`)**. Nowhere else — a
+  reference is never stored inside another type.
+- **The word is required at both ends.** A `ref` parameter is called
+  `f(ref x)`; a plain `f(x)` is a `type` error, and so is `ref x` handed to a
+  value parameter. A call that may modify its argument says so where the
+  reader looks.
+- **A `ref T` reads as `T`.** Operators, indexing, field access, loops and
+  comprehension bodies need no reference form: `r + 1`, `r.x`, `r[0]` and
+  `for c in r` all read the object.
+- **What may be named**: a variable (a parameter or a local — each lives as
+  long as the frame that holds it), a struct field, an array element, or a
+  path of those (`ref b.pos.x`, `ref xs[i]`). A reference variable forwards
+  the object it names: `ref r` is that object, never the pointer slot. The
+  path is evaluated once, at the call or at the binding.
+- **T** may be `int`, `float`, `bool`, `string`, a struct, an array or a
+  tuple. Not nameable: a nullable (`int | None` is a tagged carrier with no
+  single address, even inside a narrowed branch), a `dict` (already a shared
+  handle), a function pointer (a plain value) and `void`. `ref ref T` is not
+  a type.
+- **It never escapes.** A reference cannot be returned, stored in a struct
+  field, an array, a tuple or a dict, used as a cast target, or passed through
+  a function pointer; a function with a `ref` parameter cannot be a value; a
+  `ref` parameter cannot have a default value. `addr_of(r)` on a reference
+  variable is refused — it already is an address, so forward it. Each is a
+  named `type` error, so nothing reaches codegen.
+- **Bindings.** `r = ref x` declares, or re-points, a reference. Every other
+  `r = e` writes through it and must have `r`'s type. `r: ref int = 5` is an
+  error: a reference starts life bound to an object, never by storing a value
+  through a pointer that points nowhere. Re-pointing across types is an error
+  (`r = ref s` for a string). Re-pointing a reference *parameter* inside a
+  callee moves only the callee's own pointer; the caller's object is
+  untouched.
+- **Definitely bound.** A reference binding must be bound on EVERY path that
+  reaches a use of it. Bindings are function-scoped and nothing else tracks
+  initialisation, so the scope table alone would accept a reference declared
+  inside an `if` and written through after it — an uninitialised pointer. The
+  checker keeps the set of bound references through the function: a binding
+  made in both arms of an `if` (or in the one arm that falls through) is
+  bound after it, and a loop or `try` body keeps nothing it binds. An arm
+  that always leaves (`return`, or a `raise` nothing inside the arm catches)
+  contributes nothing to the join; an arm that may leave by `break` or
+  `continue` is not tracked, which can only reject — bind before the loop.
+  So
+  `if c: r = ref x` followed by `r = 5` is a `type` error naming `r`, while
+  `if c: r = ref x` / `else: r = ref y` followed by `r = 50` compiles.
+  Reference *parameters* are bound by the call and are never subject to this
+  rule.
+- **Generics.** `def swap[T](a: ref T, b: ref T)` binds `T` to the object
+  type, and `ref [T; N]` instantiates per element type and length. A bare
+  type parameter never binds to a reference: `def id[T](x: T)` refuses
+  `id(ref x)`.
+- **`extern def` refuses `ref`.** A C out-parameter has the width of its own
+  declaration (Aoxn `int` is 64 bits; most Win32 and CRT out-parameters are
+  not), so `ref int` would promise something about bytes C does not
+  guarantee. Cross with a raw address (`addr_of(x)` as an `int`) and read it
+  back with `load_i64`.
+- **`ref` is identifier-led**, like `dict` / `fn` / `as`: it is the operator
+  only where a variable could not be followed by what comes next. A struct, a
+  variable, a parameter or a function may still be called `ref`, and
+  `ref = 3`, `ref(i)`, `ref[0]`, `ref.v`, `ref as int` and `ref is None` all
+  keep their old reading.
+- **W001** counts a write through a reference as a use of the binding; a
+  reference binding that is never used again is still reported.
+- Representation: the C pointer to the object's representation
+  (`long long*`, `struct Point*`, `char**`). A `ref` parameter is passed as a
+  pointer, every use of a reference is `(*r)`, and a `ref` argument is `&obj`.
+  There is no runtime and no generated identifier, so a program that does not
+  use `ref` emits byte-identical C.
+- **The self-hosted compiler refuses references by name** (they are
+  Rust-compiler-only, like tuples and comprehensions). `ref` is
+  identifier-led, so a generic parse error would miss the one program that
+  also declares a variable called `ref` (`r = ref x` would read as `r = ref`
+  plus a stray `x`); the stage-2 parser rejects `ref T` and `ref x` with
+  their own message instead. `tests/selfhost_cli.rs` pins the refusal in both
+  stages, and a program that merely uses the word as a name compiles to the
+  same C in both compilers.
 
 ## Platform query
 
@@ -1127,7 +1278,10 @@ Ordered by how much they cost the language's Python parity.
    **`a, b = f()` shipped (unreleased)** on tuple types `(A, B)`, which are
    also return/parameter types; element reads take a literal index.
 3. ~~Default parameter values~~ — **`def f(x: int = 3)` shipped in v0.51.0**
-   (materialized at the call site).
+   (materialized at the call site). ~~References (language-gaps A1)~~ —
+   **`ref T` shipped (unreleased)** as explicit, non-escaping parameters and
+   bindings: value semantics stay the default, and a reference can never be
+   stored, returned, or passed to `extern def` (see §References).
 4. Package layout (`aoxn.toml` / legacy `aoxn.json` `exports` conventions are already honoured;
    publishing conventions are not). Module qualification and selective
    imports **shipped in v0.43.0**.

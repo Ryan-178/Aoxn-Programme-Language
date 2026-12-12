@@ -34,8 +34,25 @@
 > `[e for v in a]` / `{k: v for v in src if p}`) follow the same rule: the
 > stage-2 parser has no `for`-in-a-display production and rejects it with a
 > clean parse error, and a program without a comprehension emits unchanged
-> C, so the fixed point is unaffected. The
-> production CLI remains Rust. The [wiki](../wiki/Self-Hosting.md) is frozen
+> C, so the fixed point is unaffected. References (unreleased, `ref T`
+> parameters and `r = ref x` bindings) are Rust-compiler-only as well, with
+> one difference in HOW they are refused: `ref` is identifier-led, so a
+> generic parse error would miss the one program that also declares a
+> variable called `ref` (`r = ref x` would read as `r = ref` plus a stray
+> `x`). `selfhost/parser.ax` refuses `ref T` and `ref x` **by name**
+> (`is_ref_type` / `is_ref_operator`, the same one-token lookahead the Rust
+> parser uses), so a reference program is a refusal in both stages and a
+> program that only uses the word as a name still compiles to the same C in
+> both compilers — `tests/selfhost_cli.rs` pins both halves. There is no
+> stage-2 mirror: a program without a reference emits unchanged C. The
+> production CLI remains Rust. One shared rule was corrected in BOTH
+> compilers while the definitely-bound rule was proved: the exit verdict
+> behind all-paths-return and the nullable merge. `block_ends_in_exit` in
+> `selfhost/typecheck.ax` mirrors the corrected `try` rule (a `try` leaves
+> only when its body cannot simply complete AND its handler leaves), and
+> `c_block_returns_all` in `selfhost/codegen.ax` now calls the self-hosted
+> checker's `block_returns_all` instead of counting top-level `return`s — so
+> an arm that leaves by `raise` narrows the same variable in both stages. The [wiki](../wiki/Self-Hosting.md) is frozen
 > historical material, not the authority for current status.
 
 ## Current implementation status (2026-11-07)

@@ -15,7 +15,7 @@ repo IS the
 compiler (Rust workspace: root `aoxn` crate + `crates/aoxn-pkg`).
 Language sources use the `.ax` extension. Language rules live in
 `docs/spec.md` (platform policy: `docs/platform-support.md`) 鈥?keep it in sync with `src/parser.rs` + `src/typecheck.rs`
-when the grammar changes. **v0.55.0 snapshot 5 adds a Rust bridge**: `import "./x.rs"` compiles a self-contained Rust file with rustc and binds its `#[no_mangle] extern "C"` functions as ordinary externs (`src/rust.rs`, `docs/rust-interop.md`); rustc is an optional external toolchain like clang. **The unreleased batch adds `sizeof(T)` + `addr_of(x)`** (gap A2): compile-time type sizes and live lvalue addresses, the prerequisite for struct containers; Rust-compiler-only, stage-2 rejects both forms (see the language card's Builtins and `docs/selfhost.md`). **The same batch adds tuples + multiple assignment** (`(A, B)` types, `a, b = f()`), also Rust-compiler-only (stage-2 has no tuple syntax and rejects it cleanly); see the language card's Types/Statements/Expressions and `docs/spec.md` §Tuples. **The same batch adds list/dict comprehensions** (`[e for v in a]`, `{k: v for v in src if p}`), also Rust-compiler-only (stage-2 rejects `for` inside a display cleanly); see the language card's Expressions and `docs/spec.md` §Comprehensions. **Writing or editing `.ax` code: start from the
+when the grammar changes. **v0.55.0 snapshot 5 adds a Rust bridge**: `import "./x.rs"` compiles a self-contained Rust file with rustc and binds its `#[no_mangle] extern "C"` functions as ordinary externs (`src/rust.rs`, `docs/rust-interop.md`); rustc is an optional external toolchain like clang. **The unreleased batch adds `sizeof(T)` + `addr_of(x)`** (gap A2): compile-time type sizes and live lvalue addresses, the prerequisite for struct containers; Rust-compiler-only, stage-2 rejects both forms (see the language card's Builtins and `docs/selfhost.md`). **The same batch adds tuples + multiple assignment** (`(A, B)` types, `a, b = f()`), also Rust-compiler-only (stage-2 has no tuple syntax and rejects it cleanly); see the language card's Types/Statements/Expressions and `docs/spec.md` §Tuples. **The same batch adds list/dict comprehensions** (`[e for v in a]`, `{k: v for v in src if p}`), also Rust-compiler-only (stage-2 rejects `for` inside a display cleanly); see the language card's Expressions and `docs/spec.md` §Comprehensions. **The same batch adds references** (gap A1): explicit, non-escaping `ref T` parameters and `r = ref x` bindings -- value semantics stay the default and a reference can never be stored or returned; Rust-compiler-only, and because `ref` is identifier-led the stage-2 parser refuses it BY NAME (not by construction the way tuples are); see the language card's References and `docs/spec.md` §References. **Writing or editing `.ax` code: start from the
 language card below** (`## Aoxn language card`) -- the whole surface,
 condensed from `docs/spec.md` + the stdlib sources, so a correct program can
 be written first-shot WITHOUT probe files. Update `CHANGELOG.md` on every version bump.
@@ -349,6 +349,7 @@ def main() -> int:            # FIXED shape: no parameters, -> int or -> void
 | `dict[V]` | string-keyed map of one value type; heap handle |
 | `T \| None` | nullable T; the ONLY union form |
 | `fn(A, ...) -> R` | function pointer |
+| `ref T` (unreleased) | non-escaping reference to one live `T`; ONLY a parameter type or a local binding; reads as `T` |
 | `Vec` (stdlib) | growable array of 8-byte slots (int/bool/string-ptr, f64 via views); heap handle |
 
 ### Statements
@@ -476,8 +477,10 @@ v = vec_push(v, 42)           # NOT vec_push(v, 42)
 x = vec_get(v, 0)             # unchecked, C-style
 ```
 A helper that pushes MUST return the `Vec` (or carry it in a state struct
-and use `c = f(c)`); a function that pushes and then recurses cannot return
-a bare `int`. Strings ride slots via `vec_push_str`/`vec_get_str`; f64 via
+and use `c = f(c)`) -- unless it takes it as `ref Vec` (unreleased, see
+References below), in which case `v = vec_push(v, i)` re-points the CALLER's
+handle and the helper may return a bare `int`. Strings ride slots via
+`vec_push_str`/`vec_get_str`; f64 via
 `store_f64`/`load_f64` views; `VecVec` nests vectors.
 
 `None` / `T | None`: widening `T -> T | None` is implicit; narrow with
@@ -499,6 +502,59 @@ address for FFI and `f = p as fn(int) -> int` converts back. `extern def`
 rejects fn-pointer parameters (threads go through
 `CreateThread(0, 0, to_int(f), 0, 0, 0)`).
 
+### References (unreleased, language-gaps A1) -- explicit, non-escaping
+
+```Aoxn
+def bump(n: ref int):              # a `ref` PARAMETER names the caller's object
+    n = n + 1                     # writes the CALLER's variable
+def swap[T](a: ref T, b: ref T):  # T binds to the OBJECT type
+    t = a
+    a = b
+    b = t
+
+def main() -> int:
+    x = 1
+    bump(ref x)                   # the call MUST say `ref` (both ends)
+    r = ref x                     # a reference BINDING ...
+    r = 5                         # ... is written THROUGH (x is 5)
+    y = 2
+    r = ref y                     # `ref` on the right RE-POINTS r
+    r = 7                         # y is 7; x is still 5
+    p = Point(x=1, y=2)
+    swap(ref p.x, ref p.y)        # fields / array elements can be named
+    return 0
+```
+- `ref` exists ONLY as a whole parameter type (`ref T`) or a local binding
+  (`r = ref x`). It reads as `T` everywhere (operators, `r.x`, `r[0]`, loops,
+  comprehension bodies); no other construct knows a reference exists.
+- **Both ends spell it**: `f(ref x)` for a `ref` parameter. `f(x)` is a type
+  error, and so is `ref x` handed to a value parameter.
+- **Nameable**: a variable (param or local), a struct field, an array
+  element, and paths of those (`ref b.pos.x`, `ref xs[i]`); `ref r` FORWARDS a
+  reference variable's object. NOT nameable: a nullable (even inside a
+  narrowed branch), a dict (already a handle), a fn pointer, a temporary
+  (`ref 5`, `ref f()`), `ref ref T`.
+- **It never escapes** (each a named `type` error): not returnable, not a
+  struct field / array / tuple / dict element, not a cast target, not passed
+  through a fn pointer (a fn with a `ref` param is not a value), no default
+  value, and `addr_of(r)` on a reference is refused (it already is an address
+  -- forward it). `extern def` refuses `ref`: a C out-parameter's width is
+  C's (Aoxn `int` is 64 bits), so cross with `addr_of(x)` + `load_i64`.
+- `r: ref int = 5` is an error (start a reference with `r = ref x`); a write
+  through `r` must have `r`'s type; re-pointing across types is an error.
+  Re-pointing a reference PARAMETER inside a callee moves only the callee's
+  own pointer.
+- **A reference BINDING is definitely bound at every use.** `r = ref x`
+  inside a branch, a loop body or a `try` body binds on that path only; a
+  read, a write-through or `ref r` that the checker cannot reach by a path
+  which executed a bind is a `type` error ("reference 'r' may be unbound
+  here"). Both arms binding it is enough, an arm that always leaves
+  contributes nothing, and `break`/`continue` are not tracked (bind before
+  the loop). A `ref` PARAMETER is bound by the call.
+- `ref` is IDENTIFIER-LED like `dict`/`fn`/`as`: a struct, a variable, a
+  parameter or a function may still be called `ref`, and `ref = 3`, `ref(i)`,
+  `ref[0]`, `ref.v`, `ref as int`, `ref is None` all keep the old reading.
+
 ### Errors: two channels
 
 - `raise` / `try` / `except` for a flow the program cannot continue
@@ -507,8 +563,9 @@ rejects fn-pointer parameters (threads go through
   `e = err_new(ERR_PARSE(), "bad port")`, `err_is_ok(e)`, `err_code_name`.
   A payload rides an out-slot the caller owns: `p = out_new()`,
   `out_set_i(p, v)` / `out_get_i(p)` (+ `_f` / `_s`), `out_free(p)` -- the
-  only shape that survives value semantics (mutating a struct parameter
-  inside a callee is discarded).
+  value-semantics shape for a payload the caller INSPECTS. A plain struct
+  parameter is still a copy; a callee that must write the caller's object
+  spells a `ref` parameter (see References above).
 
 ### stdlib.ax core (`import * from "stdlib"`)
 
@@ -599,7 +656,9 @@ if target_os() == "windows":
 ### Does NOT exist (do not try it, do not probe for it)
 
 Closures/lambdas; classes/methods/inheritance; enums, tagged unions, `Any`
-(the only union is `T | None`); tuple PACKING/star-args (`f(*(a, b))`,
+(the only union is `T | None`); storable or returnable references (`ref` is
+only ever a parameter type or a local binding) and `ref` on `extern def`;
+tuple PACKING/star-args (`f(*(a, b))`,
 `a, *rest = t`), nested destructuring (`(a, b), c = t`), tuple equality;
 set literals; generators/`yield`; `with`;
 decorators; a `char` type; implicit numeric conversions; truthiness
@@ -616,20 +675,24 @@ stdin (no `input()`); `inf`/`nan` literals (`math.NaN()` / `math.Inf()`);
   second, OPTIONAL toolchain** for `.rs` imports (see the Rust interoperability
   section). clang Resolution order: `AOXN_CLANG` env 鈫?PATH 鈫?repo-local
   `LLVM\bin\clang.exe` 鈫?`C:\Program Files\LLVM\bin\clang.exe`. The
-  `E:\llvm` install on this machine survives purely as clang's home 鈥?
+  LLVM install on this machine (`C:\Program Files\LLVM`, see the next bullet) survives purely as clang's home 鈥?
   no LLVM library is probed, linked, or shipped since v0.29.0 (`build.rs`,
   `src/llvm.rs`, `src/codegen.rs` are deleted).
-- **On this dev machine clang lives at `E:\llvm\bin\clang.exe`**
-  (LLVM 23.1.2, verified 2026-11-14). `C:\Program Files\LLVM` does NOT
-  exist on this machine — an earlier note claiming the opposite was wrong.
-  When setting `AOXN_CLANG` explicitly use
-  `AOXN_CLANG="E:/llvm/bin/clang.exe"`; bare invocations work when
-  `E:\llvm\bin` is on PATH. **A stale `AOXN_CLANG` pointing at a path that
-  no longer exists is a split failure**: the Rust resolver falls back and
-  every Rust-side test passes, but the selfhost driver uses the env value
-  VERBATIM (`_spawnvp`), so all five selfhost driver tests fail with
-  "clang failed ... exit 127". That exact signature means "the AOXN_CLANG
-  path is dead", not a codegen bug. rustc is at `~/.cargo/bin/rustc`
+- **On this dev machine clang lives at `C:\Program Files\LLVM\bin\clang.exe`**
+  (LLVM 23.1.0, verified 2026-12-12). **`E:\llvm` does NOT exist** — the
+  note that placed clang there (`E:\llvm\bin\clang.exe`, "LLVM 23.1.2,
+  verified 2026-11-14") described an earlier state of this machine, and an
+  even older note had it right the first time. The path has moved at least
+  once, so **never set `AOXN_CLANG` from memory: check that the path exists
+  first, or leave the variable unset** (the resolver finds the system
+  install; no LLVM directory is on PATH here). **A stale `AOXN_CLANG`
+  pointing at a path that no longer exists is a split failure**: the Rust
+  resolver falls back and every Rust-side test passes, but the selfhost
+  driver uses the env value VERBATIM (`_spawnvp`), so all five selfhost
+  driver tests fail with "clang failed ... exit 127". That exact signature
+  means "the AOXN_CLANG path is dead", not a codegen bug (it happened again
+  on 2026-12-12: 236 pipeline tests green, the five selfhost driver tests
+  red, until the variable was unset). rustc is at `~/.cargo/bin/rustc`
   (rustup shim); Git Bash needs `PATH="$HOME/.cargo/bin:$PATH"`.
 - clang auto-detects MSVC Build Tools, which must be installed (Rust host is
   x86_64-pc-windows-msvc) for the final link. User programs needing C
@@ -1104,6 +1167,27 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   `print(f(x))` with a raising `f` prints the zero return value before the
   hop 鈥?fixing it means hoisting raising args out of the call, in
   `codegen_c.rs` AND the selfhost mirror.
+- **ONE exit verdict, four readers (unreleased).** `block_returns_all` /
+  `stmt_guarantees_return` in `src/typecheck.rs` answer "does every path
+  through this block leave it?" for all-paths-return, "no unreachable
+  statements", the nullable merge after an `if`, and the definitely-bound set
+  of a reference binding (`Tc::ref_bound` + `require_bound` + `merge_bound`).
+  Two rules are load-bearing. (1) **A `try` is an exit only when its body can
+  only end in a `return`/`raise` AND its handler always leaves** -- "the
+  handler decides" alone read `try: pass / except: return 0` as leaving: a
+  non-void function could fall off its end, a valid `return 2` after such a
+  `try` was "unreachable", and an `if` with that arm and `else: r = ref x`
+  was followed by an ACCEPTED write through an uninitialised pointer. (2)
+  **The emitter reads the checker's function, never a copy**: the C-side
+  `block_returns_all` used to count a top-level `return` only, so an arm
+  leaving by `raise` narrowed `p` for the checker and not for codegen
+  ("internal error: field access on P | None in type hint"). Both mirrors
+  follow -- `block_ends_in_exit` in `selfhost/typecheck.ax`, and
+  `c_block_returns_all` in `selfhost/codegen.ax` calls the self-hosted
+  checker's verdict. A `raise` always leaves the block being asked about:
+  `block_returns_all` passes try_depth 0 ON PURPOSE (an arm's raise leaves
+  the arm even when an outer `try` catches it) -- do not "fix" it to thread
+  the real depth. Pinned by `a_try_whose_body_can_complete_is_not_an_exit`.
 - **`dict[V]` is a HEAP HANDLE (v0.40.0), not a value** 鈥?`struct
   ax_dict_V*` over parallel key/value arrays, like the UI's `TableModel` and
   the web `FileTable`. The first spelling passed the 4-word struct by value
@@ -1134,6 +1218,48 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   `resolve_ty_node` call site must assign the returned CState, and array
   replication (`[x] * N`) must be part of the hint (`ival`) or the binding gets
   an `ax_a_*_1` type while the expression is `_N`.
+- **References (unreleased, language-gaps A1) are explicit and
+  NON-ESCAPING.** `Type::Ref(T)` may only be the whole type of a parameter or
+  of a local binding; that restriction IS the safety argument (a reference
+  cannot outlive the call or the frame), so do not relax it without a
+  lifetime story. Traps, all pinned in `tests/pipeline.rs` (`ref_*`) and
+  `tests/selfhost_cli.rs`:
+  - **`ref` is identifier-led** (the `dict`/`fn`/`as` precedent). The
+    operator is recognized only when the next token cannot follow a variable
+    (`ref_operand` in `src/parser.rs`); `as` and `is` are excluded by name
+    because they are identifier-led operators themselves.
+    `selfhost/parser.ax` mirrors the lookahead (`is_ref_operator` /
+    `is_ref_type`) to refuse it BY NAME -- unlike tuples, a generic parse
+    error would NOT catch the one program that also declares a variable
+    called `ref` (`r = ref x` reads as `r = ref` plus a stray `x`, a
+    different program). Keep the two lookaheads identical.
+  - **The checker holds the escape line in three places**: `contains_ref`
+    for every position that STORES a type (return, struct field, cast), the
+    `RefOf` arm of `check_expr` for every VALUE position, and
+    `check_arg_against` for the two call spellings. One hole worth knowing:
+    `d: dict[ref int] = {}` takes its type from the annotation ALONE (the
+    empty-dict shortcut), so an annotated binding must be checked with
+    `contains_ref` -- no initializer ever gets the chance to disagree with it.
+  - **A bare type parameter never binds to a reference** (`unify`): `T :=
+    ref int` would put a reference where the caller never spelled `ref`.
+    `ref T` unifies element-wise, so `T` binds to the OBJECT type and the
+    instance key is the object's (`swap.i`, not `swap.ri`).
+  - **Codegen is the pointer translation and nothing more**: a `ref`
+    parameter is `T*`; the `Var` arms of `emit_lvalue`/`emit_expr_inner` emit
+    `(*p)` for a reference local; the Let arm assigns the POINTER for a
+    `ref x` right side and writes through `(*p)` for a value; `emit_call`
+    emits the ADDRESS for a `ref` parameter. `emit_ref_text` FORWARDS a
+    reference variable's own pointer (`r`, never `&r` -- that is a `T**`
+    read back as `T`). No runtime, no generated identifier: a program without
+    `ref` emits byte-identical C, so the fixed point needs no mirror.
+  - **W001**: a write through a reference marks the binding read
+    (`local_reads` in the write-through arm); a never-used reference binding
+    still warns.
+  - **`extern def` refuses `ref`** on purpose: Aoxn `int` is 64 bits and a C
+    out-parameter usually is not, so `ref int` would silently misread it.
+    The crossing stays `addr_of(x)` + `load_i64`.
+  - A reference to a nullable is refused even inside a narrowed branch (the
+    C slot is the `ax_opt` carrier) -- the same rule as `addr_of`.
 - Arrays `[T; N]` and structs are first-class value types (copy on
   assignment/param/return). Indexing is unchecked (C-style); struct fields by
   name; construction requires every field by name (`Point(x=1, y=2)`).
@@ -1314,7 +1440,11 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   namespace/selective imports, tuples (the stage-2 parser has no tuple
   syntax and rejects it cleanly, so stage-2 never emits different C for a
   tuple program), comprehensions (stage-2 rejects `for` inside a display the
-  same way), build-command caching (run only),
+  same way), references (`ref` is identifier-led, so stage-2 refuses `ref T`
+  and `ref x` BY NAME in `selfhost/parser.ax` -- a generic parse error would
+  miss a program that also declares a variable called `ref`; a program that
+  only uses the word as a name compiles to the same C in both compilers),
+  build-command caching (run only),
   and full doctor parity (no installed-root/examples rows, no arch in
   `platform`, smoke compiles but does not capture child output). Imported
   symbols are reported against the entry path because the loader has no file
