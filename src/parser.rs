@@ -478,6 +478,16 @@ impl Parser {
     }
 
     fn ty(&mut self) -> Result<Type, Diag> {
+        // `ref T` — a non-escaping reference (unreleased, language-gaps A1).
+        // `ref` stays identifier-led like `dict`/`fn`: a struct may still be
+        // called `ref`. It is the reference spelling only when a TYPE
+        // follows it; anything else (`ref,` / `ref:` / `ref)`) keeps naming
+        // the struct, so no program that compiled before changes meaning.
+        if matches!(self.peek(), Tok::Ident(n) if n == "ref") && matches!(self.peek2(), Tok::TyInt | Tok::TyFloat | Tok::TyBool | Tok::TyString | Tok::TyVoid | Tok::None | Tok::Ident(_) | Tok::LBracket | Tok::LParen) {
+            self.bump();
+            let inner = self.ty()?;
+            return Ok(Type::Ref(Box::new(inner)));
+        }
         // `fn(int, string) -> int` — a function-pointer type (v0.40.0). `fn`
         // is identifier-led so that `fn = node` in the self-hosted compiler
         // keeps parsing as an assignment.
@@ -1228,6 +1238,18 @@ impl Parser {
     fn unary_expr(&mut self) -> Result<Expr, Diag> {
         let pos = self.pos();
         match self.peek() {
+            // `ref x` — take the address of a live lvalue (unreleased,
+            // language-gaps A1). Identifier-led like `as`/`is`, and it is the
+            // operator only when something that CANNOT follow a variable
+            // comes next (a name or a literal): `ref = 3`, `ref(i)`, `ref[0]`
+            // and `ref.f` all keep reading a variable called `ref`. The
+            // operand binds at the postfix level, so `ref a.b[i]` is the
+            // address of that element and `ref a + b` is `(ref a) + b`.
+            Tok::Ident(n) if n == "ref" && ref_operand(self.peek2()) => {
+                self.bump();
+                let expr = Box::new(self.postfix()?);
+                Ok(Expr::RefOf { expr, pos })
+            }
             Tok::Minus => {
                 self.bump();
                 let e = self.unary_expr()?;
@@ -1552,6 +1574,23 @@ impl Parser {
 
 
 
+
+/// may this token start the operand of the prefix `ref`? (unreleased,
+/// language-gaps A1)
+///
+/// The test is "can this follow a variable named `ref`?". A name or a
+/// literal cannot, so there the word is the operator. `as` and `is` are the
+/// two exceptions among names: they are identifier-led operators, so
+/// `ref as int` and `ref is None` keep reading a variable called `ref`
+/// (everything else that can follow an operand — `=`, `(`, `[`, `.`, an
+/// operator, `in`, `not in` — is not a name and is not listed here).
+fn ref_operand(t: &Tok) -> bool {
+    match t {
+        Tok::Ident(n) => n != "as" && n != "is",
+        Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::True | Tok::False | Tok::None | Tok::FStr(_) | Tok::LBrace => true,
+        _ => false,
+    }
+}
 
 /// Flatten a `Var`/`Field` chain into the dotted spelling `a.b.c`.
 ///

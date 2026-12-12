@@ -1092,8 +1092,14 @@ def stmt_guarantees_return(c: CState, stmt: int, try_depth: int) -> int:
             return 1
         return 0
     if t == N_TRY():
-        handler = node_child(c.p, stmt)
-        handler = node_next(c.p, handler)
+        body = node_child(c.p, stmt)
+        handler = node_next(c.p, body)
+        # the body may raise into the handler, so the handler decides whether a
+        # raise leaves -- but only once the body is known to END in a return or
+        # a raise: a body that can simply complete falls through to the
+        # statement after the `try` (mirrors stmt_guarantees_return)
+        if block_ends_in_exit(c, body) == 0:
+            return 0
         return block_returns_all(c, handler, 0)
     if t == N_IF():
         then_b = node_child(c.p, stmt)
@@ -1105,6 +1111,37 @@ def stmt_guarantees_return(c: CState, stmt: int, try_depth: int) -> int:
         if else_b == -1:
             return 0
         return block_returns_all(c2, else_b, 0)
+    return 0
+
+# every path through the block ends in a return or a raise -- asked of the
+# body of a `try`, where a raise lands in that try's own handler
+def block_ends_in_exit(c: CState, block: int) -> int:
+    st = node_child(c.p, block)
+    while st != -1:
+        if stmt_ends_in_exit(c, st) == 1:
+            return 1
+        st = node_next(c.p, st)
+    return 0
+
+def stmt_ends_in_exit(c: CState, stmt: int) -> int:
+    t = node_tag(c.p, stmt)
+    if t == N_RETURN() or t == N_RAISE():
+        return 1
+    if t == N_IF():
+        then_b = node_child(c.p, stmt)
+        then_b = node_next(c.p, then_b)
+        if block_ends_in_exit(c, then_b) == 0:
+            return 0
+        else_b = node_next(c.p, then_b)
+        if else_b == -1:
+            return 0
+        return block_ends_in_exit(c, else_b)
+    if t == N_TRY():
+        body = node_child(c.p, stmt)
+        if block_ends_in_exit(c, body) == 0:
+            return 0
+        handler = node_next(c.p, body)
+        return block_ends_in_exit(c, handler)
     return 0
 
 # ---- statements ----

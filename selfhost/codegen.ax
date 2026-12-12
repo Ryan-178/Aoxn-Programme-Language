@@ -696,14 +696,14 @@ def g_narrow_target(g: Gen, cond: int) -> Narrow:
         return Narrow(ok=1, name=name, then_ty=inner, else_ty=g.c.t_none)
     return Narrow(ok=1, name=name, then_ty=g.c.t_none, else_ty=inner)
 
-# codegen's exit rule for narrowing: only `return` counts
+# codegen's exit rule for narrowing: THE CHECKER'S, not a second copy. The
+# latch after an `if` decides which narrowed type the following code reads,
+# and the checker typed that code with its own verdict, so the two may never
+# disagree (this used to count a top-level `return` only, and an arm that left
+# by `raise` / a nested `if` / a `try` left a `T | None` in the emitter's
+# hand). Mirrors `block_returns_all` in src/codegen_c.rs.
 def c_block_returns_all(c: CState, block: int) -> int:
-    st = node_child(c.p, block)
-    while st != -1:
-        if node_tag(c.p, st) == N_RETURN():
-            return 1
-        st = node_next(c.p, st)
-    return 0
+    return block_returns_all(c, block, 0)
 
 # declare a binding in the function's declaration block on first use
 def declare(g: Gen, name: string, ty: int) -> Gen:

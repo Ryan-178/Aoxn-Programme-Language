@@ -23,7 +23,17 @@ fuzz suite -- token soup plus mutations of nine valid programs -- pinning that
 arbitrary input never panics the compiler (it is reported as a diagnostic),
 and two `T | None` conformance fixes (a plain `T` may be returned from a
 `T | None` function; a narrowed nullable struct answers field reads and
-writes); CHANGELOG
+writes). It also corrects one checker verdict -- "does every path through
+this block leave it?": a `try` whose body can simply complete is no longer an
+exit (it let a non-void function fall off its end, and flagged a reachable
+`return` as unreachable), and the emitter now reads the checker's verdict
+instead of a weaker copy (an arm leaving by `raise` used to fail with an
+internal error). Explicit, non-escaping references -- `def bump(n: ref int)`
+and `r = ref x` -- close language-gaps A1 while value semantics stay the
+default: the word is required at both the call and the declaration, a
+reference reads as `T`, a reference binding is proved bound at every use, and
+it can never be stored, returned or handed to `extern def`;
+CHANGELOG
 `[Unreleased]` tracks them and no release is implied.
 The TS front end is a subset, not a JS runtime. TOML package management, CSS
 assets, two API SDKs and a separate Tauri/Monaco IDE are included.
@@ -106,9 +116,12 @@ cargo test -p aoxn --locked
 cargo test -p aoxn-pkg --locked
 ```
 
-These are commands, not this batch execution results; no current test totals or
-new security audit results are claimed. Windows package tests use
-`bash run_pkg_tests.sh` (Smart App Control workaround). IDE checks run separately:
+Measured on this tree (2026-12-12, Windows x86_64, clang 23.1.0):
+`cargo test -p aoxn --no-fail-fast` passed 465 tests with 0 failures (243 of
+them in `tests/pipeline.rs`), and the package suite -- `bash
+run_pkg_tests.sh`, the Smart App Control workaround -- passed 116 with 0
+failures. That is one machine's run of the compiler and package crates, not
+a security audit, and it says nothing about CI. IDE checks run separately:
 `pnpm --dir ide test`, `pnpm --dir ide typecheck`, and
 `cargo test --manifest-path ide/src-tauri/Cargo.toml`.
 
@@ -123,11 +136,18 @@ AOXN_NO_CACHE=1 disables the build/run cache and AOXN_CACHE_DIR relocates it.
 C externs are fixed-arity; int is C long long, bool is C int. Rust bindings
 accept exact scalar ABI pairs. Strings are NUL-terminated bytes; string bounds
 clamp but arrays/raw memory are unchecked. Concatenation leaks; no GC, sandbox
-or addr_of lifetime checking exists. Selfhost parity/fixed-point checks cover
+or addr_of lifetime checking exists. A `ref` parameter or binding is a checked
+alias, not a safety net: the compiler guarantees exactly two things -- it
+cannot outlive the call or the function it was bound in, and a reference
+binding is proved bound at every use (no read or write goes through an
+uninitialised pointer) -- and nothing else (indexing through one is as
+unchecked as `xs[i]`, and two references to one object are the programmer's
+job -- there is no borrow checker). Selfhost parity/fixed-point checks cover
 subsets, not full equivalence. Namespace/selective imports, defaults,
-sizeof/addr_of, tuples, comprehensions, .rs/CSS imports and package commands
-remain outside the selfhost surface (tuple and comprehension syntax are clean
-stage-2 parse errors); the Rust CLI is the production entry point.
+sizeof/addr_of, tuples, comprehensions, references, .rs/CSS imports and package
+commands remain outside the selfhost surface (tuple and comprehension syntax
+are clean stage-2 parse errors; `ref` is refused by name because the word is
+identifier-led); the Rust CLI is the production entry point.
 
 References: [spec](docs/spec.md), [stdlib](docs/stdlib.md),
 [Rust interop](docs/rust-interop.md), [C compatibility](docs/c-compatibility.md),
@@ -152,7 +172,15 @@ Aoxn 使用 Python 风格
 结束打印 SUMMARY）与字典哈希索引（查找平均 O(1)，插入序与 `dict_del`
 语义不变）、固定种子的模糊测试套件（词法碎片 + 九个合法程序的结构化变异，任意
 输入不会令编译器 panic，一律作为诊断上报），以及两处 `T | None` 一致性修复
-（普通 `T` 可直接作为 `T | None` 函数的返回值；收窄后的可空结构体支持字段读写），
+（普通 `T` 可直接作为 `T | None` 函数的返回值；收窄后的可空结构体支持字段读写）；
+另修正了检查器的一个判定——「这段代码的每条路径是否都会离开」：body 能正常走完的
+`try` 不再算退出（原先会让非 void 函数走到末尾没返回，并把可达的 `return` 误报为
+unreachable），codegen 也改为直接使用检查器的判定而不是一份更弱的副本（以 `raise`
+离开的分支原先会报 internal error）。另有显式且不可逃逸的引用（`def bump(n: ref int)`、
+`r = ref x`，补上 language-gaps
+A1；值语义仍是默认：调用与声明两端都要写 `ref`，引用读作 `T`，引用绑定在每个使用点
+都已证明绑定，不能被存储、返回，
+也不能交给 `extern def`），
 记录在 CHANGELOG 的 `[Unreleased]` 中，不代表发布。TS 前端为
 子集，另有 TOML 包管理、CSS、两个 SDK 和独立 IDE。
 
@@ -182,16 +210,24 @@ http_macos_native.rs 的系统 libcurl Rust 桥，需要 rustc 和 libcurl 开�
 返回运行时错误。macOS 改用 stdlib/net/http_macos；Windows 仍用 WinHTTP 和
 -l winhttp，无需 provider。自举 CLI 不支持 .rs 导入。
 
-英文节列出开发命令，不是本批执行结果；不声明实时测试总数或新安全审计。根包、包
-管理器和 IDE 分别测试，Windows 包测试用 bash run_pkg_tests.sh。check/c/symbols
+本树实测（2026-12-12，Windows x86_64，clang 23.1.0）：
+`cargo test -p aoxn --no-fail-fast` 465 项全过、0 失败（其中 `tests/pipeline.rs`
+243 项）；包管理器套件（`bash run_pkg_tests.sh`，Smart App Control 规避脚本）
+116 项全过、0 失败。这是编译器与包两个 crate 在单机上的一次运行，不是安全审计，
+也不代表 CI。check/c/symbols
 不调用工具链；test 的发现阶段不需要 clang，随后像 build 一样编译并运行；build/run
 需 clang，.rs 另需 rustc。--O0 至 --O3 默认 O3；
 AOXN_CLANG/AOXN_RUSTC 指定工具，AOXN_HOME/AOXN_STDLIB 指定路径，AOXN_NO_CACHE=1
 禁用缓存，AOXN_CACHE_DIR 迁移缓存。C extern 固定参数，int 对应 C long long，bool
 对应 C int；Rust 桥只接受精确标量 ABI。字符串是 NUL 结尾字节，字符串边界 clamp，
-数组/裸内存不检查；拼接泄漏，无 GC、无沙箱，addr_of 无生命周期检查。自举固定点
+数组/裸内存不检查；拼接泄漏，无 GC、无沙箱，addr_of 无生命周期检查。`ref`
+参数/绑定是受检查的别名，不是安全网：编译器恰好保证两件事——它活不过那次调用或所在
+函数，且引用绑定在每个使用点都已证明绑定（不会有读写穿过未初始化的指针）——除此之外
+不保证任何事：经引用的下标与 `xs[i]` 一样不检查，指向同一对象的两个引用由程序员
+负责（没有借用检查）。自举固定点
 与直接 C 比较只覆盖测试子集；命名空间/选择性导入、默认参数、sizeof/addr_of、
-元组、推导式（stage-2 解析器给出干净的语法错误）、.rs/CSS 导入、`test` 和包命令
+元组、推导式（stage-2 解析器给出干净的语法错误）、引用（`ref` 是上下文词，
+stage-2 解析器点名拒绝）、.rs/CSS 导入、`test` 和包命令
 在其范围外，生产入口仍为 Rust CLI。
 
 参阅[规范](docs/spec.md)、[标准库](docs/stdlib.md)、[安全政策](SECURITY.md)、

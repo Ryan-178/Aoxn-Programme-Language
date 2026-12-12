@@ -96,7 +96,19 @@ self-hosted subset unless a fixture proves otherwise. `sizeof(T)` and `addr_of(x
 (unreleased) are Rust-compiler-only: the selfhost parser has no type-argument call
 form and no `addr_of` builtin, so a program using them is rejected there, never
 silently miscompiled. Programs that use neither emit byte-identical C, which is
-what keeps the fixed point true without a stage-2 mirror. Embedded NUL escapes and
+what keeps the fixed point true without a stage-2 mirror. References
+(unreleased, `ref T` parameters and `ref x` bindings) are Rust-compiler-only in
+the same way; the selfhost parser refuses them **by name** instead of through a
+generic parse error, because the word is identifier-led and a generic error
+would miss a program that also declares a variable called `ref`
+(`tests/selfhost_cli.rs` pins the refusal in both stages and the identical C for
+a program that only uses the word as a name). The exit verdict that the
+definitely-bound rule shares with all-paths-return and the nullable merge was
+corrected on both sides at once (`block_ends_in_exit` in
+`selfhost/typecheck.ax`; `c_block_returns_all` in `selfhost/codegen.ax` calls
+the self-hosted checker's `block_returns_all`), so a `try` whose body can
+complete, and an arm that leaves by `raise`, are read the same way by both
+compilers. Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same
@@ -253,7 +265,9 @@ cargo check --workspace --tests --target x86_64-unknown-linux-gnu
 ## Deferred work
 
 No new support is introduced here for C source import, arbitrary struct-by-value
-externs, variadic externs, `sizeof`, taking a struct address, general references,
+externs, variadic externs, `sizeof`, taking a struct address, general references
+(the Rust compiler's non-escaping `ref` parameters and bindings have no selfhost
+mirror; storable or returnable references exist nowhere),
 closures or GC. Porting newer Rust-only language features into selfhost is a
 separate project. Documentation cleanup outside this compatibility boundary and
 changes to the frozen `wiki/` are not part of this work.

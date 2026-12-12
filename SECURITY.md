@@ -7,8 +7,8 @@
 **Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-5`
 (2026-11-16).** Fixes target current
 0.55.x. The tree also carries unreleased f-string format specifiers, tuples,
-list/dict comprehensions, the hashed dict index and the
-`aoxn test` runner (CHANGELOG `[Unreleased]`). Windows is first-class; Linux has an established compiler/stdlib/X11
+list/dict comprehensions, the hashed dict index, the
+`aoxn test` runner and explicit non-escaping references (`ref`; CHANGELOG `[Unreleased]`). Windows is first-class; Linux has an established compiler/stdlib/X11
 baseline. The Linux HTTP, installer, socket and doctor changes were natively
 validated on 2026-11-16 (PR #11: Ubuntu 22.04/24.04 x86_64, Ubuntu 24.04 ARM64,
 macOS, Windows); Alpine/musl and native Wayland remain unverified. See
@@ -39,7 +39,25 @@ C externs are fixed-arity; int is C long long, bool is C int. Wrong signatures
 can link yet cause UB. Rust bindings accept exact i64/f64/C character pointer/
 void pairs, not arbitrary Rust types. Strings are NUL-terminated bytes; string
 bounds clamp, arrays/raw memory do not. sizeof/addr_of add no lifetime/ownership/
-alias checks; struct parameters remain copies. Tuple elements are addressed by a
+alias checks; struct parameters remain copies. A `ref` parameter or binding
+(unreleased) is a CHECKED alias with exactly two guarantees: it cannot
+outlive the call it was passed into or the function it was bound in, because
+the checker refuses every position that could store or return one (return
+types, struct fields, array/tuple/dict elements, cast targets, function-pointer
+passage, defaults) and requires the word `ref` at both the call and the
+declaration; and a reference binding is proved bound at every use, so no read
+or write goes through an uninitialised pointer (a binding made inside a
+branch, a loop body or a `try` body is usable only where every path to that
+point executed a bind). The second guarantee rests on the checker's exit
+verdict, which counts a `try` as leaving only when its body cannot simply
+complete and its handler leaves; `break`/`continue` are not tracked, which
+can only reject. It adds no runtime check: `ref xs[i]` takes the element's address
+after the same UNCHECKED index `xs[i]` uses, re-pointing a reference parameter
+inside a callee is invisible to the caller, two references to one object (or a
+reference beside the plain variable) can alias, and there is no borrow
+checker. Nullables, dicts and function pointers cannot be named, and `extern
+def` refuses `ref` (a C out-parameter's width is not Aoxn's `int`). A program
+that does not use `ref` emits byte-identical C. Tuple elements are addressed by a
 compile-time literal index that is range-checked by the checker (no OOB index
 can reach the emitted C), and tuples copy by value like structs. A
 comprehension lowers to a generated helper that iterates the SOURCE's own
@@ -113,14 +131,17 @@ Doctor checks portable modules and native backend/provider source completeness
 and runs a smoke program, not every library/TLS/GUI. Optional rustc discovery
 does not prove bridge linking. Deterministic C, parity and fixed points cover
 finite subsets, not full equivalence or security. CI configuration does not
-prove this changed tree ran. No fresh audit results/test totals are asserted.
+prove this changed tree ran. The one fresh number is a local test run, not
+an audit: on 2026-12-12 (Windows x86_64, clang 23.1.0) `cargo test -p aoxn
+--no-fail-fast` passed 465 tests and `bash run_pkg_tests.sh` 116, with 0
+failures; no other platform was run.
 Review lockfiles and rerun audits. The existing IDE glib exception stays in
 ide/src-tauri/audit.toml, not newly endorsed by this update.
 
 ## 中文
 
 编译器 0.55.0，已发布预发布标签 **v0.55.0-snapshot-5**（2026-11-16），修复当前
-0.55.x；树中另有未发布的 f-string 格式化说明符、元组/多返回值、列表/字典推导式、字典哈希索引与 `aoxn test` 运行器（CHANGELOG `[Unreleased]`）。Windows 为一等平台，Linux 已有编译器/库/X11 基线；本批 HTTP/安装器/
+0.55.x；树中另有未发布的 f-string 格式化说明符、元组/多返回值、列表/字典推导式、字典哈希索引、`aoxn test` 运行器与显式不可逃逸的引用 `ref`（CHANGELOG `[Unreleased]`）。Windows 为一等平台，Linux 已有编译器/库/X11 基线；本批 HTTP/安装器/
 socket/doctor 已由 2026-11-16 PR #11 原生验证（Ubuntu 22.04/24.04 x86_64、
 Ubuntu 24.04 ARM64、macOS、Windows）；Alpine/musl 与原生 Wayland 仍未验证；
 Intel macOS 无独立原生证据。
@@ -133,7 +154,17 @@ Intel macOS 无独立原生证据。
 请用系统/容器隔离。路径/环境/链接配置由用户控制；缓存可信可替换原生代码，不可与
 不可信用户共享。零编译器依赖不消除其他供应链风险。C extern 固定参数，int=C long long、
 bool=C int，错误声明可产生 UB；Rust 只支持精确标量 ABI。字符串 NUL 结尾且边界 clamp，
-数组/裸内存不检查。sizeof/addr_of 无生命周期/所有权检查，结构体参数是副本；元组元素
+数组/裸内存不检查。sizeof/addr_of 无生命周期/所有权检查，结构体参数是副本；
+`ref` 参数/绑定（未发布）是**受检查的别名**，恰好保证两件事：活不过被传入的那次调用
+或被绑定的那个函数——检查器拒绝一切可能存储或返回引用的位置（返回类型、结构体字段、
+数组/元组/字典元素、cast 目标、经函数指针传递、默认值），并要求调用与声明两端都写
+`ref`；以及引用绑定在每个使用点都已证明绑定，不会有读写穿过未初始化的指针（在分支、
+循环体或 `try` 体内绑定的引用，只在每条到达路径都执行过绑定的位置可用）。第二条依赖
+检查器的「必然退出」判定：`try` 只有在 body 不可能正常走完且 handler 必然离开时才算
+离开；`break`/`continue` 不追踪，只会多拒、不会放过。它不新增运行时检查：`ref xs[i]` 与 `xs[i]` 用同一个未检查的下标取地址，
+在被调函数里重新指向引用参数对调用方不可见，指向同一对象的两个引用（或引用与原变量
+并存）可能互为别名，且没有借用检查。nullable、dict、函数指针不可被引用，`extern def`
+拒绝 `ref`（C 出参的宽度不是 Aoxn 的 `int`）；不用 `ref` 的程序 C 逐字节不变。元组元素
 只能用编译期字面量下标读取且由检查器做范围校验（越界下标无法进入生成的 C），元组按值
 复制；推导式降为生成辅助函数，按源自身长度迭代（定长数组的静态 N、字典的实时键数，
 字符串走与 `s[i]` 相同的 clamp 取字节），不新增未检查访问，捕获的局部按值传入；字典查找
@@ -166,5 +197,8 @@ IDE 文件/预览受限，但 Terminal shell 仅初始 cwd 受限，不可无授
 Rust，预览限 16 MiB。CSS 检查输出名，URL 不控制根；Tailwind 不偷偷装 Node。
 
 doctor 检查源文件并跑小程序，不证明全部库/TLS/GUI；rustc 行不证明可链接。parity/
-固定点仅有限子集，非安全审计；CI 配置不证明修改树执行。不声明新审计/测试数，须重审
+固定点仅有限子集，非安全审计；CI 配置不证明修改树执行。唯一的新数字是一次本地测试
+运行，不是审计：2026-12-12（Windows x86_64，clang 23.1.0）
+`cargo test -p aoxn --no-fail-fast` 465 项、`bash run_pkg_tests.sh` 116 项，均 0 失败；
+未在其他平台运行。须重审
 锁文件。glib 例外仍在 ide/src-tauri/audit.toml，本次不重新背书。

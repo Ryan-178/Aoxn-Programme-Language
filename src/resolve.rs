@@ -93,6 +93,8 @@ impl Flattened {
             Type::Struct(n) => Type::Struct(self.source_name(n)),
             Type::Opt(i) => Type::Opt(Box::new(self.source_type(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.source_type(i))),
+            Type::Ref(i) => Type::Ref(Box::new(self.source_type(i))),
+            Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.source_type(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.source_type(elem)), len: *len },
             Type::FnPtr { ret, params } => Type::FnPtr {
                 ret: Box::new(self.source_type(ret)),
@@ -744,6 +746,7 @@ impl<'a> Ctx<'a> {
             Type::Struct(name) => Type::Struct(self.name_in(name)),
             Type::Opt(i) => Type::Opt(Box::new(self.ty(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.ty(i))),
+            Type::Ref(i) => Type::Ref(Box::new(self.ty(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.ty(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.ty(elem)), len: *len },
             Type::FnPtr { ret, params } => Type::FnPtr {
@@ -847,6 +850,10 @@ impl<'a> Ctx<'a> {
                 }
             }
             Expr::Unary { expr, .. } => self.expr(expr),
+            // `ref a.b[i]` (unreleased, A1): the path to the object is an
+            // ordinary expression — `a` may name a module, the index may
+            // call a module function — so it resolves like any other read
+            Expr::RefOf { expr, .. } => self.expr(expr),
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);
                 self.expr(rhs);
