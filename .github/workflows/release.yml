@@ -115,6 +115,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/aoxn-setup/*
+          # a `-snapshot-N` tag is a pre-release, never "latest"; the
+          # compiler version stays 0.55.0 on every snapshot tag
+          prerelease: ${{ contains(github.ref_name, 'snapshot') }}
           body: |
             ## Aoxn ${{ github.ref_name }} — Windows
 

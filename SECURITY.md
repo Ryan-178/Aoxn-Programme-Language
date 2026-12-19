@@ -4,16 +4,16 @@
 
 ### Scope and reporting
 
-**Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-5`
-(2026-11-16).** Fixes target current
-0.55.x. The tree also carries an unreleased batch tracked in CHANGELOG
-`[Unreleased]`: f-string format specifiers, tuples with multiple assignment,
-list/dict comprehensions, the `aoxn test` runner, the hashed dict index,
-explicit non-escaping references (`ref`), `TVec`, checked division + wrap-around
-overflow, `inf`/`nan` literals + `to_bits`/`from_bits`, `extern def`
-function-pointer callback parameters, `set[T]`, struct methods, operator
-overloading, `with` statements, multiple array length parameters + `where`
-constraints, and `enum` tagged unions with `match` plus `Any`. Windows is
+**Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-6`
+(2026-12-19).** Fixes target current
+0.55.x. The tree carries the features accumulated since snapshot 5
+(CHANGELOG `[0.55.0-snapshot-6]`): f-string format specifiers, tuples with
+multiple assignment, list/dict comprehensions, the `aoxn test` runner, the
+hashed dict index, explicit non-escaping references (`ref`), `TVec`, checked
+division + wrap-around overflow, `inf`/`nan` literals + `to_bits`/`from_bits`,
+`extern def` function-pointer callback parameters, `set[T]`, struct methods,
+operator overloading, `with` statements, multiple array length parameters +
+`where` constraints, and `enum` tagged unions with `match` plus `Any`. Windows is
 first-class; Linux has an established compiler/stdlib/X11
 baseline. The Linux HTTP, installer, socket and doctor changes were natively
 validated on 2026-11-16 (PR #11: Ubuntu 22.04/24.04 x86_64, Ubuntu 24.04 ARM64,
@@ -50,7 +50,7 @@ alias checks; struct parameters remain copies. `addr_of` takes every lvalue: for
 a string, a dict or a function pointer it is the 8-byte slot that HOLDS the value
 (a store through it re-points the variable), for a `T | None` the tagged carrier,
 for a reference variable the object it names; a nullable-rooted lvalue inside a
-narrowing branch is still refused. `TVec` (`stdlib/tvec`, unreleased,
+narrowing branch is still refused. `TVec` (`stdlib/tvec`,
 language-gaps A2) stores `sizeof(T)`-byte elements in one contiguous buffer and
 copies them with `memcpy`; its indexing is unchecked C-style (an out-of-range
 index reaches whatever memory follows), an element address dies at the next
@@ -64,7 +64,7 @@ exhaustive and reads only the matched variant's payload fields. `Any` is a
 runtime-tagged scalar box (int / float / bool / string); reading the wrong tag
 raises through the ordinary error slot (no misread union).
 A `ref` parameter or binding
-(unreleased) is a CHECKED alias with exactly two guarantees: it cannot
+is a CHECKED alias with exactly two guarantees: it cannot
 outlive the call it was passed into or the function it was bound in, because
 the checker refuses every position that could store or return one (return
 types, struct fields, array/tuple/dict elements, cast targets, function-pointer
@@ -164,8 +164,8 @@ ide/src-tauri/audit.toml, not newly endorsed by this update.
 
 ## 中文
 
-编译器 0.55.0，已发布预发布标签 **v0.55.0-snapshot-5**（2026-11-16），修复当前
-0.55.x；树中另有记录在 CHANGELOG `[Unreleased]` 的未发布批次：f-string 格式化
+编译器 0.55.0，已发布预发布标签 **v0.55.0-snapshot-6**（2026-12-19），修复当前
+0.55.x；树中为自快照 5 以来并入的特性（CHANGELOG `[0.55.0-snapshot-6]`）：f-string 格式化
 说明符、元组/多返回值、列表/字典推导式、`aoxn test` 运行器、字典哈希索引、显式
 不可逃逸的引用 `ref`、`TVec`、受检查的除法与回绕溢出、`inf`/`nan` 字面量与
 `to_bits`/`from_bits`、`extern def` 的真实 C 函数指针回调参数、`set[T]`、结构体
@@ -187,7 +187,7 @@ Rust 只支持精确标量 ABI。字符串 NUL 结尾且边界 clamp，数组/�
 sizeof/addr_of 无生命周期/所有权检查，结构体参数是副本；`addr_of` 接受任意左值：
 string / dict / 函数指针取到的是装着值的 8 字节槽（经它 store 会重新指向变量），
 `T | None` 取到的是带 tag 的载体，引用变量取到的是它所指的对象；收窄分支内以
-nullable 为根的左值仍然拒绝。`TVec`（`stdlib/tvec`，未发布，language-gaps A2）把
+nullable 为根的左值仍然拒绝。`TVec`（`stdlib/tvec`，language-gaps A2）把
 `sizeof(T)` 字节的元素放进一个连续缓冲、用 `memcpy` 拷贝；下标不检查（越界下标会
 读到缓冲之后的内存），元素地址在下次扩容时失效，`tvec_to_array` 取的元素多于向量
 持有量会读越界——与数组下标一样是调用方的约定。它是 Rust 编译器专有。`set[T]` 与
@@ -195,7 +195,7 @@ nullable 为根的左值仍然拒绝。`TVec`（`stdlib/tvec`，未发布，lang
 不能下标，查找用无密钥的 FNV-1a / mix64（与字典同样的哈希冲突权衡）。`enum` 值是
 堆句柄、首字是变体 tag；`match` 必须穷尽，只读所匹配变体的载荷字段。`Any` 是运行时
 标记的标量盒（int/float/bool/string），标签不匹配时经普通错误槽 raise（不会误读
-union）。`ref` 参数/绑定（未发布）是**受检查的别名**，恰好保证两件事：活不过被传入的
+union）。`ref` 参数/绑定是**受检查的别名**，恰好保证两件事：活不过被传入的
 那次调用或被绑定的那个函数——检查器拒绝一切可能存储或返回引用的位置（返回类型、
 结构体字段、数组/元组/字典元素、cast 目标、经函数指针传递、默认值），并要求调用与
 声明两端都写 `ref`；以及引用绑定在每个使用点都已证明绑定，不会有读写穿过未初始化

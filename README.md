@@ -2,32 +2,31 @@
 
 ## English
 
-**Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-5`
-(2026-11-16).** Aoxn is a statically typed
+**Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-6`
+(2026-12-19).** Aoxn is a statically typed
 native language with Python-style indentation. The Rust compiler emits ISO C
 and invokes external clang. The compiler library has zero external Rust crate
 or LLVM library dependencies; package-manager dependencies are locked separately.
 
 The tree includes generics, value-copy structs/arrays, byte strings, dicts,
 nullable narrowing, function pointers, exceptions and namespaces. This snapshot
-includes sizeof/addr_of, a Python re subset and the closing stdlib batch
-(27 of 31 roadmap items implemented, four explicit decisions with substitutes).
-**Unreleased since** (tracked in CHANGELOG `[Unreleased]`; no release is
-implied): f-string format specifiers (`f"{x:.2f}"`, `f"{n:08x}"`, `f"{n:b}"`),
-tuples with multiple assignment, list/dict comprehensions, the `aoxn test`
-runner, the hashed dict index, the deterministic fuzz suites, explicit
-non-escaping references (`ref T` / `ref x`, language-gaps A1), `TVec`
-(`stdlib/tvec`, A2), checked division + wrap-around overflow (D3), `inf`/`nan`
-literals + `to_bits`/`from_bits` (D4), `extern def` function-pointer callback
-parameters (C1), **`set[T]`** literals and operations (E7), **struct methods**
-(`def Type.name(self: Type, ...)` + `p.name(...)`, C4 method half),
-**operator overloading** (`def T.op_<name>(self: T, other)` protocol methods,
-C5), **`with` statements** (`with res as h:` + `def T.close(self: T)`, C6),
-**multiple array length parameters and `where` constraints** (B5), and
-**`enum` tagged unions with exhaustive `match` plus the `Any` runtime box**
-(B1). `docs/language-gaps.md` records what each closes and what remains
-(classes/traits, closures, generators, GC, reflection; array bounds stay
-unchecked by design).
+includes sizeof/addr_of, a Python re subset, the closing stdlib batch
+(27 of 31 roadmap items implemented, four explicit decisions with substitutes),
+and the features accumulated since snapshot 5: f-string format specifiers
+(`f"{x:.2f}"`, `f"{n:08x}"`, `f"{n:b}"`), tuples with multiple assignment,
+list/dict comprehensions, the `aoxn test` runner, the hashed dict index, the
+deterministic fuzz suites, explicit non-escaping references (`ref T` / `ref x`,
+language-gaps A1), `TVec` (`stdlib/tvec`, A2), checked division + wrap-around
+overflow (D3), `inf`/`nan` literals + `to_bits`/`from_bits` (D4), `extern def`
+function-pointer callback parameters (C1), **`set[T]`** literals and operations
+(E7), **struct methods** (`def Type.name(self: Type, ...)` + `p.name(...)`,
+C4 method half), **operator overloading** (`def T.op_<name>(self: T, other)`
+protocol methods, C5), **`with` statements** (`with res as h:` + `def
+T.close(self: T)`, C6), **multiple array length parameters and `where`
+constraints** (B5), and **`enum` tagged unions with exhaustive `match` plus the
+`Any` runtime box** (B1). `docs/language-gaps.md` records what each closes and
+what remains (classes/traits, closures, generators, GC, reflection; array
+bounds stay unchecked by design).
 The TS front end is a subset, not a JS runtime. TOML package management, CSS
 assets, two API SDKs and a separate Tauri/Monaco IDE are included.
 
@@ -69,7 +68,7 @@ safely quoted PATH entry in ~/.profile. Doctor failure fails installation.
 No toolchain download is performed; cargo may fetch locked dependencies.
 See [installation](docs/install.md).
 
-### Linux HTTP and SDKs (snapshot 5)
+### Linux HTTP and SDKs (since snapshot 5)
 
 The HTTP layer dispatches Linux/macOS to net_curl_* helpers backed by system
 libcurl through the shared stdlib/net/http_macos_native.rs Rust bridge.
@@ -133,7 +132,7 @@ clamp but arrays/raw memory are unchecked. Concatenation leaks; no GC or
 sandbox exists; `addr_of` performs no lifetime checks. `addr_of` takes every
 lvalue (a string / dict / function pointer address is the slot holding the
 value; a `T | None` address is the tagged carrier; a reference variable's
-address is the object it names). `TVec` (unreleased, `stdlib/tvec`) is a
+address is the object it names). `TVec` (`stdlib/tvec`) is a
 growable array of any one type: elements are `memcpy`'d in `sizeof(T)`-byte
 strides, indexing is unchecked C-style, an element address dies at the next
 growth, and a bare `None` cannot be pushed (declare a `T | None` variable).
@@ -166,13 +165,13 @@ is frozen historical material. License: [Apache-2.0](LICENSE).
 
 ## 中文
 
-**编译器 0.55.0，已发布预发布标签 `v0.55.0-snapshot-5`（2026-11-16）。**
+**编译器 0.55.0，已发布预发布标签 `v0.55.0-snapshot-6`（2026-12-19）。**
 Aoxn 使用 Python 风格
 缩进与静态类型，Rust 编译器生成 ISO C，再调用 clang。编译器库无外部 Rust crate
 或 LLVM 库依赖。语言支持泛型、值复制结构体/数组、字节字符串、字典、可空收窄、
 函数指针、异常和命名空间。本快照含 sizeof/addr_of、re 子集及标准库收尾：
-31 项中 27 项有实现，4 项明确不做并提供替代，不是完整 Python 兼容。**其后未发布**
-（记录在 CHANGELOG 的 `[Unreleased]`，不代表发布）的内容：f-string 格式化说明符
+31 项中 27 项有实现，4 项明确不做并提供替代，不是完整 Python 兼容。本快照还包含
+自快照 5 以来并入的：f-string 格式化说明符
 （`f"{x:.2f}"`、`f"{n:08x}"`、`f"{n:b}"`）、元组/多返回值、列表/字典推导式、
 `aoxn test` 测试运行器、字典哈希索引、固定种子的模糊测试套件、显式且不可逃逸的引用
 （`ref T` / `ref x`，language-gaps A1）、`TVec`（`stdlib/tvec`，A2）、受检查的除法
@@ -225,7 +224,7 @@ AOXN_CLANG/AOXN_RUSTC 指定工具，AOXN_HOME/AOXN_STDLIB 指定路径，AOXN_N
 字符串是 NUL 结尾字节，字符串边界 clamp，
 数组/裸内存不检查；拼接泄漏，无 GC、无沙箱，addr_of 无生命周期检查。`addr_of`
 接受任意左值（string / dict / 函数指针取到的是装着值的槽；`T | None` 取到的是带
-tag 的载体；引用变量取到的是它所指的对象）。`TVec`（未发布，`stdlib/tvec`）是
+tag 的载体；引用变量取到的是它所指的对象）。`TVec`（`stdlib/tvec`）是
 任意一个类型的可增长数组：元素按 `sizeof(T)` 步长 `memcpy`，下标不检查，
 元素地址在下次扩容时失效，裸 `None` 不能直接 push（先声明 `T | None` 变量）。
 `set[T]` 句柄的副本共享同一张表，元素类型为 int / float / bool / string。`enum`
@@ -244,4 +243,4 @@ stage-2 解析器点名拒绝）、`set`、方法、`with`、`where`、`enum`、
 在其范围外，生产入口仍为 Rust CLI。
 
 参阅[规范](docs/spec.md)、[标准库](docs/stdlib.md)、[安全政策](SECURITY.md)、
-[变更日志](CHANGELOG.md)。docs/ 随树更新，wiki/ 已冻结；[变更日志](CHANGELOG.md)。
+[变更日志](CHANGELOG.md)。docs/ 随树更新，wiki/ 已冻结。
