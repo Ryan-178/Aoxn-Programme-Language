@@ -5342,28 +5342,64 @@ fn addr_of_rejects_non_lvalues_and_wrong_arity() {
     assert!(msg.contains("exactly 1 positional argument"), "{msg}");
 }
 
+/// EVERY lvalue has an address (unreleased, language-gaps A2): a generic
+/// container copies an element of any type through one, and the first
+/// spelling — int/float/bool/struct/array only — could not even hold a
+/// `string`. What the address IS follows from the type, and each is
+/// checked here by using it: for a string, a dict or a function pointer it
+/// is the slot that HOLDS the value (a store through it re-points the
+/// variable), for a tuple the tuple itself, for a `T | None` the tagged
+/// carrier that an assignment copies.
 #[test]
-fn addr_of_rejects_strings_dicts_and_nullables() {
-    let msg = expect_compile_error(
+fn addr_of_takes_every_lvalue() {
+    let out = build_and_run(
         r#"
+        extern def memcpy(dst: int, src: int, n: int) -> int
+
+        def twice(n: int) -> int:
+            return n * 2
+
         def main() -> int:
             s = "hi"
-            p = addr_of(s)
+            sp = addr_of(s)
+            print(load_i64(sp) == as_ptr(s))
+            store_i64(sp, as_ptr("there"))
+            print(s)
+            d: dict[int] = {"k": 1}
+            e: dict[int] = {}
+            memcpy(addr_of(e), addr_of(d), sizeof(dict[int]))
+            e["m"] = 2
+            print(dict_has(d, "m"), len(d))
+            cb: fn(int) -> int = twice
+            print(load_i64(addr_of(cb)) == to_int(twice))
+            t = (1, "x")
+            u = (0, "")
+            memcpy(addr_of(u), addr_of(t), sizeof((int, string)))
+            print(u[0], u[1])
+            v: int | None = 5
+            w: int | None = None
+            memcpy(addr_of(w), addr_of(v), sizeof(int | None))
+            if w is None:
+                print("none")
+            else:
+                print(w)
+            xs: [int | None; 2] = [None, 7]
+            ys: [int | None; 2] = [1, None]
+            memcpy(addr_of(ys), addr_of(xs), sizeof([int | None; 2]))
+            print("elem", ys[0] is None, ys[1] is None)
             return 0
         "#,
     );
-    assert!(msg.contains("strings use as_ptr"), "{msg}");
-    let msg = expect_compile_error(
-        r#"
-        def main() -> int:
-            d: dict[int] = {}
-            p = addr_of(d)
-            return 0
-        "#,
-    );
-    assert!(msg.contains("dict is already a handle"), "{msg}");
-    // a nullable local is an ax_opt wrapper in C even inside a narrowed
-    // branch — the address would type-confuse every reader
+    assert_eq!(out, "true\nthere\ntrue 2\ntrue\n1 x\n5\nelem true false\n");
+}
+
+/// The one lvalue with no single address: a nullable INSIDE a narrowing
+/// branch. A read there means the payload and a write also sets the tag, so
+/// "the address of v" would be a guess. Outside the branch the same
+/// variable is the plain carrier (see the test above).
+#[test]
+fn addr_of_refuses_a_narrowed_nullable() {
+    let needle = "a narrowed nullable has no single address";
     let msg = expect_compile_error(
         r#"
         def main() -> int:
@@ -5374,9 +5410,10 @@ fn addr_of_rejects_strings_dicts_and_nullables() {
             return 0
         "#,
     );
-    assert!(msg.contains("int | None"), "{msg}");
-    assert!(msg.contains("a nullable has no single address"), "{msg}");
-    // re-assignment inside the branch does not change the C slot either
+    assert!(msg.contains("cannot take the address of 'v' here"), "{msg}");
+    assert!(msg.contains("narrowed to int"), "{msg}");
+    assert!(msg.contains(needle), "{msg}");
+    // re-assignment inside the branch re-narrows: still no address
     let msg = expect_compile_error(
         r#"
         def main() -> int:
@@ -5388,7 +5425,41 @@ fn addr_of_rejects_strings_dicts_and_nullables() {
             return 0
         "#,
     );
-    assert!(msg.contains("a nullable has no single address"), "{msg}");
+    assert!(msg.contains(needle), "{msg}");
+    // ... and so does a path INTO it
+    let msg = expect_compile_error(
+        r#"
+        struct P:
+            x: int
+
+        def main() -> int:
+            v: P | None = P(x=1)
+            if v is not None:
+                p = addr_of(v.x)
+                print(p)
+            return 0
+        "#,
+    );
+    assert!(msg.contains("cannot take the address of 'v' here"), "{msg}");
+    assert!(msg.contains("narrowed to P"), "{msg}");
+    // outside the branch the same path through a plain struct is fine
+    let out = build_and_run(
+        r#"
+        struct P:
+            x: int
+
+        def main() -> int:
+            v: P | None = P(x=1)
+            q = P(x=2)
+            p = addr_of(q.x)
+            store_i64(p, 9)
+            print(q.x)
+            vp = addr_of(v)
+            print(vp > 0)
+            return 0
+        "#,
+    );
+    assert_eq!(out, "9\ntrue\n");
 }
 
 // ---- tuples (unreleased) ----
@@ -6330,16 +6401,52 @@ fn ref_never_escapes() {
             "def twice(x: int) -> int:\n    return x + x\n\ndef main() -> int:\n    cb = twice\n    r = ref cb\n    return 0\n",
             "a function pointer is a plain value",
         ),
-        // a reference variable IS an address: hand it on, do not take it
-        (
-            "def main() -> int:\n    x = 1\n    r = ref x\n    p = addr_of(r)\n    return 0\n",
-            "'r' is already a reference",
-        ),
     ];
     for (src, needle) in cases {
         let msg = expect_compile_error(src);
         assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
     }
+}
+
+/// `addr_of(r)` on a reference variable is the address of the OBJECT it
+/// names — the pointer the variable holds, never the pointer's own slot.
+/// That is what lets a callee fill the caller's storage with something
+/// other than an assignment (`memcpy(addr_of(out), src, sizeof(T))`), which
+/// is how `stdlib/tvec` reads an element. A reference that may be unbound
+/// is refused like any other use of one.
+#[test]
+fn addr_of_a_reference_is_the_objects_address() {
+    let out = build_and_run(
+        r#"
+        extern def memcpy(dst: int, src: int, n: int) -> int
+
+        struct P:
+            x: int
+            y: int
+
+        def fill(out: ref P, a: int):
+            # both fields of the CALLER's struct, in one copy
+            memcpy(addr_of(out), a, sizeof(P))
+
+        def main() -> int:
+            x = 1
+            r = ref x
+            p = addr_of(r)
+            print(load_i64(p))
+            store_i64(p, 9)
+            print(x)
+            src = P(x=3, y=4)
+            q = P(x=0, y=0)
+            fill(ref q, addr_of(src))
+            print(q.x, q.y)
+            return 0
+        "#,
+    );
+    assert_eq!(out, "1\n9\n3 4\n");
+    let msg = expect_compile_error(
+        "def main() -> int:\n    x = 1\n    c = True\n    if c:\n        r = ref x\n    p = addr_of(r)\n    return 0\n",
+    );
+    assert!(msg.contains("reference 'r' may be unbound here"), "{msg}");
 }
 
 /// A reference binding is declared by binding it (`r = ref x`), never by

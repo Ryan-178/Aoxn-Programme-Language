@@ -20,12 +20,22 @@ draws nothing.
 """
 
 import os
+from pathlib import Path
 
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT_REAL = os.path.realpath(ROOT)
 SRC = os.path.join(ROOT, "icons", "icon.png")
 SVG_OUT = os.path.join(ROOT, "icons", "mark.svg")
+
+
+def checked_path(path):
+    """Resolve `path` and refuse anything outside the repository root."""
+    full = os.path.realpath(path)
+    if os.path.commonpath([ROOT_REAL, full]) != ROOT_REAL:
+        raise ValueError("refusing to write outside the repository: %s" % path)
+    return Path(full)
 
 SILHOUETTE = lambda p: p[3] > 128  # noqa: E731
 ORANGE = lambda p: p[3] > 128 and p[0] > 140 and p[1] < 170 and p[2] < 110
@@ -172,7 +182,8 @@ def write_svg(groups, w, h):
         '     width="%d" height="%d" role="img" aria-label="Aoxn">\n'
         "%s\n</svg>\n"
     ) % (w, h, w, h, "\n".join(paths))
-    with open(SVG_OUT, "w", encoding="utf-8", newline="\n") as fh:
+    target = checked_path(SVG_OUT)
+    with target.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(svg)
     print("wrote %s (%d paths)" % (SVG_OUT, len(paths)))
 

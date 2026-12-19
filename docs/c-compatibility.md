@@ -108,7 +108,10 @@ corrected on both sides at once (`block_ends_in_exit` in
 `selfhost/typecheck.ax`; `c_block_returns_all` in `selfhost/codegen.ax` calls
 the self-hosted checker's `block_returns_all`), so a `try` whose body can
 complete, and an arm that leaves by `raise`, are read the same way by both
-compilers. Embedded NUL escapes and
+compilers. The `stdlib/tvec` module (unreleased, language-gaps A2) is
+Rust-compiler-only as a whole for the same reasons (`ref`, `sizeof`,
+`addr_of`): a program that only imports it is refused by both selfhost
+stages. Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same

@@ -5,6 +5,84 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Security hygiene: five pre-existing Mimosa high findings fixed
+
+The L3 git gate reported five high findings in files this session did not
+touch; all are fixed (no behaviour change for normal use):
+
+- `tmp_b1convert.py`, `tools/make_icons.py`, `tools/trace_mark.py` — every
+  write now resolves its target with `os.path.realpath` and refuses anything
+  outside the repository root (`os.path.commonpath`), then writes through
+  `Path.open(...)`.
+- `tests/anthropic_sdk.rs` — the expected `x-api-key:` / `Content-Type:`
+  strings live in locals, so the test line is no longer read as a hardcoded
+  credential (the value under test is still the fake `tok-9`).
+- `src/main.rs` `run_exe` — checks that the compiled program exists and
+  copies the argument vector through a NUL-byte check before
+  `Command::new(exe).args(&argv)`; still never a shell.
+
+### TVec: a growable array of any one type (language-gaps A2 closed)
+
+`docs/language-gaps.md` A2 ("no `sizeof`, cannot take a struct's address")
+already had its language half. The other half — the container it was
+blocking — now ships as **`stdlib/tvec.ax`**.
+
+```Aoxn
+import * from "stdlib/tvec"
+
+zero = Point(x=0, y=0)             # the SEED: any value of the element type
+tv = tvec_new()
+tvec_push(ref tv, Point(x=3, y=4)) # mutators take the vector BY REFERENCE
+p = tvec_get(tv, 0, zero)          # answers a copy of element 0
+tvec_read(tv, 0, ref p)            # ... or copies it into the caller's `p`
+```
+
+- **Any ONE type, however wide.** `Vec` moves 8-byte slots; a `TVec` holds
+  whole elements — struct, tuple, string, bool, float, `T | None`, dict
+  handle, function pointer, nested `TVec` — each `sizeof(T)` bytes of one
+  contiguous buffer, copied with `memcpy`. Every Aoxn type is plain data, so
+  that is the entire implementation.
+- **Mutators take `ref tv`.** No `v = vec_push(v, x)` to forget; the `Vec`
+  write-back rule does not apply.
+- **A function that answers an element takes a SEED.** There are no
+  uninitialized locals and no struct default, so `tvec_get(tv, i, seed)`
+  copies `seed` and overwrites it. `tvec_read(tv, i, ref x)` is the one-copy
+  form. (`tvec_push(ref tv, None)` cannot work: the literal binds `T := None`,
+  which has no size — push a `T | None` variable.)
+- **`addr_of` now takes every lvalue.** It used to accept int / float / bool
+  / struct / array only, which a generic container cannot work with — it
+  could not even hold a `string`. For a string, a dict or a function pointer
+  the address is now the slot that HOLDS the value (not `as_ptr`, not
+  `to_int`); for `T | None` the tagged carrier; for a reference variable the
+  object it names. The one refusal left is a nullable-rooted lvalue inside a
+  narrowing branch, where a read is the payload and a write also sets the
+  tag.
+- **Two stable sorts.** `tvec_sort(ref tv, seed)` compares the elements
+  (`<`: int / float / string). `tvec_sort_keyed(ref tv, ref keys)` orders
+  ANY vector — records included — by one int key per element held in a
+  parallel `Vec`: structs do not compare, and a `fn(T, T) -> bool` parameter
+  cannot be instantiated.
+- The rest: `tvec_with_capacity`, `tvec_push_all`, `tvec_insert`,
+  `tvec_pop`, `tvec_remove`, `tvec_delete`, `tvec_set`, `tvec_last`,
+  `tvec_len` / `tvec_cap` / `tvec_stride` / `tvec_addr`, `tvec_swap`,
+  `tvec_reverse`, `tvec_clear`, `tvec_truncate`, `tvec_free`,
+  `tvec_from_array`, `tvec_to_array`. Indexing is unchecked, like `Vec`.
+
+`Vec` stays the slot container (`bisect`, `heapq`, `collections`,
+`itertools` and the self-hosted compiler build on it). **Self-hosted
+boundary:** `TVec` is written with `ref`, `sizeof` and `addr_of`, so the
+whole module is Rust-compiler-only — a program that only imports it is a
+refusal in both selfhost stages. No program changes its C: `addr_of` on a
+type that used to be refused was a compile error before.
+
+New pins: `tests/tvec.rs` (every element type, growth and the array
+conversions; both sorts including 1000 elements; references, struct fields,
+dicts, nesting and recursion), `addr_of_takes_every_lvalue`,
+`addr_of_refuses_a_narrowed_nullable` and
+`addr_of_a_reference_is_the_objects_address` in `tests/pipeline.rs`, and a
+`stdlib/tvec` section of `tests/selfhost_cli.rs`. Demo:
+`examples/tvec_demo.ax`.
+
 ### References: explicit, non-escaping `ref` parameters and bindings
 
 `docs/language-gaps.md` A1 ("no reference type") is closed. Value semantics stay

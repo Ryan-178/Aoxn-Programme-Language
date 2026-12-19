@@ -1,0 +1,54 @@
+# tvec_demo.ax -- a list of ANY one type (language-gaps A2, unreleased).
+#
+# `Vec` moves 8-byte slots; `TVec` holds whole elements of one type T in a
+# contiguous buffer, so "a list of structs" is exactly that. Mutators take
+# the vector by `ref` (there is no `v = vec_push(v, x)` to forget), and a
+# function that ANSWERS an element needs a seed value of the same type to
+# answer with -- any value of type T, reused.
+import * from "stdlib"
+import * from "stdlib/tvec"
+
+struct City:
+    name: string
+    pop: int
+
+def main() -> int:
+    blank = City(name="", pop=0)
+    cities = tvec_new()
+    tvec_push(ref cities, City(name="Lima", pop=10600))
+    tvec_push(ref cities, City(name="Oslo", pop=700))
+    tvec_push(ref cities, City(name="Kyiv", pop=2950))
+
+    # read an element: `blank` is the seed
+    c = tvec_get(cities, 1, blank)
+    print(c.name, c.pop)
+
+    # update in place: copy the element into `c`, change it, write it back
+    tvec_read(cities, 1, ref c)
+    c.pop = c.pop + 12
+    tvec_set(cities, 1, c)
+    print(tvec_last(cities, blank).name, tvec_len(cities), tvec_stride(cities))
+
+    # sort records by a field: one int key per element, in a parallel Vec
+    keys = vec_new()
+    i = 0
+    while i < tvec_len(cities):
+        c = tvec_get(cities, i, blank)
+        keys = vec_push(keys, c.pop)
+        i = i + 1
+    tvec_sort_keyed(ref cities, ref keys)
+    i = 0
+    while i < tvec_len(cities):
+        c = tvec_get(cities, i, blank)
+        print(i, c.name, vec_get(keys, i))
+        i = i + 1
+
+    # every other element type works the same way
+    names = tvec_from_array(["delta", "alpha", "charlie", "bravo"])
+    tvec_sort(ref names, "")
+    s = ""
+    s = tvec_last(names, s)
+    print(s, tvec_len(names))
+    tvec_free(ref cities)
+    tvec_free(ref names)
+    return 0

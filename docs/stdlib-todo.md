@@ -60,6 +60,12 @@ v0.40.0 的 dict / `None` / fn-ptr / `raise`（见 AGENTS.md 与
 泛型**结构体**容器仍不可能（无 struct 取址/无 sizeof），异构记录继续走
 tagged-slab（`stdlib/json.ax`）。`collections`/`itertools`（P2）可以在此之上动工了。
 
+**unreleased 更新**：泛型**结构体**容器落地——`stdlib/tvec.ax` 的 `TVec`，
+任意一个类型的可增长连续数组（`sizeof(T)` 步长 + `memcpy`），修改器取
+`ref` 所以没有回写。它不取代 `Vec`：`bisect`/`heapq`/`collections`/
+`itertools` 仍建在槽位 `Vec` 上，自举编译器也只编译得了它。异构记录仍然
+要等 enum（language-gaps B1）。见 `docs/stdlib.md` §tvec。
+
 ### 0.4 extern 只能传 int/f64/string/bool，且是定长
 
 - 不能按值传结构体 → 想接 Win32 的 `SYSTEMTIME`、`WIN32_FIND_DATAA` 这类
@@ -346,6 +352,7 @@ stdlib/re.ax ──────► lxml(10), beautifulsoup4(9)
    测试好写（对拍已知向量）。
 4. ✅ **`stdlib/glob.ax` + `os` 遍历**（v0.44.0）—— 第一次碰 Win32 目录枚举。
 5. ✅ **`Vec[T]` 堆容器基座**（v0.44.0 以槽位视图纪律解决，见 §0.3）—— P2 的入场券。
+   结构体容器 `TVec` 于 unreleased 落地（`stdlib/tvec.ax`，Rust 编译器专有）。
 6. ✅ **把 `stdlib/net/json.ax` 提升为 `stdlib/json.ax`**（v0.44.0，含文件 I/O）—— 已有实现，是最快的一块 P1。
 
 第三方清单接在后面（依赖齐了才动）：

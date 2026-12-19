@@ -747,8 +747,23 @@ fn temp_exe(input: &str) -> PathBuf {
 }
 
 /// Run a compiled program, inheriting stdio, and return its exit code.
+/// The program is invoked by path with an argument vector (never through a
+/// shell); the arguments are copied into a fresh list and checked so no NUL
+/// byte can reach the OS argv.
 fn run_exe(exe: &Path, args: &[String]) -> i32 {
-    let status = Command::new(exe).args(args).status().unwrap_or_else(|e| {
+    if !exe.is_file() {
+        eprintln!("error: compiled program {} does not exist", exe.display());
+        return 1;
+    }
+    let mut argv: Vec<String> = Vec::with_capacity(args.len());
+    for a in args {
+        if a.contains('\0') {
+            eprintln!("error: an argument passed to the program contains a NUL byte");
+            return 2;
+        }
+        argv.push(a.clone());
+    }
+    let status = Command::new(exe).args(&argv).status().unwrap_or_else(|e| {
         eprintln!("error: failed to run compiled program {}: {}", exe.display(), aoxn::io_reason_for(&e, &exe, aoxn::IoTarget::File));
         std::process::exit(1);
     });

@@ -1,0 +1,336 @@
+# tvec — a growable array of ANY one type (language-gaps A2, unreleased).
+#
+# `Vec` moves 8-byte slots, so "a list of structs" had to be a list of
+# slot-tuples or a `VecVec`. A `TVec` holds elements of ONE type `T`,
+# whatever `T` is: a struct, a tuple, a string, a bool, a float, a nested
+# `TVec`. Each element occupies `sizeof(T)` bytes of one contiguous heap
+# buffer. Every Aoxn type is plain data — assignment IS a copy — so an
+# element is moved with `memcpy` and nothing else: no constructors, no
+# destructors, no per-type code.
+#
+#   tvec_new()                       empty vector
+#   tvec_with_capacity(sample, n)    empty, room for n elements like `sample`
+#   tvec_len(tv) / tvec_cap(tv) / tvec_stride(tv) / tvec_addr(tv, i)
+#   tvec_push(tv, x)                 append
+#   tvec_push_all(tv, arr)           append a whole fixed array
+#   tvec_insert(tv, i, x)            insert at i
+#   tvec_pop(tv, out)                remove the last, copy it into `out`
+#   tvec_remove(tv, i, seed) -> T    remove element i, answer it
+#   tvec_delete(tv, i)               remove element i, discard it
+#   tvec_set(tv, i, x)               overwrite element i
+#   tvec_get(tv, i, seed) -> T       read element i
+#   tvec_read(tv, i, out)            read element i INTO the caller's variable
+#   tvec_last(tv, seed) -> T
+#   tvec_swap(tv, i, j) / tvec_reverse(tv)
+#   tvec_clear(tv) / tvec_truncate(tv, n) / tvec_free(tv)
+#   tvec_from_array(arr) -> TVec     tvec_to_array(tv, arr) — copies N elements
+#   tvec_sort(tv, seed)              stable; needs `<` on T
+#   tvec_sort_keyed(tv, keys)        stable; ANY T, by parallel int keys
+#
+# MUTATORS TAKE THE VECTOR BY REFERENCE (`ref tv`). There is no
+# `v = vec_push(v, x)` to forget, so the write-back discipline of `Vec`
+# does not apply; the call site spells the `ref` (language rule: both ends).
+#
+# THE SEED. Aoxn has no uninitialized locals and no default value for a
+# struct, so a function that ANSWERS an element needs an element to answer
+# with: `tvec_get(tv, i, seed)` copies `seed` into its result and overwrites
+# that with element i. Pass any value of type T — a zero record is the
+# usual choice, kept and reused. `tvec_read(tv, i, ref x)` makes no second
+# copy: it memcpy's element i straight into the caller's `x`.
+#
+#   zero = Point(x=0, y=0)
+#   tv = tvec_new()
+#   tvec_push(ref tv, Point(x=3, y=4))
+#   p = tvec_get(tv, 0, zero)
+#   tvec_read(tv, 0, ref p)
+#
+# Indexing is NOT bounds-checked, exactly like `Vec` and array indexing.
+# An element address (`tvec_addr`) is valid only until the vector next
+# grows; reserve first (`tvec_with_capacity`) when addresses must survive.
+# A `TVec` value is a handle: `w = tv` shares the buffer, it does not copy
+# the elements.
+#
+# A bare `None` cannot be pushed: the literal has the type `None`, which has
+# no size, and `T` would bind to it. Declare the element `T | None` and push
+# that variable —
+#     v: int | None = 7
+#     tvec_push(ref nl, v)
+#     v = None
+#     tvec_push(ref nl, v)
+#
+# Dependencies: stdlib core (malloc / realloc / free / memcpy, `Vec` for
+# tvec_sort_keyed) and three Rust-compiler-only features — `sizeof(T)`,
+# `addr_of(x)` on any lvalue, and `ref` parameters. NOT self-host
+# compilable: the selfhost parser refuses all three by name.
+
+import * from "stdlib"
+
+struct TVec:
+    data: int
+    len: int
+    cap: int
+    stride: int
+
+def tvec_new() -> TVec:
+    return TVec(data=0, len=0, cap=0, stride=0)
+
+# empty, with room for `n` elements the size of `sample` (nothing is stored).
+# `sample` only lends its type: the buffer never moves until `n` is exceeded.
+def tvec_with_capacity[T](sample: T, n: int) -> TVec:
+    tv = TVec(data=0, len=0, cap=0, stride=sizeof(T))
+    if n > 0:
+        tv.data = malloc(n * sizeof(T))
+        tv.cap = n
+    return tv
+
+def tvec_len(tv: TVec) -> int:
+    return tv.len
+
+def tvec_cap(tv: TVec) -> int:
+    return tv.cap
+
+# bytes per element; 0 until an operation that knows T has run
+def tvec_stride(tv: TVec) -> int:
+    return tv.stride
+
+# address of element i — unchecked, and valid only until the next growth
+def tvec_addr(tv: TVec, i: int) -> int:
+    return tv.data + i * tv.stride
+
+# grow so at least `n` elements fit (never shrinks); the stride must be known
+def tvec_grow(tv: ref TVec, n: int):
+    if n <= tv.cap:
+        return
+    newcap = tv.cap * 2
+    if newcap < n:
+        newcap = n
+    if newcap < 8:
+        newcap = 8
+    tv.data = realloc(tv.data, newcap * tv.stride)
+    tv.cap = newcap
+
+# room for at least `n` elements; a no-op before the element size is known
+# (the first push decides it)
+def tvec_reserve(tv: ref TVec, n: int):
+    if tv.stride == 0:
+        return
+    tvec_grow(ref tv, n)
+
+def tvec_push[T](tv: ref TVec, x: T):
+    if tv.stride == 0:
+        tv.stride = sizeof(T)
+    tvec_grow(ref tv, tv.len + 1)
+    memcpy(tv.data + tv.len * sizeof(T), addr_of(x), sizeof(T))
+    tv.len = tv.len + 1
+
+def tvec_push_all[T, N](tv: ref TVec, arr: [T; N]):
+    if tv.stride == 0:
+        tv.stride = sizeof(T)
+    tvec_grow(ref tv, tv.len + N)
+    memcpy(tv.data + tv.len * sizeof(T), addr_of(arr), N * sizeof(T))
+    tv.len = tv.len + N
+
+def tvec_get[T](tv: TVec, i: int, seed: T) -> T:
+    r = seed
+    memcpy(addr_of(r), tv.data + i * sizeof(T), sizeof(T))
+    return r
+
+def tvec_read[T](tv: TVec, i: int, out: ref T):
+    memcpy(addr_of(out), tv.data + i * sizeof(T), sizeof(T))
+
+def tvec_last[T](tv: TVec, seed: T) -> T:
+    return tvec_get(tv, tv.len - 1, seed)
+
+def tvec_set[T](tv: TVec, i: int, x: T):
+    memcpy(tv.data + i * sizeof(T), addr_of(x), sizeof(T))
+
+def tvec_pop[T](tv: ref TVec, out: ref T):
+    tv.len = tv.len - 1
+    memcpy(addr_of(out), tv.data + tv.len * sizeof(T), sizeof(T))
+
+def tvec_insert[T](tv: ref TVec, i: int, x: T):
+    if tv.stride == 0:
+        tv.stride = sizeof(T)
+    tvec_grow(ref tv, tv.len + 1)
+    j = tv.len
+    while j > i:
+        memcpy(tv.data + j * sizeof(T), tv.data + (j - 1) * sizeof(T), sizeof(T))
+        j = j - 1
+    memcpy(tv.data + i * sizeof(T), addr_of(x), sizeof(T))
+    tv.len = tv.len + 1
+
+def tvec_remove[T](tv: ref TVec, i: int, seed: T) -> T:
+    r = seed
+    memcpy(addr_of(r), tv.data + i * sizeof(T), sizeof(T))
+    tvec_delete(ref tv, i)
+    return r
+
+# drop element i by moving the tail one slot left
+def tvec_delete(tv: ref TVec, i: int):
+    j = i
+    while j < tv.len - 1:
+        memcpy(tv.data + j * tv.stride, tv.data + (j + 1) * tv.stride, tv.stride)
+        j = j + 1
+    tv.len = tv.len - 1
+
+def tvec_swap(tv: TVec, i: int, j: int):
+    if i == j:
+        return
+    tmp = malloc(tv.stride)
+    ai = tv.data + i * tv.stride
+    aj = tv.data + j * tv.stride
+    memcpy(tmp, ai, tv.stride)
+    memcpy(ai, aj, tv.stride)
+    memcpy(aj, tmp, tv.stride)
+    free(tmp)
+
+def tvec_reverse(tv: TVec):
+    i = 0
+    j = tv.len - 1
+    while i < j:
+        tvec_swap(tv, i, j)
+        i = i + 1
+        j = j - 1
+
+# keeps the allocation for reuse
+def tvec_clear(tv: ref TVec):
+    tv.len = 0
+
+def tvec_truncate(tv: ref TVec, n: int):
+    if n >= 0:
+        if n < tv.len:
+            tv.len = n
+
+# frees the buffer and leaves an empty vector, so a second call is harmless
+def tvec_free(tv: ref TVec):
+    free(tv.data)
+    tv.data = 0
+    tv.len = 0
+    tv.cap = 0
+    tv.stride = 0
+
+def tvec_from_array[T, N](arr: [T; N]) -> TVec:
+    tv = tvec_new()
+    tvec_push_all(ref tv, arr)
+    return tv
+
+# copies exactly N elements: the vector must hold at least N
+def tvec_to_array[T, N](tv: TVec, out: ref [T; N]):
+    memcpy(addr_of(out), tv.data, N * sizeof(T))
+
+# ---- sorting ----
+#
+# Both sorts are STABLE (equal elements keep their order) bottom-up merge
+# sorts over one scratch buffer. `tvec_sort` compares elements with `<`, so
+# it only instantiates for a T that has it (int, float, string); structs do
+# not. `tvec_sort_keyed` never looks at an element: it orders ANY vector by
+# parallel int keys, which is how a list of records is sorted by a field —
+#     keys = vec_new()
+#     for i in range(tvec_len(tv)):
+#         p = tvec_get(tv, i, zero)
+#         keys = vec_push(keys, p.x)
+#     tvec_sort_keyed(ref tv, ref keys)
+# `keys` comes back sorted with the vector.
+
+# the element at address `a`, through the seed
+def tvec_load[T](a: int, seed: T) -> T:
+    r = seed
+    memcpy(addr_of(r), a, sizeof(T))
+    return r
+
+# merge the sorted runs [lo, mid) and [mid, hi) of `tv` into `scratch`
+def tvec_merge[T](tv: TVec, scratch: int, lo: int, mid: int, hi: int, seed: T):
+    a = lo
+    b = mid
+    k = lo
+    while a < mid and b < hi:
+        va = tvec_load(tv.data + a * sizeof(T), seed)
+        vb = tvec_load(tv.data + b * sizeof(T), seed)
+        # strictly smaller only: an equal element stays on the left (stable)
+        if vb < va:
+            memcpy(scratch + k * sizeof(T), tv.data + b * sizeof(T), sizeof(T))
+            b = b + 1
+        else:
+            memcpy(scratch + k * sizeof(T), tv.data + a * sizeof(T), sizeof(T))
+            a = a + 1
+        k = k + 1
+    while a < mid:
+        memcpy(scratch + k * sizeof(T), tv.data + a * sizeof(T), sizeof(T))
+        a = a + 1
+        k = k + 1
+    while b < hi:
+        memcpy(scratch + k * sizeof(T), tv.data + b * sizeof(T), sizeof(T))
+        b = b + 1
+        k = k + 1
+
+def tvec_sort[T](tv: ref TVec, seed: T):
+    n = tv.len
+    if n < 2:
+        return
+    scratch = malloc(n * sizeof(T))
+    width = 1
+    while width < n:
+        lo = 0
+        while lo < n:
+            mid = lo + width
+            hi = lo + width * 2
+            if mid > n:
+                mid = n
+            if hi > n:
+                hi = n
+            tvec_merge(tv, scratch, lo, mid, hi, seed)
+            lo = lo + width * 2
+        memcpy(tv.data, scratch, n * sizeof(T))
+        width = width * 2
+    free(scratch)
+
+def tvec_merge_keyed(tv: TVec, keys: Vec, sdata: int, skeys: int, lo: int, mid: int, hi: int):
+    a = lo
+    b = mid
+    k = lo
+    while a < mid and b < hi:
+        if load_i64(keys.data + b * 8) < load_i64(keys.data + a * 8):
+            memcpy(sdata + k * tv.stride, tv.data + b * tv.stride, tv.stride)
+            store_i64(skeys + k * 8, load_i64(keys.data + b * 8))
+            b = b + 1
+        else:
+            memcpy(sdata + k * tv.stride, tv.data + a * tv.stride, tv.stride)
+            store_i64(skeys + k * 8, load_i64(keys.data + a * 8))
+            a = a + 1
+        k = k + 1
+    while a < mid:
+        memcpy(sdata + k * tv.stride, tv.data + a * tv.stride, tv.stride)
+        store_i64(skeys + k * 8, load_i64(keys.data + a * 8))
+        a = a + 1
+        k = k + 1
+    while b < hi:
+        memcpy(sdata + k * tv.stride, tv.data + b * tv.stride, tv.stride)
+        store_i64(skeys + k * 8, load_i64(keys.data + b * 8))
+        b = b + 1
+        k = k + 1
+
+# stable sort of ANY vector by parallel int keys: `keys` holds exactly one
+# key per element (`vec_len(keys) == tvec_len(tv)`); both come back sorted
+def tvec_sort_keyed(tv: ref TVec, keys: ref Vec):
+    n = tv.len
+    if n < 2:
+        return
+    sdata = malloc(n * tv.stride)
+    skeys = malloc(n * 8)
+    width = 1
+    while width < n:
+        lo = 0
+        while lo < n:
+            mid = lo + width
+            hi = lo + width * 2
+            if mid > n:
+                mid = n
+            if hi > n:
+                hi = n
+            tvec_merge_keyed(tv, keys, sdata, skeys, lo, mid, hi)
+            lo = lo + width * 2
+        memcpy(tv.data, sdata, n * tv.stride)
+        memcpy(keys.data, skeys, n * 8)
+        width = width * 2
+    free(sdata)
+    free(skeys)

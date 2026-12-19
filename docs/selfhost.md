@@ -45,7 +45,11 @@
 > program that only uses the word as a name still compiles to the same C in
 > both compilers — `tests/selfhost_cli.rs` pins both halves. There is no
 > stage-2 mirror: a program without a reference emits unchanged C. The
-> production CLI remains Rust. One shared rule was corrected in BOTH
+> production CLI remains Rust. The `stdlib/tvec` module (unreleased,
+> language-gaps A2) is outside for the same three reasons — it is written
+> with `ref`, `sizeof` and `addr_of` — so a program that merely IMPORTS it
+> is a refusal in both selfhost stages, never a silent divergence
+> (`tests/selfhost_cli.rs`). One shared rule was corrected in BOTH
 > compilers while the definitely-bound rule was proved: the exit verdict
 > behind all-paths-return and the nullable merge. `block_ends_in_exit` in
 > `selfhost/typecheck.ax` mirrors the corrected `try` rule (a `try` leaves

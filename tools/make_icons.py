@@ -13,13 +13,23 @@ regenerating after an artwork change should not mean hand-resizing 40 files.
 import os
 import struct
 import sys
+from pathlib import Path
 
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT_REAL = os.path.realpath(ROOT)
 SRC = os.path.join(ROOT, "icons", "icon.png")
 # The source mark is read-only input: generated files never land beside it.
 DESTS = [os.path.join(ROOT, "ide", "src-tauri", "icons")]
+
+
+def checked_path(path):
+    """Resolve `path` and refuse anything outside the repository root."""
+    full = os.path.realpath(path)
+    if os.path.commonpath([ROOT_REAL, full]) != ROOT_REAL:
+        raise ValueError("refusing to write outside the repository: %s" % path)
+    return Path(full)
 
 SLATE = (0x1A, 0x29, 0x39)  # the shield outline colour, sampled from the mark
 MASTER = 1024  # square master every other size is derived from
@@ -96,8 +106,9 @@ def write_icns(master, path):
         at(master, size).save(buf, "PNG", optimize=True)
         data = buf.getvalue()
         body += tag + struct.pack(">I", len(data) + 8) + data
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as fh:
+    target = checked_path(path)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with target.open("wb") as fh:
         fh.write(b"icns" + struct.pack(">I", len(body) + 8) + body)
 
 

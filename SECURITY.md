@@ -39,7 +39,17 @@ C externs are fixed-arity; int is C long long, bool is C int. Wrong signatures
 can link yet cause UB. Rust bindings accept exact i64/f64/C character pointer/
 void pairs, not arbitrary Rust types. Strings are NUL-terminated bytes; string
 bounds clamp, arrays/raw memory do not. sizeof/addr_of add no lifetime/ownership/
-alias checks; struct parameters remain copies. A `ref` parameter or binding
+alias checks; struct parameters remain copies. `addr_of` takes every lvalue: for
+a string, a dict or a function pointer it is the 8-byte slot that HOLDS the value
+(a store through it re-points the variable), for a `T | None` the tagged carrier,
+for a reference variable the object it names; a nullable-rooted lvalue inside a
+narrowing branch is still refused. `TVec` (`stdlib/tvec`, unreleased,
+language-gaps A2) stores `sizeof(T)`-byte elements in one contiguous buffer and
+copies them with `memcpy`; its indexing is unchecked C-style (an out-of-range
+index reaches whatever memory follows), an element address dies at the next
+growth, and a `tvec_to_array` of more elements than the vector holds reads past
+the buffer — the caller's contract, like array indexing. It is Rust-compiler-only.
+A `ref` parameter or binding
 (unreleased) is a CHECKED alias with exactly two guarantees: it cannot
 outlive the call it was passed into or the function it was bound in, because
 the checker refuses every position that could store or return one (return
@@ -132,8 +142,8 @@ and runs a smoke program, not every library/TLS/GUI. Optional rustc discovery
 does not prove bridge linking. Deterministic C, parity and fixed points cover
 finite subsets, not full equivalence or security. CI configuration does not
 prove this changed tree ran. The one fresh number is a local test run, not
-an audit: on 2026-12-12 (Windows x86_64, clang 23.1.0) `cargo test -p aoxn
---no-fail-fast` passed 465 tests and `bash run_pkg_tests.sh` 116, with 0
+an audit: on 2026-12-18 (Windows x86_64, clang 23.1.0) `cargo test -p aoxn
+--no-fail-fast` passed 470 tests and `bash run_pkg_tests.sh` 116, with 0
 failures; no other platform was run.
 Review lockfiles and rerun audits. The existing IDE glib exception stays in
 ide/src-tauri/audit.toml, not newly endorsed by this update.
@@ -155,6 +165,13 @@ Intel macOS 无独立原生证据。
 不可信用户共享。零编译器依赖不消除其他供应链风险。C extern 固定参数，int=C long long、
 bool=C int，错误声明可产生 UB；Rust 只支持精确标量 ABI。字符串 NUL 结尾且边界 clamp，
 数组/裸内存不检查。sizeof/addr_of 无生命周期/所有权检查，结构体参数是副本；
+`addr_of` 接受任意左值：string / dict / 函数指针取到的是装着值的 8 字节槽（经它
+store 会重新指向变量），`T | None` 取到的是带 tag 的载体，引用变量取到的是它所指的
+对象；收窄分支内以 nullable 为根的左值仍然拒绝。`TVec`（`stdlib/tvec`，未发布，
+language-gaps A2）把 `sizeof(T)` 字节的元素放进一个连续缓冲、用 `memcpy` 拷贝；
+下标不检查（越界下标会读到缓冲之后的内存），元素地址在下次扩容时失效，
+`tvec_to_array` 取的元素多于向量持有量会读越界——与数组下标一样是调用方的约定。
+它是 Rust 编译器专有。
 `ref` 参数/绑定（未发布）是**受检查的别名**，恰好保证两件事：活不过被传入的那次调用
 或被绑定的那个函数——检查器拒绝一切可能存储或返回引用的位置（返回类型、结构体字段、
 数组/元组/字典元素、cast 目标、经函数指针传递、默认值），并要求调用与声明两端都写
@@ -198,7 +215,7 @@ Rust，预览限 16 MiB。CSS 检查输出名，URL 不控制根；Tailwind 不�
 
 doctor 检查源文件并跑小程序，不证明全部库/TLS/GUI；rustc 行不证明可链接。parity/
 固定点仅有限子集，非安全审计；CI 配置不证明修改树执行。唯一的新数字是一次本地测试
-运行，不是审计：2026-12-12（Windows x86_64，clang 23.1.0）
-`cargo test -p aoxn --no-fail-fast` 465 项、`bash run_pkg_tests.sh` 116 项，均 0 失败；
+运行，不是审计：2026-12-18（Windows x86_64，clang 23.1.0）
+`cargo test -p aoxn --no-fail-fast` 470 项、`bash run_pkg_tests.sh` 116 项，均 0 失败；
 未在其他平台运行。须重审
 锁文件。glib 例外仍在 ide/src-tauri/audit.toml，本次不重新背书。

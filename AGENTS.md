@@ -15,7 +15,7 @@ repo IS the
 compiler (Rust workspace: root `aoxn` crate + `crates/aoxn-pkg`).
 Language sources use the `.ax` extension. Language rules live in
 `docs/spec.md` (platform policy: `docs/platform-support.md`) 鈥?keep it in sync with `src/parser.rs` + `src/typecheck.rs`
-when the grammar changes. **v0.55.0 snapshot 5 adds a Rust bridge**: `import "./x.rs"` compiles a self-contained Rust file with rustc and binds its `#[no_mangle] extern "C"` functions as ordinary externs (`src/rust.rs`, `docs/rust-interop.md`); rustc is an optional external toolchain like clang. **The unreleased batch adds `sizeof(T)` + `addr_of(x)`** (gap A2): compile-time type sizes and live lvalue addresses, the prerequisite for struct containers; Rust-compiler-only, stage-2 rejects both forms (see the language card's Builtins and `docs/selfhost.md`). **The same batch adds tuples + multiple assignment** (`(A, B)` types, `a, b = f()`), also Rust-compiler-only (stage-2 has no tuple syntax and rejects it cleanly); see the language card's Types/Statements/Expressions and `docs/spec.md` §Tuples. **The same batch adds list/dict comprehensions** (`[e for v in a]`, `{k: v for v in src if p}`), also Rust-compiler-only (stage-2 rejects `for` inside a display cleanly); see the language card's Expressions and `docs/spec.md` §Comprehensions. **The same batch adds references** (gap A1): explicit, non-escaping `ref T` parameters and `r = ref x` bindings -- value semantics stay the default and a reference can never be stored or returned; Rust-compiler-only, and because `ref` is identifier-led the stage-2 parser refuses it BY NAME (not by construction the way tuples are); see the language card's References and `docs/spec.md` §References. **Writing or editing `.ax` code: start from the
+when the grammar changes. **v0.55.0 snapshot 5 adds a Rust bridge**: `import "./x.rs"` compiles a self-contained Rust file with rustc and binds its `#[no_mangle] extern "C"` functions as ordinary externs (`src/rust.rs`, `docs/rust-interop.md`); rustc is an optional external toolchain like clang. **The unreleased batch adds `sizeof(T)` + `addr_of(x)`** (gap A2): compile-time type sizes and the live address of ANY lvalue, and closes the gap with **`TVec`** (`stdlib/tvec.ax`): a growable array of any one type -- structs, tuples, nested `TVec`s -- whose mutators take `ref`; all Rust-compiler-only, stage-2 refuses `sizeof` / `addr_of` / `ref` by name so the whole module is refused there too (see the language card's Builtins and TVec sections and `docs/stdlib.md` §tvec). **The same batch adds tuples + multiple assignment** (`(A, B)` types, `a, b = f()`), also Rust-compiler-only (stage-2 has no tuple syntax and rejects it cleanly); see the language card's Types/Statements/Expressions and `docs/spec.md` §Tuples. **The same batch adds list/dict comprehensions** (`[e for v in a]`, `{k: v for v in src if p}`), also Rust-compiler-only (stage-2 rejects `for` inside a display cleanly); see the language card's Expressions and `docs/spec.md` §Comprehensions. **The same batch adds references** (gap A1): explicit, non-escaping `ref T` parameters and `r = ref x` bindings -- value semantics stay the default and a reference can never be stored or returned; Rust-compiler-only, and because `ref` is identifier-led the stage-2 parser refuses it BY NAME (not by construction the way tuples are); see the language card's References and `docs/spec.md` §References. **Writing or editing `.ax` code: start from the
 language card below** (`## Aoxn language card`) -- the whole surface,
 condensed from `docs/spec.md` + the stdlib sources, so a correct program can
 be written first-shot WITHOUT probe files. Update `CHANGELOG.md` on every version bump.
@@ -437,10 +437,14 @@ time (platform branches constant-fold away before codegen) | `range` (a
 (takes a TYPE, compile-time int: the C representation's byte size —
 int/float/string 8, bool 4, `int | None` 16; void/None rejected; generic
 `sizeof(T)`/`sizeof([T; N])` substitute per instantiation) and `addr_of(x)`
-(live address of an int/float/bool/struct/array LVALUE as int; writes via
-store_* are seen by the owner; a struct param's address is the callee's
-copy; temporaries, strings, fn pointers, dicts and ANY nullable-rooted
-lvalue — even narrowed — are rejected).
+(live address of ANY lvalue as int; writes via store_* are seen by the
+owner; a struct param's address is the callee's copy). WHAT you get follows
+from the type: the value itself for int/float/bool/struct/array/tuple; the
+8-byte slot that HOLDS a string / dict / fn pointer (NOT `as_ptr`, NOT
+`to_int`); the tagged carrier for `T | None`; the OBJECT a `ref` variable
+names (not the pointer's own slot). Rejected: temporaries, and a
+nullable-rooted lvalue INSIDE a narrowing branch (a read is the payload, a
+write also sets the tag).
 
 ### Strings are BYTES
 
@@ -537,8 +541,9 @@ def main() -> int:
 - **It never escapes** (each a named `type` error): not returnable, not a
   struct field / array / tuple / dict element, not a cast target, not passed
   through a fn pointer (a fn with a `ref` param is not a value), no default
-  value, and `addr_of(r)` on a reference is refused (it already is an address
-  -- forward it). `extern def` refuses `ref`: a C out-parameter's width is
+  value. `addr_of(r)` on a reference variable is NOT an escape: it is the
+  address of the OBJECT it names (that is how `TVec` copies an element into
+  your variable). `extern def` refuses `ref`: a C out-parameter's width is
   C's (Aoxn `int` is 64 bits), so cross with `addr_of(x)` + `load_i64`.
 - `r: ref int = 5` is an error (start a reference with `r = ref x`); a write
   through `r` must have `r`'s type; re-pointing across types is an error.
@@ -554,6 +559,47 @@ def main() -> int:
 - `ref` is IDENTIFIER-LED like `dict`/`fn`/`as`: a struct, a variable, a
   parameter or a function may still be called `ref`, and `ref = 3`, `ref(i)`,
   `ref[0]`, `ref.v`, `ref as int`, `ref is None` all keep the old reading.
+
+### TVec (unreleased, language-gaps A2) -- a list of ANY one type
+
+```Aoxn
+import * from "stdlib/tvec"
+
+zero = Point(x=0, y=0)              # the SEED: any value of the element type
+tv = tvec_new()
+tvec_push(ref tv, Point(x=3, y=4))  # mutators take the vector BY REFERENCE
+p = tvec_get(tv, 0, zero)           # answers a copy of element 0
+tvec_read(tv, 0, ref p)             # ... or copies it into the caller's `p`
+tvec_pop(ref tv, ref p)             # remove the last, into `p`
+```
+- `Vec` moves 8-byte slots; `TVec` holds WHOLE elements of one type --
+  struct, tuple, string, bool, float, `T | None`, dict handle, fn pointer,
+  nested `TVec` -- each `sizeof(T)` bytes, copied with `memcpy`. A `TVec`
+  value is a HANDLE (`w = tv` shares the buffer).
+- **Mutators take `ref tv`**: `tvec_push` / `tvec_push_all` / `tvec_insert` /
+  `tvec_pop` / `tvec_remove` / `tvec_delete` / `tvec_clear` /
+  `tvec_truncate` / `tvec_free` / `tvec_reserve` / `tvec_sort` /
+  `tvec_sort_keyed`. NO write-back (`v = vec_push(v, x)` is the `Vec` rule).
+- **A function that ANSWERS an element takes a SEED**: `tvec_get(tv, i,
+  seed)`, `tvec_last(tv, seed)`, `tvec_remove(tv, i, seed)` copy `seed` and
+  overwrite it (no uninitialized locals, no struct default). Pass any value
+  of the element type. The one-copy form is `tvec_read(tv, i, ref x)`.
+  To push `None`, declare a `T | None` variable -- `tvec_push(ref tv, None)`
+  binds `T := None`, which has no size.
+- Not `ref` (read-only, or writing one element): `tvec_len` / `tvec_cap` /
+  `tvec_stride` / `tvec_addr(tv, i)` (valid until the next growth) /
+  `tvec_set` / `tvec_swap` / `tvec_reverse` / `tvec_from_array(arr)` /
+  `tvec_to_array(tv, ref arr)` (copies exactly N) / `tvec_new()` /
+  `tvec_with_capacity(sample, n)`.
+- **Sorting**: `tvec_sort(ref tv, seed)` uses `<` -- int / float / string
+  elements only (structs do not compare). `tvec_sort_keyed(ref tv, ref
+  keys)` sorts ANY vector by one int key per element held in a parallel
+  `Vec` (both come back sorted). Both are stable.
+- Nesting: an inner vector read from an outer one is a COPY of its handle --
+  `mid = tvec_get(grid, 1, mid)`, `tvec_push(ref mid, x)`,
+  `tvec_set(grid, 1, mid)`.
+- Indexing is unchecked. Rust-compiler-only (written with `ref`, `sizeof`,
+  `addr_of`); the selfhost CLI refuses the whole module.
 
 ### Errors: two channels
 
@@ -602,6 +648,7 @@ def main() -> int:
 | `"stdlib/hmac"` | `hmac_sha256/_sha1/_md5(key, msg) -> hex` |
 | `"stdlib/bisect"` / `"stdlib/heapq"` | `bisect_left/right`, `insort_left/right` (handles come back), `bisect_find`; `heap_push/_pop/_peek` (pop's value lands in `.res`) |
 | `"stdlib/csv"` | RFC 4180 parse/serialize: `csv_parse`/`csv_read_file` -> `CsvTable`, `csv_rows/cols/get/max_cols`, `csv_dumps` (CRLF) / `csv_dumps_lf`, `csv_row_text`, `csv_free`; errors are values (`err`/`msg`/`line`/`col`, no exceptions) |
+| `"stdlib/tvec"` | `TVec`: a growable array of ANY one type (structs, tuples, nested) -- `tvec_new`, `tvec_push`/`get`/`read`/`set`/`pop`/`insert`/`remove`, `tvec_from_array`, stable `tvec_sort` / `tvec_sort_keyed`; mutators take `ref`, answering fns take a seed; Rust-compiler-only |
 | `"stdlib/random"` | deterministic non-crypto MINSTD: `random_seed/next/below/range`, `random_float`, `random_float_next/range` (result in `.fval`); rejection sampling, error leaves state unchanged; no CSPRNG API |
 | `"stdlib/socket"` | minimal blocking IPv4 TCP: `socket_init`, `socket_connect`, `socket_listen`, `socket_accept`, `socket_send_bytes/str`, `socket_recv`, `socket_recv_all/line`, `socket_close`; `Sock{fd,err,msg}` values; Windows `-l ws2_32`, POSIX no extra lib; no DNS/UDP/IPv6/TLS/timeouts, no SO_REUSEADDR |
 | `"stdlib/re"` | backtracking Python-`re` subset: `re_compile/exec/search/match/fullmatch/group/start/end/groups/findall/sub/split`; `* + ? \| () (?:) [] {m,n} .`, classes, lazy, anchors, `\b\d\w\s`; byte-wise; backrefs/lookaround/flags/`\xHH` are clean compile errors; no externs, selfhost-compilable |
@@ -1260,6 +1307,33 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
     The crossing stays `addr_of(x)` + `load_i64`.
   - A reference to a nullable is refused even inside a narrowed branch (the
     C slot is the `ax_opt` carrier) -- the same rule as `addr_of`.
+- **`TVec` (unreleased, language-gaps A2) is the any-type container, and it
+  forced `addr_of` open.** A generic container copies an element with
+  `memcpy(dst, addr_of(x), sizeof(T))`, so `addr_of` has to accept EVERY
+  lvalue: the first spelling took int/float/bool/struct/array only (no
+  `string` -- the most common element type there is), refused tuples, dict
+  and fn-pointer variables, and refused a `ref` variable (which is how a
+  callee fills the caller's storage: `tvec_read` IS
+  `memcpy(addr_of(out), elem, sizeof(T))`). Rules that came out of it, all
+  pinned in `tests/pipeline.rs` (`addr_of_*`) and `tests/tvec.rs`:
+  - for a string / dict / fn pointer the address is the SLOT holding the
+    value (a `store_i64` through it re-points the variable) -- it is not
+    `as_ptr` and not `to_int`; for `T | None` it is the `ax_opt` carrier,
+    which is exactly what an assignment copies;
+  - the one refusal left is a nullable-rooted lvalue INSIDE a narrowing
+    branch (a read is `.value`, a write also sets the tag). "Narrowed now"
+    = declared Opt in `self.narrowed` while `scopes` shows something else;
+    `self.narrowed` is never cleaned up, so `contains_key` alone is wrong;
+  - `addr_of` on a `ref` variable is a USE: `require_bound` runs first;
+  - a type parameter that appears only in `sizeof(T)` is not inferable from
+    the call, so `TVec` records its stride at the first push or in
+    `tvec_with_capacity(sample, n)`, and the ops with no `T`-typed parameter
+    (`tvec_addr`, `tvec_swap`, `tvec_reverse`, `tvec_delete`,
+    `tvec_sort_keyed`) read `tv.stride`.
+  Three language facts the module had to be designed around: structs do not
+  compare (`==` / `<` are errors), `fn(T, T) -> bool` does not unify with a
+  concrete function type (no comparator-generic sort -- hence
+  `tvec_sort_keyed`), and `None` as an argument binds `T := None` (no size).
 - Arrays `[T; N]` and structs are first-class value types (copy on
   assignment/param/return). Indexing is unchecked (C-style); struct fields by
   name; construction requires every field by name (`Point(x=1, y=2)`).
@@ -1444,6 +1518,9 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   and `ref x` BY NAME in `selfhost/parser.ax` -- a generic parse error would
   miss a program that also declares a variable called `ref`; a program that
   only uses the word as a name compiles to the same C in both compilers),
+  the whole `stdlib/tvec` module (it is written with `ref`, `sizeof` and
+  `addr_of`, so a program that merely imports it is a refusal in BOTH
+  selfhost stages -- `tests/selfhost_cli.rs`),
   build-command caching (run only),
   and full doctor parity (no installed-root/examples rows, no arch in
   `platform`, smoke compiles but does not capture child output). Imported
@@ -2092,9 +2169,29 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   `store_f64`/`load_f64` views (the bisect `_f` family is the worked
   example), strings via `as_ptr` (`vec_push_str`/`vec_get_str`). The
   unreleased batch removed the language-level blocker for generic STRUCT containers
-  (`sizeof(T)` + `addr_of(x)` + `memcpy` suffice to build one), but the
-  stdlib `Vec` is still slot-only and no struct container ships yet;
-  heterogeneous records still go through the tagged-slab pattern.
+  (`sizeof(T)` + `addr_of(x)` + `memcpy`), and the same batch ships one:
+  **`TVec`** (`stdlib/tvec.ax`, language-gaps A2) holds whole elements of
+  ANY one type. `Vec` stays the slot container (bisect/heapq/collections/
+  itertools, and the selfhost compiler, build on it); heterogeneous records
+  still go through the tagged-slab pattern (that is gap B1, an enum type).
+  TVec traps, all pinned in `tests/tvec.rs`: (1) **mutators take `ref tv`**
+  -- no write-back; (2) **a function that ANSWERS an element needs a SEED**
+  (`tvec_get(tv, i, seed)` copies the seed and overwrites it) because Aoxn
+  has no uninitialized locals and no struct default; `tvec_read(tv, i,
+  ref out)` is the one-copy form and needs `addr_of` on a REFERENCE variable
+  (the object's address, never the pointer's slot); (3) **the stride is
+  recorded, not inferred** -- `TVec` is a plain struct, so `T` cannot be
+  recovered from a value: the first push / `tvec_with_capacity(sample, n)`
+  stores `sizeof(T)`, and every non-generic op (`tvec_addr`, `tvec_swap`,
+  `tvec_reverse`, `tvec_delete`, `tvec_sort_keyed`) reads `tv.stride`; a
+  type parameter that appears only in `sizeof(T)` is NOT inferable, so an
+  op that needs it has to take a `T`-typed parameter; (4) **sorting records
+  goes through parallel int keys** (`tvec_sort_keyed`): structs have no `<`
+  and `fn(T, T) -> bool` does not unify with a concrete fn type, so there is
+  no comparator-generic sort; (5) `tvec_push(ref tv, None)` binds `T := None`
+  (no size) -- push a `T | None` variable; (6) an element address dies at
+  the next growth, and an inner vector read out of an outer one is a COPY
+  of its handle (push through it, then `tvec_set` it back).
 
 
 ## IDE (ide/) 鈥?Tauri 2 + Next.js + Monaco workbench (v0.31.0, continued v0.31.1)

@@ -17,7 +17,7 @@
 | 缺口 | 一句话 | 直接挡住 |
 |---|---|---|
 | **A1** ~~没有引用类型~~ —— **unreleased 已落地**（显式、不可逃逸的 `ref` 参数/绑定；值语义仍是默认） | 全值语义，没有 `&T` | 一切「共享可变对象」的**非句柄**形态、push 后递归的 `Vec` 助手、swap/out 参数 |
-| **A2** 没有 `sizeof`、不能取结构体地址 | 容器只能装 8 字节槽 | 所有非槽位类型的容器（**unreleased 已解决**） |
+| **A2** ~~没有 `sizeof`、不能取结构体地址~~ —— **unreleased 已落地**（`sizeof(T)` + `addr_of(x)` + `stdlib/tvec` 的 `TVec`） | 容器只能装 8 字节槽 | 所有非槽位类型的容器（结构体 / 元组 / 嵌套列表） |
 | **A3** 没有 GC，拼接与 dict 泄漏 | 只增不减 | 长驻进程（web 框架） |
 | **A4** 没有反射 | 无法在运行期问「这是什么」 | pickle、ORM、fixture 注入 |
 | **B1** 没有 `enum` / 可标记联合 / `Any` | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
@@ -161,26 +161,80 @@ spec 的设计目标里『strict static typing, value semantics』是与 C++ 类
 
 ### A2 没有 `sizeof`，不能取结构体地址 —— **已落地（unreleased）**
 
-**unreleased 的实现**：`sizeof(T)`（类型实参，专用 AST 节点，发射
+**unreleased 的实现，分两步。**
+
+*第一步，语言原语*：`sizeof(T)`（类型实参，专用 AST 节点，发射
 `((long long)sizeof(<C 类型>))`，clang 编译期折叠）+ `addr_of(x)`
 （lvalue 专用内建，发射 `((long long)(&<lvalue>))`，复用 `emit_lvalue`）。
 没有走原计划的 `ax_sizeof_<Struct>()` 静态函数，也没有给 `as_ptr` 放开
 struct——`as_ptr` 的别名语义（cast 不拷贝）保持不动，取址是独立的内建。
-拒绝病例：`sizeof(void/None)`、临时量、string/dict/fn-ptr 取址、以及
-**任何以 nullable 局部为根的 lvalue**（即使在收窄分支内——C 槽位是
-`ax_opt` 包装，不是内层值；收窄会原地改写 scopes，声明类型在
-`self.narrowed` 里，两处都要查）。泛型体内 `sizeof(T)` / `sizeof([T; N])`
-随实例化代入（`subst_expr` 即使没有长度参数也遍历嵌套表达式并替换 SizeOf）。
-**自举边界**：stage-2 无类型实参调用形式、无 `addr_of` 内建，直接拒绝
-（parse/type 错误，不会静默错编）；不用这两形的程序 C 逐字节不变，
-不动点无需镜像（v0.51.0 先例）。测试：`tests/pipeline.rs` 的
-`sizeof_*` / `addr_of_*` 八条。
+`sizeof(void/None)` 是错误；泛型体内 `sizeof(T)` / `sizeof([T; N])` 随实例化
+代入（`subst_expr` 即使没有长度参数也遍历嵌套表达式并替换 SizeOf）。
+
+*第二步，容器*：`stdlib/tvec.ax` 的 **`TVec`** —— 任意**一个**类型的可增长
+连续数组。每个元素占 `sizeof(T)` 字节，整块放在一个堆缓冲里，用 `memcpy`
+搬动。Aoxn 的每种类型都是纯数据（赋值就是拷贝），所以除此之外什么都不需要：
+没有构造/析构，没有按类型各写一份的代码。结构体、元组、字符串、bool、
+float、nullable、dict 句柄、函数指针、嵌套的 `TVec` 全是同一种写法。
+
+```Aoxn
+zero = Point(x=0, y=0)             # 种子：元素类型的任意一个值
+tv = tvec_new()
+tvec_push(ref tv, Point(x=3, y=4)) # 修改器按引用取向量（A1），没有回写
+p = tvec_get(tv, 0, zero)          # 读：把元素拷出来
+tvec_read(tv, 0, ref p)            # ... 或直接拷进调用方的变量
+```
+
+三条使用规则：
+
+- **修改器取 `ref tv`**。没有 `v = vec_push(v, x)` 可忘，`Vec` 的回写纪律
+  在这里不适用（调用点照例要写 `ref`）。
+- **「回答一个元素」的函数要一个种子**。Aoxn 没有未初始化的局部变量，结构体
+  也没有默认值，所以 `tvec_get(tv, i, seed)` 先把 `seed` 拷进结果、再用元素
+  覆盖；传元素类型的任意一个值即可（通常留一个「零记录」反复用）。
+  `tvec_read(tv, i, ref x)` 不做这第二次拷贝。直接 `tvec_push(ref tv, None)`
+  不行——字面量 `None` 自己的类型没有大小，`T` 会绑到它；要推 `None` 就先
+  声明一个 `T | None` 变量再推它。
+- **记录排序走键**。结构体没有 `<`，而 `fn(T, T) -> bool` 这种带类型参数的
+  函数指针类型无法实例化，所以 `tvec_sort(tv, seed)` 只排可比较的元素
+  （int/float/string）；`tvec_sort_keyed(ref tv, ref keys)` 给**任何**向量
+  排序：每个元素一个 int 键，放在并行的 `Vec` 里。两个都是稳定的归并排序。
+
+为了让容器对**任何** `T` 都成立，`addr_of` 放开到任意左值（原先只收
+int/float/bool/结构体/数组——连 `string` 都收不了，引用变量也被拒）。
+取到的是什么由类型决定，调用方必须知道：string / dict / 函数指针取到的是
+**装着值的那个槽**（不是 `as_ptr`、不是 `to_int`），`T | None` 取到的是带 tag
+的载体，引用变量取到的是它**所指对象**的地址（不是指针自己的槽）。仍然
+拒绝：临时量，以及**收窄分支内**以 nullable 为根的左值（那里读是 payload、
+写还要置 tag，「它的地址」没有唯一含义；收窄会原地改写 scopes，声明类型在
+`self.narrowed` 里，「此刻是否收窄」= 声明为 nullable 而 scopes 里显示的不是）。
+
+**自举边界**：`sizeof` / `addr_of` / `ref` 三者 stage-2 都点名拒绝，
+`stdlib/tvec` 整个模块因此是 Rust 编译器专有——一个只 `import` 它、自己
+一个字都不写的程序，在两个自举阶段也都是拒绝，不会静默错编（
+`tests/selfhost_cli.rs`）。不用这些的程序 C 逐字节不变，不动点无需镜像
+（v0.51.0 先例）。测试：`tests/tvec.rs` 三条（全部元素类型 + 扩容 / 数组
+互转 / 容量；两个排序的稳定性与 1000 个元素；引用、结构体字段、dict、
+嵌套、递归），`tests/pipeline.rs` 的 `sizeof_*` / `addr_of_*`，示例
+`examples/tvec_demo.ax`。
+
+**它直接解决的问题**　「`Point` 的列表」就是 `TVec`，不再是 x 槽 + y 槽，
+也不必拆成逐个分配的记录；「结构体列表的列表」是 `TVec` 套 `TVec`；按字段
+给记录排序是 `tvec_sort_keyed`。`dict[Point]`、`dict[TVec]` 和结构体定长
+数组本来就能用，现在和可增长数组凑齐了。
+
+**仍然没有的**（不属于 A2，记在这里免得再问）：非 8 字节标量缓冲（i32/f32
+这类没有语言拼写的 dtype，需要位级重解释或算术模拟）；通用比较器 / 键函数
+排序（要 `fn(T, T) -> bool` 能实例化，见 B5 / C2）；`for x in tv`（`TVec`
+是不带类型参数的结构体，编译器不知道元素类型）；原地改元素字段
+（`tv[i].x = 5` 需要可存储的引用或下标运算符，见 A1「有意没做的」与 C5）。
+DataFrame 的列存储现在**能搭**（每列一个 `TVec`），但异构单元格要等 B1。
 
 **原缺口记录（历史）**　`docs/spec.md`：「There is deliberately **no `sizeof`** and
 no way to take the address of a struct value (`as_ptr` works on a `string`
 only).」
 
-**挡住了什么**　**任何非 8 字节值的容器。** `Vec` 只能装槽位，所以
+**当时挡住了什么**　**任何非 8 字节值的容器。** `Vec` 只能装槽位，所以
 「`Point` 的列表」必须拆成 x 槽 + y 槽（`VecVec` 干的就是这件事），
 或者指向逐个分配的记录。直接后果：
 
@@ -188,10 +242,8 @@ only).」
 - DataFrame 的列存储
 - 任何 `Vec[SomeStruct]`（`Vec[T]` 基座本身就得先解决这个）
 
-语言层面的阻塞已解除；stdlib 的 `Vec` 仍是槽位实现，结构体容器是
-下一步的库工作（`sizeof` + `addr_of` + `memcpy` 已足够写出来）。
-
-**代价　小。解锁　大** —— 这是 numpy / Pillow / 通用容器的共同前置。
+**代价　小 → 中。解锁　大** —— 原语很小；容器与它的测试、文档是中等工作量。
+这是 numpy / Pillow / 通用容器的共同前置。
 
 ### A3 没有 GC，字符串拼接与 dict 值永不释放
 
@@ -674,7 +726,7 @@ docs/spec.md  tests/pipeline.rs
 | 优先级 | 特性 | 成本 | 解锁 |
 |---|---|---|---|
 | ~~**1**~~ | ~~命名空间 / 模块限定~~（B4）—— **v0.43.0 已落地** | ~~中～大~~ | 已解锁；手工前缀从此可选 |
-| ~~**2**~~ | ~~**`sizeof` + 结构体取址**（A2）~~ —— **unreleased 已落地** | ~~小~~ | 语言阻塞已解除；结构体容器是下一步的库工作 |
+| ~~**2**~~ | ~~**`sizeof` + 结构体取址**（A2）~~ —— **unreleased 已落地** | ~~小~~ | 语言阻塞已解除；结构体容器 `TVec` 同批落地（`stdlib/tvec`），A2 闭合 |
 | ~~**3**~~ | ~~**float 格式说明符 + `%g`**（D5）~~ —— **unreleased 已落地**（含 selfhost 镜像与逐字节 parity 钉） | ~~小~~ | 数值输出；parity corpus 已覆盖 |
 | ~~**4**~~ | ~~**元组 / 多返回值**（B3）~~ —— **unreleased 已落地**（Rust 编译器；selfhost 干净拒绝） | ~~中~~ | `(A, B)` 类型 + `a, b = f()` 解构；库 API 的多结果形态已可用 |
 | ~~**5**~~ | ~~**argv**（D1）~~ **v0.42.0 已闭合** | 小 | `argc()` / `arg(i)` 落地；sys / argparse 解除阻塞（pytest 还差运行器） |

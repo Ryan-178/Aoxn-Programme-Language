@@ -1,4 +1,4 @@
-# Aoxn Language Specification (v0.55.0, plus unreleased sizeof/addr_of, tuples and comprehensions)
+# Aoxn Language Specification (v0.55.0, plus unreleased sizeof/addr_of, tuples, comprehensions and references)
 
 Aoxn is an AI-native, statically typed, ahead-of-time compiled language with a
 Python-style syntax. Design goals: minimal syntax, explicit semantics, native
@@ -672,23 +672,32 @@ IO in Aoxn itself; they perform no checks.
   two-word wrapper). `sizeof(void)` and `sizeof(None)` are errors (no value
   representation); inside a generic body the type parameters are substituted
   per instantiation, so `sizeof(T)` and `sizeof([T; N])` work there.
-- `addr_of(x) -> int` (unreleased) — the LIVE address of an lvalue: a variable,
-  a struct field, or an array element of type `int`, `float`, `bool`, a
-  struct, or an array. Writes through `store_i64`/`store_f64` are seen by
-  the owner. A struct parameter's address is the callee's own COPY (value
-  semantics are unchanged); the address is only valid while the owner lives.
-  Rejected: temporaries, strings (use `as_ptr`), function pointers (use
-  `to_int`), dicts (already a handle), a reference variable (it already IS an
-  address — hand it on with `ref r`), and anything rooted at a nullable
-  local — even inside a narrowed branch, because the C slot is the `ax_opt`
-  wrapper, not the inner value.
+- `addr_of(x) -> int` (unreleased) — the LIVE address of ANY lvalue: a
+  variable, a struct field, or an array element, whatever its type. Writes
+  through `store_i64`/`store_f64` are seen by the owner. A struct
+  parameter's address is the callee's own COPY (value semantics are
+  unchanged); the address is only valid while the owner lives. What the
+  address IS follows from the type, and the caller has to know it: for
+  `int`/`float`/`bool`, a struct, an array or a tuple it is the value
+  itself; for a `string`, a `dict` or a function pointer it is the 8-byte
+  slot that HOLDS the value (not `as_ptr`, not `to_int`), so a store through
+  it re-points the variable; for a `T | None` it is the tagged carrier,
+  `sizeof(T | None)` bytes that an assignment copies wholesale; for a
+  reference variable it is the object the reference NAMES — the pointer it
+  holds, never the pointer's own slot. Rejected: temporaries, and a
+  nullable-rooted lvalue INSIDE a narrowing branch (there a read is the
+  payload and a write also sets the tag, so "its address" has no single
+  meaning). The first spelling accepted int/float/bool/struct/array only;
+  it had to grow before a generic container could copy an element of any
+  other type.
 
 Like the load/store family, `addr_of` performs no lifetime checks: it is the
 escape hatch for systems code, not a reference type. Nothing is passed "by
 reference" implicitly — an explicit address plus `memcpy`/load/store is how a
-container copies a struct in wholesale (the unreleased batch removed the language-level
-blocker; the stdlib `Vec` itself still moves 8-byte slots). The typed and
-checked way to name a caller's object is a `ref` parameter (see
+container copies a struct in wholesale, which is exactly how `stdlib/tvec`
+moves its elements (see
+[Variable-length containers](#variable-length-containers-v0390)). The typed
+and checked way to name a caller's object is a `ref` parameter (see
 [References](#references-unreleased)); `addr_of` stays the untyped one.
 
 ## Error channel (v0.39.0)
@@ -759,15 +768,52 @@ items uses the heap instead, and the stdlib ships what that needs:
   format needs: a JSON array of arrays, a table of variable-length rows.
   Nesting it again gives arbitrary depth with no new machinery.
 
-What this deliberately does **not** give you is a container of structs. The
-stdlib `Vec` moves 8-byte slots, so "a list of `Point`" is a list of slot-tuples
-(an x slot, a y slot) or a vector of pointers to individually allocated
-records. Since the unreleased batch, the LANGUAGE no longer blocks a struct container —
-`sizeof(Point)` and `addr_of(p)` give a custom container everything it needs
-to copy records in wholesale — but no such container ships in the stdlib yet.
+- **`TVec`** (`import * from "stdlib/tvec"`, unreleased) — a growable array
+  of ANY one type. Each element occupies `sizeof(T)` bytes of one contiguous
+  heap buffer and is moved with `memcpy`; since every Aoxn type is plain
+  data (assignment *is* a copy), that is the whole implementation. Structs,
+  tuples, strings, bools, floats, nullables, dict handles, function pointers
+  and nested `TVec`s all work the same way.
+
+  ```Aoxn
+  zero = Point(x=0, y=0)             # the SEED: any value of the element type
+  tv = tvec_new()
+  tvec_push(ref tv, Point(x=3, y=4)) # mutators take the vector BY REFERENCE
+  p = tvec_get(tv, 0, zero)          # answers a copy of element 0
+  tvec_read(tv, 0, ref p)            # ... or copies it into the caller's `p`
+  ```
+
+  Three rules. **Mutators take `ref tv`**, so there is no
+  `v = vec_push(v, x)` to forget (the `Vec` write-back rule does not
+  apply). **A function that answers an element takes a seed**: Aoxn has no
+  uninitialized locals and no default value for a struct, so
+  `tvec_get(tv, i, seed)` copies `seed` into its result and overwrites it —
+  pass any value of the element type; `tvec_read(tv, i, ref x)` makes no
+  second copy. **Sorting records goes through keys**: structs have no `<`,
+  and a `fn(T, T) -> bool` parameter cannot be instantiated, so
+  `tvec_sort(tv, seed)` orders only what compares (int, float, string)
+  while `tvec_sort_keyed(ref tv, ref keys)` orders ANY vector by one int
+  key per element held in a parallel `Vec`. Both sorts are stable.
+
+  The full surface: `tvec_new`, `tvec_with_capacity(sample, n)`,
+  `tvec_len` / `tvec_cap` / `tvec_stride` / `tvec_addr`, `tvec_push`,
+  `tvec_push_all`, `tvec_insert`, `tvec_pop`, `tvec_remove`, `tvec_delete`,
+  `tvec_get`, `tvec_read`, `tvec_set`, `tvec_last`, `tvec_swap`,
+  `tvec_reverse`, `tvec_clear`, `tvec_truncate`, `tvec_free`,
+  `tvec_from_array`, `tvec_to_array`, `tvec_sort`, `tvec_sort_keyed`.
+  A `TVec` value is a handle — `w = tv` shares the buffer — so an inner
+  vector read out of an outer one is a copy of its handle: push through it,
+  then `tvec_set` the handle back. `tvec_addr` is valid only until the next
+  growth.
+
+`Vec` stays the slot container: it is what `bisect`, `heapq`, `collections`
+and `itertools` are built on, and what the self-hosted compiler can compile.
+`TVec` is Rust-compiler-only — it is written with `sizeof`, `addr_of` and
+`ref`.
 
 Indexing into any of these is unchecked, exactly like array indexing in the
-language. `vec_pop` and `vec_truncate` return a new value and leave the
+language (`tvec_to_array` copies exactly N elements, so the vector must hold
+at least N). `vec_pop` and `vec_truncate` return a new value and leave the
 allocation alone.
 
 **Aliased handles are the sharp edge.** A `Vec` is a value, but the three
@@ -1075,9 +1121,11 @@ def main() -> int:
 - **It never escapes.** A reference cannot be returned, stored in a struct
   field, an array, a tuple or a dict, used as a cast target, or passed through
   a function pointer; a function with a `ref` parameter cannot be a value; a
-  `ref` parameter cannot have a default value. `addr_of(r)` on a reference
-  variable is refused — it already is an address, so forward it. Each is a
-  named `type` error, so nothing reaches codegen.
+  `ref` parameter cannot have a default value. (`addr_of(r)` on a reference
+  variable is not an escape: it is the address of the OBJECT the reference
+  names — the pointer it holds — which is how `stdlib/tvec` copies an
+  element straight into a caller's variable.) Each refusal is a named
+  `type` error, so nothing reaches codegen.
 - **Bindings.** `r = ref x` declares, or re-points, a reference. Every other
   `r = e` writes through it and must have `r`'s type. `r: ref int = 5` is an
   error: a reference starts life bound to an object, never by storing a value
