@@ -33,7 +33,7 @@
 | **C6** 没有 `with` | | 确定性资源释放 |
 | **D1** ~~argv 缺失~~ **v0.42.0 已闭合** | `argc()` / `arg(i)`，`main` 签名校验 | sys、argparse、CLI（pytest 还差一个运行器，见 stdlib-todo §0.7） |
 | **D2** 没有线程/同步原语 | 见 §3，线程本身可行 | 线程池、锁、条件变量 |
-| **D3** 浮点与整数除零都是 UB，无检查 | 原生崩溃 | 所有数值库 |
+| **D3** ~~浮点与整数除零都是 UB，无检查~~ —— **unreleased 已闭合**（`ax_idiv`/`ax_imod` 除零 raise、`ax_fdiv` IEEE、`-fwrapv` 溢出回绕） | ~~原生崩溃~~ | 所有数值库 |
 | **D4** ~~没有 `inf`/`nan` 字面量，位运算 int-only~~ —— **unreleased 已闭合**（`inf`/`nan` 字面量 + `to_bits`/`from_bits` IEEE 位重解释） | 戳不进 float 的 IEEE 位 | 所有数值库 |
 | **D5** ~~float 只能 `%f` 6 位小数~~ **unreleased 已闭合** | f-string 格式说明符 `{x:.2f}` / `{x:g}` / `{n:08x}` / `{n:b}`，selfhost 同步 | 科学计数法、刻度标签已可用 |
 | **E1–E8** 语法糖 | 见 §5 | 零散但面广 |
@@ -540,9 +540,24 @@ def main():
 **代价**：需要 Win32 extern（`CreateThread`、`CreateMutex`、
 `WaitForSingleObject`、`SRWLock`、`Interlocked*`）。
 
-### D3 除零与溢出都是未定义行为，没有运行时检查
+### D3 除零与溢出都是未定义行为 —— **unreleased 已闭合（除零检查 + `-fwrapv`）**
 
-**缺什么**　`docs/spec.md:43`：「Integer division by zero is undefined
+**unreleased 的实现**　整数 `/` 与 `%` 发射为检查过的助手 `ax_idiv` / `ax_imod`：
+除数为 0 时置错误槽（`ax_err_msg = "division by zero"` / `"modulo by zero"`、
+`ax_err_pending = 1`，返回 0），所以能被 `try`/`except` 捕获，未捕获则走普通的
+未捕获异常报告 + exit 1（不再硬件崩溃）；`MIN / -1` 回绕为 `MIN`、`MIN % -1` 为 0。
+浮点 `/` 发射为 `ax_fdiv`：除数为 0 时给出 IEEE-754 结果（符号取两操作数符号位、
+`0.0/0.0` 为 NaN），NaN 透传。三个助手都只在程序里出现除法时才发射，所以**不用
+除法的程序 C 逐字节不变**。有符号溢出用 clang `-fwrapv` 定义为二补码回绕（Rust
+侧 `generate_to_object` 与 selfhost `gen_emit_object` 都传该旗标）。自举侧
+`selfhost/codegen.ax` 同步（`used_div`/`used_fdiv` 旗标、同样的助手文本、
+`scan_raise_expr`/`expr_may_raise` 把 `OP_DIV`/`OP_MOD` 记为可抛），
+`tests/c_emitter_parity.rs` 覆盖含除法的 `stdlib_use` 时仍然逐字节一致。
+测试：`tests/pipeline.rs` 的 `division_by_zero_raises_and_float_division_is_ieee`、
+`uncaught_division_by_zero_is_a_clean_exit_one`、`signed_overflow_wraps_deterministically`、
+`division_helpers_are_emitted_only_when_used`。
+
+**原缺口记录（历史）**　`docs/spec.md:43`：「Integer division by zero is undefined
 (native crash, **no runtime check** — speed first, matching C/C++)」，
 有符号溢出同理。浮点侧：`src/codegen_c.rs:2153` 把 `Div` 原样发射成
 `"/"`，而 C 里 `0.0/0.0` 是**未定义行为**（不是保证给 NaN）。
@@ -551,10 +566,10 @@ def main():
 归一化、插值、积分、坐标轴缩放都要考虑除零。数组索引也是无检查的
 （`docs/spec.md:60`），所以数值代码还要自己防越界。
 
-**当前库层状态**：[`stdlib/math.ax`](../stdlib/math.ax) 已提供 `fdiv`、
+**当前库层状态**：[`stdlib/math.ax`](../stdlib/math.ax) 仍提供 `fdiv`、
 `NaN`/`Inf`/`NInf` 和 `is_nan`/`is_inf`/`is_fin`（测试见
-[`tests/math.rs`](../tests/math.rs)）。数值库应复用这些 helper；这项库层
-前置已完成，但原生 `/` 的除零契约没有改变，不表示语言新增了运行时检查。
+[`tests/math.rs`](../tests/math.rs)）；库层 helper 保留，但原生 `/` 的除零契约
+现在也是定义好的。数组索引的无检查状态不在本项内（见 E8）。
 
 ### D4 没有 `inf` / `nan` 字面量 —— **unreleased 已闭合（字面量 + `to_bits`/`from_bits`）**
 

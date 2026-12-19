@@ -1891,8 +1891,16 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   `arg(i)`, see the language rules above 鈥?so `sys`/`argparse` are unblocked;
   the test runner landed as `aoxn test`, see `docs/stdlib-todo.md` 搂0.7.)
   **`inf`/`nan` float literals and `to_bits`/`from_bits` landed (unreleased,
-  D4)** — but float division by zero is still emitted raw (`Div => "/"`), so
-  every numeric library must still ship a guarded `fdiv`.
+  D4)**, and **division is defined for every input (unreleased, D3)**: int
+  `/`/`%` go through `ax_idiv`/`ax_imod` (zero divisor RAISES `division by
+  zero` / `modulo by zero` through the error slot, `MIN / -1` wraps), float
+  `/` goes through `ax_fdiv` (IEEE inf/NaN on zero), and clang gets `-fwrapv`
+  so signed overflow wraps. The helpers are emitted only when a division
+  appears, so a program without one emits unchanged C — but note that
+  `expr_may_raise` now counts `/`/`%` as raising (selfhost
+  `scan_raise_expr`/`expr_may_raise` too), and `compute_fn_raises` registers a
+  generic instance's BASE name as well as its mangled name (call sites spell
+  the base name; without this the two emitters disagreed on `stdlib_use`).
 - **`docs/language-gaps.md` is the "why" behind that "what"** 鈥?every
   missing language feature with what it blocks, which files a change must
   touch, its cost, and a ranked order for closing them. Read it before

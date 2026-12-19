@@ -78,10 +78,31 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
     let mut raises = HashSet::new();
     let mut pending = Vec::new();
     let mut scans = Vec::with_capacity(program.funcs.len());
+    // A monomorphized instance is named `base.<slug>` (see typecheck::mangle),
+    // but a CALL to it still spells the BASE name in the AST (only the emitter's
+    // `call_map` rewrites it at emission time). The self-hosted emitter scans
+    // the generic template node under its base name, so the two emitters only
+    // agree if a raiser instance registers its base name too (e.g. a generic
+    // `binary_search` whose body divides). Register both; callers that name
+    // either spelling are then found.
+    let register = |set: &mut HashSet<String>, pending: &mut Vec<String>, name: &str| -> bool {
+        let mut added = false;
+        if set.insert(name.to_string()) {
+            pending.push(name.to_string());
+            added = true;
+        }
+        if let Some((base, _)) = name.split_once('.') {
+            if set.insert(base.to_string()) {
+                pending.push(base.to_string());
+                added = true;
+            }
+        }
+        added
+    };
     for f in &program.funcs {
         let (direct, calls) = scan_fn_body(f);
-        if direct && raises.insert(f.name.clone()) {
-            pending.push(f.name.as_str());
+        if direct {
+            register(&mut raises, &mut pending, &f.name);
         }
         scans.push((f.name.as_str(), calls));
     }
@@ -102,10 +123,10 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
     // enqueue: recursion, diamonds and duplicate call sites visit each edge
     // at most once. Only set membership is observable by emission.
     while let Some(callee) = pending.pop() {
-        if let Some(parents) = callers.get(callee) {
+        if let Some(parents) = callers.get(&callee) {
             for &caller in parents {
                 if raises.insert(caller.to_owned()) {
-                    pending.push(caller);
+                    pending.push(caller.to_owned());
                 }
             }
         }
@@ -168,7 +189,15 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                     walk_expr(&a.value, raised, calls);
                 }
             }
-            Expr::Binary { lhs, rhs, .. } => {
+            Expr::Binary { op, lhs, rhs, .. } => {
+                // `/` and `%` are CHECKED now (unreleased, gap D3): a zero
+                // divisor sets the error slot through the ax_idiv / ax_imod
+                // helper, so a function containing one is a raiser (the
+                // float arm ax_fdiv never sets it; over-approximating is
+                // harmless — it only adds an untaken pending check).
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    *raised = true;
+                }
                 walk_expr(lhs, raised, calls);
                 walk_expr(rhs, raised, calls);
             }
@@ -449,6 +478,10 @@ pub fn generate_to_object(
         cmd.arg("-isysroot").arg(sdk);
     }
     cmd.arg(format!("-O{}", opt_level.min(3)));
+    // signed overflow is DEFINED as two's-complement wrap (unreleased, gap
+    // D3): `-fwrapv` makes every signed `+`/`-`/`*` wrap instead of UB, so a
+    // wrapping hash or counter is a specified program rather than a gamble.
+    cmd.arg("-fwrapv");
     // clang's own warnings are off by default: the emitted C is machine text
     // and `-w` keeps it (and the user) quiet. `--cc-warnings` turns them back
     // on, which is how a wrong `extern def` signature becomes visible instead
@@ -577,6 +610,13 @@ struct GenC<'a> {
     used_concat: bool,
     used_str_i: bool,
     used_str_f: bool,
+    /// integer `/` and `%` (unreleased, gap D3): the checked helpers
+    /// `ax_idiv` / `ax_imod`. A zero divisor raises through the error slot
+    /// (catchable with try/except) and MIN / -1 wraps instead of UB.
+    used_div: bool,
+    /// float `/` (unreleased, gap D3): `ax_fdiv` answers IEEE inf/NaN on a
+    /// zero divisor instead of C's undefined behaviour.
+    used_fdiv: bool,
     used_raw: bool,
     /// `assert`/`exit` need the exit shim (`void exit(int)` is declared, never
     /// included: the generated C has no standard headers)
@@ -638,6 +678,8 @@ impl<'a> GenC<'a> {
             used_concat: false,
             used_str_i: false,
             used_str_f: false,
+            used_div: false,
+            used_fdiv: false,
             used_raw: false,
             used_exit: false,
             used_argv: false,
@@ -987,6 +1029,11 @@ impl<'a> GenC<'a> {
         if !self.dict_structs.is_empty() {
             self.used_err = true;
         }
+        // a checked division (`ax_idiv` / `ax_imod`) reports a zero divisor
+        // through the same slot (unreleased, gap D3)
+        if self.used_div {
+            self.used_err = true;
+        }
         let main_ret = self.sigs["main"].ret.clone();
         let mut s = String::new();
         s.push_str("/* Generated by the Aoxn C backend. Do not edit.\n");
@@ -1041,6 +1088,35 @@ impl<'a> GenC<'a> {
                  char* buf = (char*)__builtin_malloc(64);\n    \
                  __builtin_snprintf(buf, 64, \"%f\", v);\n    \
                  return buf;\n}\n\n",
+            );
+        }
+        // integer `/` and `%` (unreleased, gap D3): a zero divisor raises
+        // through the error slot (catchable with try/except; uncaught = the
+        // main wrapper's report + exit 1) and INT64_MIN / -1 wraps instead of
+        // being UB. The float helper answers IEEE inf/NaN on a zero divisor
+        // (sign from the operands' sign bits, 0/0 = NaN), so float division is
+        // defined for every input too.
+        if self.used_div {
+            s.push_str(
+                "static long long ax_idiv(long long a, long long b) {\n    \
+                 if (b == 0) { ax_err_msg = \"division by zero\"; ax_err_pending = 1; return 0; }\n    \
+                 if (a == (-9223372036854775807LL - 1) && b == -1) return a;\n    \
+                 return a / b;\n}\n\
+                 static long long ax_imod(long long a, long long b) {\n    \
+                 if (b == 0) { ax_err_msg = \"modulo by zero\"; ax_err_pending = 1; return 0; }\n    \
+                 if (a == (-9223372036854775807LL - 1) && b == -1) return 0;\n    \
+                 return a % b;\n}\n\n",
+            );
+        }
+        if self.used_fdiv {
+            s.push_str(
+                "static double ax_fdiv(double a, double b) {\n    \
+                 if (b == 0.0) {\n        \
+                 if (a != a) return a;\n        \
+                 if (a == 0.0) return __builtin_nan(\"\");\n        \
+                 int neg = (__builtin_signbit(a) != 0) != (__builtin_signbit(b) != 0);\n        \
+                 return neg ? -__builtin_inf() : __builtin_inf();\n    }\n    \
+                 return a / b;\n}\n\n",
             );
         }
         // f-string format specifiers: one formatter per distinct spec, in
@@ -1721,7 +1797,9 @@ fn block_returns_all(block: &Block) -> bool {
                 }
                 args.iter().any(|a| self.expr_may_raise(&a.value))
             }
-            Expr::Binary { lhs, rhs, .. } => self.expr_may_raise(lhs) || self.expr_may_raise(rhs),
+            Expr::Binary { op, lhs, rhs, .. } => {
+                matches!(op, BinOp::Div | BinOp::Mod) || self.expr_may_raise(lhs) || self.expr_may_raise(rhs)
+            }
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => self.expr_may_raise(expr),
             Expr::Index { arr, idx, .. } => self.expr_may_raise(arr) || self.expr_may_raise(idx),
             Expr::Slice { base, from, to, .. } => {
@@ -1871,7 +1949,8 @@ fn block_returns_all(block: &Block) -> bool {
             // condition instead of the (conservative) may-raise scan.
             let slot = self.used_err
                 || !self.fn_raises.is_empty()
-                || !self.dict_structs.is_empty();
+                || !self.dict_structs.is_empty()
+                || self.used_div;
             let cond_raise = cond.is_some_and(|c| self.expr_may_raise(c)) && slot;
             let body_raise = cond_raise
                 || (self.expr_may_raise(val) || key.is_some_and(|k| self.expr_may_raise(k))) && slot;
@@ -3595,6 +3674,33 @@ if matches!(op, Is | IsNot) {
                 self.out.push(')');
             }
             return Ok(base_ty);
+        }
+        // `/` and `%` on ints, and `/` on floats (unreleased, gap D3): the
+        // raw C operator is undefined for a zero divisor (and INT64_MIN / -1
+        // faults on x86). The checked helpers give a catchable error for the
+        // integer case and the IEEE-754 answer for the float case, so every
+        // input is defined. A program that never divides emits no helper and
+        // its C is byte-identical to before.
+        if matches!(op, Div | Mod) {
+            if op == Mod && t == Type::Float {
+                return Err("internal error: float mod".into());
+            }
+            if t == Type::Float {
+                self.used_fdiv = true;
+                self.out.push_str("ax_fdiv(");
+                self.emit_expr_inner(lhs)?;
+                self.out.push_str(", ");
+                self.emit_expr_inner(rhs)?;
+                self.out.push(')');
+            } else {
+                self.used_div = true;
+                self.out.push_str(if op == Div { "ax_idiv(" } else { "ax_imod(" });
+                self.emit_expr_inner(lhs)?;
+                self.out.push_str(", ");
+                self.emit_expr_inner(rhs)?;
+                self.out.push(')');
+            }
+            return Ok(t);
         }
         let arith = match op {
             // `is`/`is not` return before this point (nullable identity)

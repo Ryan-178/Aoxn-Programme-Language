@@ -42,9 +42,16 @@ the deviation is called out explicitly below.
 No implicit conversions. `int` and `float` never mix silently; `%` is
 int-only, and so are the bitwise/shift operators (`&`, `|`, `^`, `~`, `<<`,
 `>>`).
-Integer division by zero is undefined (native crash, no runtime check - speed
-first, matching C/C++). Signed integer overflow is undefined as well, since
-`int` arithmetic lowers to plain C `long long` arithmetic.
+**Division is defined for every input (unreleased).** Integer `/` and `%` with
+a zero divisor raise `division by zero` / `modulo by zero` through the ordinary
+error slot, so `try`/`except` catches it and an uncaught one is one report +
+exit 1 (never a hardware fault); `MIN / -1` wraps to `MIN` and `MIN % -1` is
+0. Float `/` with a zero divisor answers IEEE-754 `inf` (sign from the
+operands' sign bits) or `NaN` for `0.0 / 0.0`. The checked helpers
+(`ax_idiv`/`ax_imod`/`ax_fdiv`) are emitted only when a division appears, so a
+program without one emits unchanged C. **Signed integer overflow wraps**
+(two's-complement, via clang `-fwrapv`), so a wrapping counter or hash is a
+specified program rather than undefined behaviour.
 Array indexing is **unchecked** (C-style).
 
 ## Arrays
@@ -601,8 +608,9 @@ they mean.
   `&&`/`||` 闁?and they are **int-only**, like `%`: there is no promotion to
   float, because Aoxn has no implicit int/float conversion at all. `<<` and
   `>>` shift by the right operand's value; a count of 64 or more, or a
-  negative count, is undefined behaviour, exactly like signed overflow. There
-  are no augmented bitwise forms (`&=`, `<<=`, 闁?: write `x = x & y`.
+  negative count, is undefined behaviour. (Signed overflow used to be listed
+  here too; since the unreleased D3 work it WRAPS — see above.) There
+  are no augmented bitwise forms (`&=`, `<<=`, …): write `x = x & y`.
   A single `&` or `|` is now the bitwise operator rather than a lex error;
   `&&` and `||` are unchanged.
 - **Chained comparison** (Python): `a < b <= c` means `(a < b) and (b <= c)`

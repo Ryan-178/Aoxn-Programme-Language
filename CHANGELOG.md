@@ -5,6 +5,29 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Language-gaps batch 2: defined division and wrap-around overflow (D3)
+
+- **Integer `/` and `%` are checked.** They lower to `ax_idiv` / `ax_imod`:
+  a zero divisor sets the error slot (`division by zero` / `modulo by zero`),
+  so `try`/`except` catches it and an uncaught one is the ordinary report +
+  exit 1; `MIN / -1` wraps to `MIN` and `MIN % -1` is 0 (no hardware fault).
+- **Float `/` is IEEE-754 for every input**: `ax_fdiv` answers ±inf on a zero
+  divisor (sign from the operand sign bits) and NaN for `0.0 / 0.0`.
+- **Signed overflow wraps** (clang `-fwrapv`, passed by both `generate_to_object`
+  and the selfhost `gen_emit_object`), so a wrapping counter or hash is a
+  defined program.
+- The three helpers are emitted only when a division appears — a program
+  without one emits byte-identical C. `expr_may_raise` counts `/`/`%` as
+  raising; `compute_fn_raises` also registers a generic instance's base name
+  (call sites spell the base name), which the selfhost emitter already did —
+  without it the two emitters disagreed on `stdlib_use`'s generic
+  `binary_search`. Selfhost `codegen.ax` mirrors the helpers, the flags and
+  the raise scan; `tests/c_emitter_parity.rs` still matches byte for byte.
+- Tests: `division_by_zero_raises_and_float_division_is_ieee`,
+  `uncaught_division_by_zero_is_a_clean_exit_one`,
+  `signed_overflow_wraps_deterministically`,
+  `division_helpers_are_emitted_only_when_used` (tests/pipeline.rs).
+
 ### Language-gaps batch 1: extern callbacks (C1), `inf`/`nan` literals and float bit puns (D4)
 
 - **`extern def` takes function-pointer parameters.** `fn(...) -> ...` on an

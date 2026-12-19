@@ -6937,3 +6937,109 @@ fn bit_pun_builtins_check_their_argument_type() {
     let msg = expect_compile_error("def main() -> int:\n    x = from_bits(1.5)\n    return 0\n");
     assert!(msg.contains("from_bits() requires int, found float"), "{msg}");
 }
+
+// ---- defined division and wrap-around overflow (unreleased, gap D3) ----
+
+/// Integer `/` and `%` are CHECKED: a zero divisor raises `division by zero` /
+/// `modulo by zero` through the ordinary error slot (so `try`/`except` catches
+/// it, and uncaught = one report + exit 1), and `MIN / -1` wraps instead of
+/// being UB. Float `/` answers IEEE-754 inf/NaN on a zero divisor (sign from
+/// the operands' sign bits; 0/0 = NaN). Every division is defined now.
+#[test]
+fn division_by_zero_raises_and_float_division_is_ieee() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            print(7 / 2, 7 % 2, -7 / 2, -7 % 2)
+            print(7.0 / 2.0)
+            print(1.0 / 0.0 > 0.0, -1.0 / 0.0 < 0.0)
+            z = 0.0 / 0.0
+            print(z != z)
+            print(0.0 / 0.0 != 0.0 / 0.0)
+            try:
+                q = 5 / 0
+                print("not reached", q)
+            except as e:
+                print("caught", e)
+            try:
+                r = 5 % 0
+                print("not reached", r)
+            except as e:
+                print("caught", e)
+            try:
+                print(1 / 1)
+                try:
+                    x = 1 / (1 - 1)
+                except as inner:
+                    print("inner", inner)
+            except as e:
+                print("outer", e)
+            mn = -9223372036854775807 - 1
+            print(mn / -1, mn % -1)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "3 1 -3 -1\n3.500000\ntrue true\ntrue\ntrue\ncaught division by zero\ncaught modulo by zero\n1\ninner division by zero\n-9223372036854775808 0\n"
+    );
+}
+
+/// A zero divisor that is never caught surfaces as the ordinary uncaught
+/// exception report and exit code 1 (not a crash).
+#[test]
+fn uncaught_division_by_zero_is_a_clean_exit_one() {
+    let dir = std::env::temp_dir().join(format!("aoxn-divzero-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(format!("divzero{EXE}"));
+    build_exe("def main() -> int:\n    x = 1\n    y = x - 1\n    print(x / y)\n    return 0\n", &exe, true)
+        .unwrap_or_else(|d| panic!("compile: {d:?}"));
+    let out = std::process::Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "0\nUncaught exception: division by zero\n"
+    );
+}
+
+/// Signed overflow is DEFINED as two's-complement wrap (`-fwrapv`), so a
+/// wrapping counter or hash is a specified program rather than UB.
+#[test]
+fn signed_overflow_wraps_deterministically() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            big = 9223372036854775807
+            print(big + 1)
+            print(big + 1 == -9223372036854775807 - 1)
+            small = -9223372036854775807 - 1
+            print(small - 1)
+            print(small * -1)
+            print(big * 2)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "-9223372036854775808\ntrue\n9223372036854775807\n-9223372036854775808\n-2\n"
+    );
+}
+
+/// A program with no division emits no `ax_idiv` / `ax_imod` / `ax_fdiv`
+/// helper and no error slot (the byte-identical-C property).
+#[test]
+fn division_helpers_are_emitted_only_when_used() {
+    let plain = aoxn::compile_to_c("def main() -> int:\n    print(1 + 2)\n    return 0\n", true).unwrap();
+    assert!(!plain.contains("ax_idiv") && !plain.contains("ax_imod") && !plain.contains("ax_fdiv"), "{plain}");
+    assert!(!plain.contains("ax_err_pending"), "{plain}");
+    let ints = aoxn::compile_to_c("def main() -> int:\n    print(7 / 2)\n    return 0\n", true).unwrap();
+    assert!(ints.contains("ax_idiv(7LL, 2LL)"), "{ints}");
+    assert!(!ints.contains("ax_fdiv"), "{ints}");
+    let floats = aoxn::compile_to_c("def main() -> int:\n    print(7.0 / 2.0)\n    return 0\n", true).unwrap();
+    assert!(floats.contains("ax_fdiv(7.0, 2.0)"), "{floats}");
+    assert!(!floats.contains("ax_idiv"), "{floats}");
+    let mods = aoxn::compile_to_c("def main() -> int:\n    print(7 % 2)\n    return 0\n", true).unwrap();
+    assert!(mods.contains("ax_imod(7LL, 2LL)"), "{mods}");
+}
