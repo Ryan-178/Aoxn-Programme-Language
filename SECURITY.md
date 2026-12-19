@@ -6,15 +6,21 @@
 
 **Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-5`
 (2026-11-16).** Fixes target current
-0.55.x. The tree also carries unreleased f-string format specifiers, tuples,
-list/dict comprehensions, the hashed dict index, the
-`aoxn test` runner and explicit non-escaping references (`ref`; CHANGELOG `[Unreleased]`). Windows is first-class; Linux has an established compiler/stdlib/X11
+0.55.x. The tree also carries an unreleased batch tracked in CHANGELOG
+`[Unreleased]`: f-string format specifiers, tuples with multiple assignment,
+list/dict comprehensions, the `aoxn test` runner, the hashed dict index,
+explicit non-escaping references (`ref`), `TVec`, checked division + wrap-around
+overflow, `inf`/`nan` literals + `to_bits`/`from_bits`, `extern def`
+function-pointer callback parameters, `set[T]`, struct methods, operator
+overloading, `with` statements, multiple array length parameters + `where`
+constraints, and `enum` tagged unions with `match` plus `Any`. Windows is
+first-class; Linux has an established compiler/stdlib/X11
 baseline. The Linux HTTP, installer, socket and doctor changes were natively
 validated on 2026-11-16 (PR #11: Ubuntu 22.04/24.04 x86_64, Ubuntu 24.04 ARM64,
 macOS, Windows); Alpine/musl and native Wayland remain unverified. See
 [platform support](docs/platform-support.md).
 
-Report privately to **zmjsjsg3@163.com** before disclosure. Include commit,
+Report privately to **[REDACTED]** before disclosure. Include commit,
 platform, doctor output, minimal input, commands, behavior and impact; for
 miscompilation attach generated C and O0 reproduction. Redact secrets/private
 paths and state credit preference. Encryption can be arranged by email.
@@ -35,7 +41,8 @@ Writable executable/Rust-artifact caches are trusted and can substitute native
 code; never share them with untrusted users. Zero compiler-library dependencies
 do not eliminate package-manager, IDE/JS/Tauri, toolchain or system-library risks.
 
-C externs are fixed-arity; int is C long long, bool is C int. Wrong signatures
+C externs are fixed-arity (a `fn(...) -> ...` parameter is a real C function
+pointer); int is C long long, bool is C int. Wrong signatures
 can link yet cause UB. Rust bindings accept exact i64/f64/C character pointer/
 void pairs, not arbitrary Rust types. Strings are NUL-terminated bytes; string
 bounds clamp, arrays/raw memory do not. sizeof/addr_of add no lifetime/ownership/
@@ -49,6 +56,13 @@ copies them with `memcpy`; its indexing is unchecked C-style (an out-of-range
 index reaches whatever memory follows), an element address dies at the next
 growth, and a `tvec_to_array` of more elements than the vector holds reads past
 the buffer — the caller's contract, like array indexing. It is Rust-compiler-only.
+A `set[T]` is a hash handle like `dict[V]`: copies share the table, the element
+type is int/float/bool/string, a set cannot be indexed, and looking a value up
+hashes it with an unkeyed FNV-1a / mix64 (the same collision trade-off as dicts).
+An `enum` value is a heap handle whose first word is the variant tag; `match` is
+exhaustive and reads only the matched variant's payload fields. `Any` is a
+runtime-tagged scalar box (int / float / bool / string); reading the wrong tag
+raises through the ordinary error slot (no misread union).
 A `ref` parameter or binding
 (unreleased) is a CHECKED alias with exactly two guarantees: it cannot
 outlive the call it was passed into or the function it was bound in, because
@@ -142,8 +156,8 @@ and runs a smoke program, not every library/TLS/GUI. Optional rustc discovery
 does not prove bridge linking. Deterministic C, parity and fixed points cover
 finite subsets, not full equivalence or security. CI configuration does not
 prove this changed tree ran. The one fresh number is a local test run, not
-an audit: on 2026-12-18 (Windows x86_64, clang 23.1.0) `cargo test -p aoxn
---no-fail-fast` passed 470 tests and `bash run_pkg_tests.sh` 116, with 0
+an audit: on 2026-12-19 (Windows x86_64, clang 23.1.0) `cargo test -p aoxn
+--no-fail-fast` passed 490 tests and `bash run_pkg_tests.sh` 116, with 0
 failures; no other platform was run.
 Review lockfiles and rerun audits. The existing IDE glib exception stays in
 ide/src-tauri/audit.toml, not newly endorsed by this update.
@@ -151,42 +165,53 @@ ide/src-tauri/audit.toml, not newly endorsed by this update.
 ## 中文
 
 编译器 0.55.0，已发布预发布标签 **v0.55.0-snapshot-5**（2026-11-16），修复当前
-0.55.x；树中另有未发布的 f-string 格式化说明符、元组/多返回值、列表/字典推导式、字典哈希索引、`aoxn test` 运行器与显式不可逃逸的引用 `ref`（CHANGELOG `[Unreleased]`）。Windows 为一等平台，Linux 已有编译器/库/X11 基线；本批 HTTP/安装器/
-socket/doctor 已由 2026-11-16 PR #11 原生验证（Ubuntu 22.04/24.04 x86_64、
-Ubuntu 24.04 ARM64、macOS、Windows）；Alpine/musl 与原生 Wayland 仍未验证；
-Intel macOS 无独立原生证据。
-漏洞先私信 **zmjsjsg3@163.com**，附提交/平台/doctor/最小输入/命令/影响，误编译
+0.55.x；树中另有记录在 CHANGELOG `[Unreleased]` 的未发布批次：f-string 格式化
+说明符、元组/多返回值、列表/字典推导式、`aoxn test` 运行器、字典哈希索引、显式
+不可逃逸的引用 `ref`、`TVec`、受检查的除法与回绕溢出、`inf`/`nan` 字面量与
+`to_bits`/`from_bits`、`extern def` 的真实 C 函数指针回调参数、`set[T]`、结构体
+方法、运算符重载、`with` 语句、多个数组长度参数 + `where` 约束，以及 `enum`
+可标记联合 + `match` 与 `Any`。Windows 为一等平台，Linux 已有编译器/库/X11 基线；
+本批 HTTP/安装器/socket/doctor 已由 2026-11-16 PR #11 原生验证（Ubuntu
+22.04/24.04 x86_64、Ubuntu 24.04 ARM64、macOS、Windows）；Alpine/musl 与原生
+Wayland 仍未验证；Intel macOS 无独立原生证据。
+漏洞先私信 **[REDACTED]**，附提交/平台/doctor/最小输入/命令/影响，误编译
 附 C/O0 复现，脱敏并说明署名，可协商加密。目标 3 工作日确认、10 工作日初评，
 确认后 90 天或修复时披露（先到者）；紧急问题优先，利用中可提前提示，署名须同意，无奖金。
 
 **编译执行不是沙箱**。导入读文件、资源写文件，clang/rustc 编译原生代码；扫描器
 只生成绑定，被忽略模块仍编译。工具用 argv 非 shell，但程序/FFI/网络/线程有用户权限，
 请用系统/容器隔离。路径/环境/链接配置由用户控制；缓存可信可替换原生代码，不可与
-不可信用户共享。零编译器依赖不消除其他供应链风险。C extern 固定参数，int=C long long、
-bool=C int，错误声明可产生 UB；Rust 只支持精确标量 ABI。字符串 NUL 结尾且边界 clamp，
-数组/裸内存不检查。sizeof/addr_of 无生命周期/所有权检查，结构体参数是副本；
-`addr_of` 接受任意左值：string / dict / 函数指针取到的是装着值的 8 字节槽（经它
-store 会重新指向变量），`T | None` 取到的是带 tag 的载体，引用变量取到的是它所指的
-对象；收窄分支内以 nullable 为根的左值仍然拒绝。`TVec`（`stdlib/tvec`，未发布，
-language-gaps A2）把 `sizeof(T)` 字节的元素放进一个连续缓冲、用 `memcpy` 拷贝；
-下标不检查（越界下标会读到缓冲之后的内存），元素地址在下次扩容时失效，
-`tvec_to_array` 取的元素多于向量持有量会读越界——与数组下标一样是调用方的约定。
-它是 Rust 编译器专有。
-`ref` 参数/绑定（未发布）是**受检查的别名**，恰好保证两件事：活不过被传入的那次调用
-或被绑定的那个函数——检查器拒绝一切可能存储或返回引用的位置（返回类型、结构体字段、
-数组/元组/字典元素、cast 目标、经函数指针传递、默认值），并要求调用与声明两端都写
-`ref`；以及引用绑定在每个使用点都已证明绑定，不会有读写穿过未初始化的指针（在分支、
-循环体或 `try` 体内绑定的引用，只在每条到达路径都执行过绑定的位置可用）。第二条依赖
-检查器的「必然退出」判定：`try` 只有在 body 不可能正常走完且 handler 必然离开时才算
-离开；`break`/`continue` 不追踪，只会多拒、不会放过。它不新增运行时检查：`ref xs[i]` 与 `xs[i]` 用同一个未检查的下标取地址，
-在被调函数里重新指向引用参数对调用方不可见，指向同一对象的两个引用（或引用与原变量
-并存）可能互为别名，且没有借用检查。nullable、dict、函数指针不可被引用，`extern def`
-拒绝 `ref`（C 出参的宽度不是 Aoxn 的 `int`）；不用 `ref` 的程序 C 逐字节不变。元组元素
-只能用编译期字面量下标读取且由检查器做范围校验（越界下标无法进入生成的 C），元组按值
-复制；推导式降为生成辅助函数，按源自身长度迭代（定长数组的静态 N、字典的实时键数，
-字符串走与 `s[i]` 相同的 clamp 取字节），不新增未检查访问，捕获的局部按值传入；字典查找
-用无密钥的 FNV-1a 索引，恶意键可制造冲突使其退化到接近扫描（经典哈希洪泛权衡），探测
-仍会终止、装载率 ≤ 1/2、且不新增未检查访问；拼接泄漏，无 GC/通用内存安全保证。re 无预算可指数耗时、编译递归有栈限，需资源限制；畸形源码一律作为诊断（最差为
+不可信用户共享。零编译器依赖不消除其他供应链风险。C extern 固定参数（`fn(...) ->
+...` 参数就是真正的 C 函数指针），int=C long long、bool=C int，错误声明可产生 UB；
+Rust 只支持精确标量 ABI。字符串 NUL 结尾且边界 clamp，数组/裸内存不检查。
+sizeof/addr_of 无生命周期/所有权检查，结构体参数是副本；`addr_of` 接受任意左值：
+string / dict / 函数指针取到的是装着值的 8 字节槽（经它 store 会重新指向变量），
+`T | None` 取到的是带 tag 的载体，引用变量取到的是它所指的对象；收窄分支内以
+nullable 为根的左值仍然拒绝。`TVec`（`stdlib/tvec`，未发布，language-gaps A2）把
+`sizeof(T)` 字节的元素放进一个连续缓冲、用 `memcpy` 拷贝；下标不检查（越界下标会
+读到缓冲之后的内存），元素地址在下次扩容时失效，`tvec_to_array` 取的元素多于向量
+持有量会读越界——与数组下标一样是调用方的约定。它是 Rust 编译器专有。`set[T]` 与
+`dict[V]` 一样是哈希句柄：副本共享同一张表，元素类型只能是 int/float/bool/string，
+不能下标，查找用无密钥的 FNV-1a / mix64（与字典同样的哈希冲突权衡）。`enum` 值是
+堆句柄、首字是变体 tag；`match` 必须穷尽，只读所匹配变体的载荷字段。`Any` 是运行时
+标记的标量盒（int/float/bool/string），标签不匹配时经普通错误槽 raise（不会误读
+union）。`ref` 参数/绑定（未发布）是**受检查的别名**，恰好保证两件事：活不过被传入的
+那次调用或被绑定的那个函数——检查器拒绝一切可能存储或返回引用的位置（返回类型、
+结构体字段、数组/元组/字典元素、cast 目标、经函数指针传递、默认值），并要求调用与
+声明两端都写 `ref`；以及引用绑定在每个使用点都已证明绑定，不会有读写穿过未初始化
+的指针（在分支、循环体或 `try` 体内绑定的引用，只在每条到达路径都执行过绑定的位置
+可用）。第二条依赖检查器的「必然退出」判定：`try` 只有在 body 不可能正常走完且
+handler 必然离开时才算离开；`break`/`continue` 不追踪，只会多拒、不会放过。它不
+新增运行时检查：`ref xs[i]` 与 `xs[i]` 用同一个未检查的下标取地址，在被调函数里重新
+指向引用参数对调用方不可见，指向同一对象的两个引用（或引用与原变量并存）可能互为
+别名，且没有借用检查。nullable、dict、函数指针不可被引用，`extern def` 拒绝 `ref`
+（C 出参的宽度不是 Aoxn 的 `int`）；不用 `ref` 的程序 C 逐字节不变。元组元素只能用
+编译期字面量下标读取且由检查器做范围校验（越界下标无法进入生成的 C），元组按值复制；
+推导式降为生成辅助函数，按源自身长度迭代（定长数组的静态 N、字典的实时键数，字符串
+走与 `s[i]` 相同的 clamp 取字节），不新增未检查访问，捕获的局部按值传入；字典查找用
+无密钥的 FNV-1a 索引，恶意键可制造冲突使其退化到接近扫描（经典哈希洪泛权衡），探测
+仍会终止、装载率 ≤ 1/2、且不新增未检查访问；拼接泄漏，无 GC/通用内存安全保证。re
+无预算可指数耗时、编译递归有栈限，需资源限制；畸形源码一律作为诊断（最差为
 `internal` 阶段）上报，绝不 panic 编译器，`tests/robustness.rs` 用固定种子的模糊语料
 对 `compile_to_c` 钉住该性质，`tests/robustness_deep.rs` 再对九个合法程序做截断/
 重复行/片段拼接变异，让解析后的各阶段也只看到近似合法的前缀；random 非
@@ -194,8 +219,8 @@ language-gaps A2）把 `sizeof(T)` 字节的元素放进一个连续缓冲、用
 f-string 说明符必须是字面文本：编译器解析符号/补零/宽度/精度/类型（或进制）后重建
 C 格式串，原文不进入生成 C；宽度上限 1024、精度上限 512，自举编译器使用同一解析。
 `aoxn test` 在缓存目录生成驱动并像 `run` 一样以用户权限编译/执行入口文件收集到的测试；
-发现阶段只读源码、不需要 clang。传入目录时对直接子级里每个 `test_*.ax` 重复该编译/执行，
-文件名过滤意味着不会打开该目录里的其他文件。
+发现阶段只读源码、不需要 clang。传入目录时对直接子级里每个 `test_*.ax` 重复该编译/
+执行，文件名过滤意味着不会打开该目录里的其他文件。
 
 Windows 保留 WinHTTP；Linux/macOS 显式启用共享 libcurl Rust 桥。Linux 导入
 `stdlib/net/http_linux`，需 rustc/libcurl 开发文件/CA；macOS 用
@@ -215,7 +240,7 @@ Rust，预览限 16 MiB。CSS 检查输出名，URL 不控制根；Tailwind 不�
 
 doctor 检查源文件并跑小程序，不证明全部库/TLS/GUI；rustc 行不证明可链接。parity/
 固定点仅有限子集，非安全审计；CI 配置不证明修改树执行。唯一的新数字是一次本地测试
-运行，不是审计：2026-12-18（Windows x86_64，clang 23.1.0）
-`cargo test -p aoxn --no-fail-fast` 470 项、`bash run_pkg_tests.sh` 116 项，均 0 失败；
+运行，不是审计：2026-12-19（Windows x86_64，clang 23.1.0）
+`cargo test -p aoxn --no-fail-fast` 490 项、`bash run_pkg_tests.sh` 116 项，均 0 失败；
 未在其他平台运行。须重审
 锁文件。glib 例外仍在 ide/src-tauri/audit.toml，本次不重新背书。
