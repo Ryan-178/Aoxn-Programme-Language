@@ -22,10 +22,10 @@
 | **A4** 没有反射 | 无法在运行期问「这是什么」 | pickle、ORM、fixture 注入 |
 | **B1** 没有 `enum` / 可标记联合 / `Any` | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
 | **B2** ~~`dict[V]` 单值类型 + **O(n) 查找**~~ —— **unreleased 已落地**（每类型开放寻址索引；单值类型不变） | 「一个设置表，不是一个数据库」 | 大规模映射（会话、路由表、词表） |
-| **B3** 没有元组 / 多返回值 | `def f() -> int` 只能返回一个 | 大量自然的 API 形态 |
+| **B3** ~~没有元组 / 多返回值~~ —— **unreleased 已落地**（Rust 编译器；`(A, B)` 类型、`a, b = f()` 解构） | `def f() -> int` 只能返回一个 | 大量自然的 API 形态 |
 | **B4** 没有命名空间，`import` 全部合并 | 重名是**硬错误** | 46 个模块的规模化（**v0.43.0 已解决**） |
 | **B5** 泛型只按 (类型, 长度) 单态化，无约束 | 长度是类型的一部分 | 通用容器、numpy 分发 |
-| **C1** extern 拒绝 fn-ptr 参数 | **但有逃生口**（见 §3） | ~~线程~~ ——实际不挡 |
+| **C1** ~~extern 拒绝 fn-ptr 参数~~ —— **unreleased 已闭合**（`fn(...) -> ...` 参数就是真正的 C 函数指针） | ~~但有逃生口（见 §3）~~ | ~~线程~~ ——实际不挡；`qsort` 等回调 C API 直接可调 |
 | **C2** 没有闭包 / lambda | 函数指针只指顶层函数 | 回调生态、装饰器 |
 | **C3** 没有 `yield` / 生成器 | | itertools 惰性、游标 |
 | **C4** 没有类 / 方法 / 接口 | | unittest fixture、ORM 实体、多态 |
@@ -34,7 +34,7 @@
 | **D1** ~~argv 缺失~~ **v0.42.0 已闭合** | `argc()` / `arg(i)`，`main` 签名校验 | sys、argparse、CLI（pytest 还差一个运行器，见 stdlib-todo §0.7） |
 | **D2** 没有线程/同步原语 | 见 §3，线程本身可行 | 线程池、锁、条件变量 |
 | **D3** 浮点与整数除零都是 UB，无检查 | 原生崩溃 | 所有数值库 |
-| **D4** 没有 `inf`/`nan` 字面量，位运算 int-only | 戳不进 float 的 IEEE 位 | 所有数值库 |
+| **D4** ~~没有 `inf`/`nan` 字面量，位运算 int-only~~ —— **unreleased 已闭合**（`inf`/`nan` 字面量 + `to_bits`/`from_bits` IEEE 位重解释） | 戳不进 float 的 IEEE 位 | 所有数值库 |
 | **D5** ~~float 只能 `%f` 6 位小数~~ **unreleased 已闭合** | f-string 格式说明符 `{x:.2f}` / `{x:g}` / `{n:08x}` / `{n:b}`，selfhost 同步 | 科学计数法、刻度标签已可用 |
 | **E1–E8** 语法糖 | 见 §5 | 零散但面广 |
 
@@ -556,14 +556,32 @@ def main():
 [`tests/math.rs`](../tests/math.rs)）。数值库应复用这些 helper；这项库层
 前置已完成，但原生 `/` 的除零契约没有改变，不表示语言新增了运行时检查。
 
-### D4 没有 `inf` / `nan` 字面量
+### D4 没有 `inf` / `nan` 字面量 —— **unreleased 已闭合（字面量 + `to_bits`/`from_bits`）**
 
-**缺什么**　`src/lexer.rs:403` 的 `scan_number` 只接受 `数字 [. 数字]`。
+**unreleased 的实现**　`src/lexer.rs` 的 `scan_word` 把两个小写词 `inf` / `nan`
+直接词法成浮点字面量（`Tok::Float(f64::INFINITY)` / `f64::NAN`）；`-inf` 是
+一元负号作用于 `inf`。大写 `Inf` / `NaN` 仍是普通标识符（`stdlib/math.ax` 用
+它们命名函数），仓库里没有程序把 `inf`/`nan` 当变量名。发射走无头文件的
+clang 内建：`(__builtin_inf())` / `(__builtin_nan(""))`，`-inf` 即
+`-(__builtin_inf())`。**位重解释**由两个新内建给出：
+`to_bits(x: float) -> int`（IEEE-754 64 位字，`to_bits(1.0)` =
+`4607182418800017408`）与 `from_bits(bits: int) -> float`，发射为 union
+pun 助手 `ax_f2bits` / `ax_bits2f`（C99 6.5.2.3p3，无 UB、无头文件），
+NaN/payload 与 `-0.0` 的位都原样往返。配合 `stdlib/math.ax` 已有的
+`fdiv`/`NaN`/`Inf`/`is_nan`/`is_inf`，数值库现在能自己构造和检查任何 IEEE
+值，不再需要 `extern def`。**自举边界**：stage-2 词法器不认这两个字面量，
+`selfhost/parser.ax` 的 `parse_primary` 对 `inf`/`nan` 标识**点名拒绝**
+（`NONFINITE_UNSUPPORTED`），所以不会出现 stage-2 把 `inf` 当变量名接受、
+stage-1 当字面量拒绝的分歧。测试：`tests/pipeline.rs` 的
+`inf_nan_literals_and_float_bit_puns`、`bit_pun_builtins_check_their_argument_type`，
+`tests/math.rs` 的 `inf-nan-literals`，`tests/selfhost_cli.rs` 的两个拒绝用例。
+
+**原缺口记录（历史）**　`src/lexer.rs:403` 的 `scan_number` 只接受 `数字 [. 数字]`。
 `src/codegen_c.rs:537` 那个 `s.contains("inf")` 是 Rust 侧**打印** f64
 常量时的分支，**不是词法支持**。又因为 v0.38.0 的 `& | ^ ~ << >>`
 与 `%` 一样**是 int-only**，也**戳不进 float 的 IEEE 位**。
 
-**绕法（都实测可写）**
+**绕法（历史，仍可用）**
 
 | 目标 | 写法 |
 |---|---|
@@ -571,10 +589,7 @@ def main():
 | `-inf` | `log(0.0)` |
 | `+inf` | `-log(0.0)` |
 
-**要动哪里**　`src/lexer.rs` 加两个字面量 + `src/parser.rs` 的 primary；
-`selfhost/lexer.ax` 镜像。**也可以不加**，用上面的绕法。
-
-**代价　小**（加）或**零**（用绕法）。
+**代价　小**（已付出：lexer 2 行 + 发射 2 个内建 + selfhost 点名拒绝 + 测试）。
 
 ### D5 float 只能按 `%f` 打印 6 位小数 — **unreleased 已闭合**
 
@@ -661,10 +676,17 @@ v0.0 就是 `strlen`，`"中"` 的 `len` 是 3。一个 `char` 类型会和这�
 
 ---
 
-## 3. 澄清：`extern` 拒绝 fn-ptr 参数 ≠ 线程做不了
+## 3. 澄清：`extern` 函数指针参数 —— **unreleased 起直接可写**
 
-`docs/spec.md:619` 和 `src/typecheck.rs:112` 都会告诉你
-「`extern def` 拒绝函数指针参数」。
+**更新（unreleased）**　`extern def f(cmp: fn(int, int) -> int) -> int` 现在是
+合法的 C 函数指针参数：C 原型用带括号的声明符拼出
+`long long (*cmp)(long long, long long)`，调用点直接传函数名（或 `to_int`
+还原的地址），所以 `qsort`、Win32 回调、libcurl 的 write callback 都不再需要
+`to_int` 中转。原来「用 `int` 传地址」的逃生口仍然有效（`CreateThread` 那样
+写也照常编译）。测试见 `tests/c_abi.rs` 的
+`extern_callback_parameters_and_qsort`。
+
+**历史记录**　此前 `extern def` 拒绝函数指针参数，
 
 **但错误信息本身就给了逃生口**——它原话是：
 

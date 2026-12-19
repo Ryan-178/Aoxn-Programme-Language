@@ -6892,3 +6892,48 @@ fn ref_c_text_is_the_pointer_translation() {
     // no runtime of its own
     assert!(!c.contains("ax_ref"), "{c}");
 }
+
+// ---- non-finite float literals + IEEE-754 bit puns (unreleased, gap D4) ----
+
+/// `inf` and `nan` are float literals now, and `to_bits` / `from_bits` move
+/// between a double and its 64-bit IEEE-754 word. The literals are lowered
+/// with `__builtin_inf()` / `__builtin_nan("")` (no C header); `-inf` is the
+/// unary minus on the positive literal. `to_bits` uses a union pun, so NaN
+/// payloads and negative zero survive the round trip exactly.
+#[test]
+fn inf_nan_literals_and_float_bit_puns() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            a = inf
+            b = -inf
+            c = nan
+            print(a > 0.0, b < 0.0, c != c)
+            print(a + b != a + b)
+            xs: [float; 3] = [inf, -inf, nan]
+            print(xs[0] > 100.0, xs[1] < -100.0, xs[2] != xs[2])
+            print(to_bits(1.0))
+            print(to_bits(0.5))
+            print(to_bits(0.0), to_bits(-0.0) != to_bits(0.0))
+            print(to_bits(inf) > 0, to_bits(-inf) < 0)
+            print(from_bits(to_bits(3.5)), from_bits(to_bits(-2.25)))
+            print(to_bits(nan) != to_bits(inf))
+            z = from_bits(0)
+            print(z, to_bits(z))
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "true true true\ntrue\ntrue true true\n4607182418800017408\n4602678819172646912\n0 true\ntrue true\n3.500000 -2.250000\ntrue\n0.000000 0\n"
+    );
+}
+
+/// `to_bits` / `from_bits` are strict about their argument types.
+#[test]
+fn bit_pun_builtins_check_their_argument_type() {
+    let msg = expect_compile_error("def main() -> int:\n    x = to_bits(1)\n    return 0\n");
+    assert!(msg.contains("to_bits() requires float, found int"), "{msg}");
+    let msg = expect_compile_error("def main() -> int:\n    x = from_bits(1.5)\n    return 0\n");
+    assert!(msg.contains("from_bits() requires int, found float"), "{msg}");
+}

@@ -603,6 +603,31 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         }
     }
 
+    // Non-finite float literals (unreleased, gap D4): the Rust lexer makes
+    // `inf`/`nan` float literals; the self-hosted lexer keeps them names, so
+    // the stage-2 parser refuses the two words by name — a program that uses
+    // `inf` as a variable is refused there too, never accepted with a
+    // different meaning.
+    for file in ["nonfinite_inf.ax", "nonfinite_nan.ax"] {
+        let src = if file.contains("inf") {
+            "def main() -> int:\n    x = inf\n    print(x > 0.0)\n    return 0\n"
+        } else {
+            "def main() -> int:\n    x = nan\n    print(x != x)\n    return 0\n"
+        };
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("non-finite float literals (`inf` / `nan`) are not supported by the self-hosted compiler"),
+            "stage2 check {file}: {text}"
+        );
+    }
+
     // The socket stdlib module must be buildable by the selfhost CLI with the
     // same link contract as the Rust compiler.
     let sock_exe = format!("sock{}", exe_suffix());

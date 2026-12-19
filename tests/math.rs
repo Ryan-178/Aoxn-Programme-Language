@@ -82,6 +82,11 @@ def main() -> int:
     else:
         print("FAIL lerp-remap")
         fails = fails + 1
+    if to_bits(Inf()) == to_bits(inf) and to_bits(NInf()) == to_bits(-inf) and is_nan(nan) and is_inf(inf) and is_inf(-inf):
+        print("PASS inf-nan-literals")
+    else:
+        print("FAIL inf-nan-literals")
+        fails = fails + 1
     print("DONE fails=" + str(fails))
     return fails
 
@@ -132,6 +137,7 @@ stderr:
         "nan-inf-predicates",
         "copysign",
         "lerp-remap",
+        "inf-nan-literals",
     ] {
         assert!(
             text.contains(&format!("PASS {marker}")),

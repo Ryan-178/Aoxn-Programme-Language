@@ -174,13 +174,15 @@ differences. These are not parity passes, ignored tests, or permissions for
 arbitrary drift. When fixed, promote the corresponding fixture into the parity
 corpus.
 
-`tests/c_abi.rs` adds four tests. Three native tests run at both O0 and O3:
+`tests/c_abi.rs` adds five tests. Four native tests run at both O0 and O3:
 separately compiled C scalar helpers and 12 mixed arguments, internal struct/array
-copy isolation, and indirect scalar calls. Coverage includes ordinary Aoxn and
+copy isolation, indirect scalar calls, and extern callbacks (`qsort` and a C
+helper taking a function pointer). Coverage includes ordinary Aoxn and
 extern C factories returning function pointers, zero-argument callbacks,
-function-pointer parameters and integer-address round trips. The fourth test
-checks five illegal extern shapes without clang: extern main, void parameter,
-function-pointer parameter, default parameter and generic extern.
+function-pointer parameters and integer-address round trips. The remaining
+test checks the illegal extern shapes without clang: extern main, void
+parameter, default parameter and generic extern. (`fn(...) -> ...` as an
+extern parameter is now a real C function-pointer parameter, not an error.)
 
 These tests exposed invalid C for functions returning function pointers. Return
 prototypes and definitions now feed the complete function declarator through

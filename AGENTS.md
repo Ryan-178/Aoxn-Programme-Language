@@ -427,10 +427,14 @@ def main() -> int:            # FIXED shape: no parameters, -> int or -> void
 `print(...)` (any number of scalars; floats as `%f`, 6 decimals) |
 `len(x)` (array: static length; string: bytes; dict: entries) | `str(x)` |
 `to_int(x)` / `to_float(x)` (the only scalar conversions) |
+`to_bits(x: float) -> int` / `from_bits(bits: int) -> float` (IEEE-754 bit
+pun, unreleased; union helpers `ax_f2bits`/`ax_bits2f`) |
 `dict_has(d, k)` / `dict_del(d, k)` | `assert` | `exit` | `argc()`/`arg(i)`
 | `target_os()` -> `"windows"` / `"linux"` / `"macos"` / `"other"`, folded at COMPILE
 time (platform branches constant-fold away before codegen) | `range` (a
-`for` form). Raw memory (the stdlib's escape hatch, no checks):
+`for` form).**Float literals `inf` and `nan`** (lowercase only; unreleased,
+D4) lower to `__builtin_inf()` / `__builtin_nan("")`; `Inf`/`NaN` stay
+ordinary identifiers. Raw memory (the stdlib's escape hatch, no checks):
 `load_i64(addr)` / `store_i64(addr, v)`, `load_f64` / `store_f64`,
 `load_u8(base, off)` / `store_u8(base, off, v)` (`base` may be a string),
 `as_string(p)` / `as_ptr(s)` (strings only). **Unreleased**: `sizeof(T)`
@@ -712,8 +716,9 @@ decorators; a `char` type; implicit numeric conversions; truthiness
 (conditions must be `bool`); `??`; augmented
 bitwise assignment; unsigned ints; keyword
 arguments at call sites; top-level statements (everything lives in `def`);
-stdin (no `input()`); `inf`/`nan` literals (`math.NaN()` / `math.Inf()`);
-`**=` and friends; array slicing.
+stdin (no `input()`); `**=` and friends; array slicing. (`inf`/`nan` float
+literals landed in the unreleased gaps batch — see Builtins; `Inf()`/`NaN()`
+still exist in `stdlib/math`.)
 
 ## Environment facts (non-obvious, verified)
 
@@ -1885,9 +1890,9 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   in-repo pattern for dynamic values. (argv landed in v0.42.0 鈥?`argc()` /
   `arg(i)`, see the language rules above 鈥?so `sys`/`argparse` are unblocked;
   the test runner landed as `aoxn test`, see `docs/stdlib-todo.md` 搂0.7.)
-  And **there is no `inf`/`nan` literal and float division by zero is emitted
-  raw** (`Div => "/"`), so every numeric library must ship a guarded `fdiv`
-  and synthesize NaN via `log(-1.0)`.
+  **`inf`/`nan` float literals and `to_bits`/`from_bits` landed (unreleased,
+  D4)** — but float division by zero is still emitted raw (`Div => "/"`), so
+  every numeric library must still ship a guarded `fdiv`.
 - **`docs/language-gaps.md` is the "why" behind that "what"** 鈥?every
   missing language feature with what it blocks, which files a change must
   touch, its cost, and a ranked order for closing them. Read it before
@@ -1895,9 +1900,10 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   the price of a feature predictable (a feature that emits NEW C text also
   has to be mirrored in `selfhost/codegen.ax`, so it costs ~2x). Two
   entries there correct easy-to-misread facts: **threads are NOT blocked**
-  (`extern def` rejects an fn-pointer parameter, but its own error message
-  says "pass its address as an int" 鈥?`CreateThread(0,0,to_int(f),0,0,0)`
-  is ABI-fine on x64), and **`dict` DOES preserve insertion order** 鈥?the
+  (`extern def` now also accepts a real `fn(...) -> ...` C function-pointer
+  parameter (unreleased, C1), and the old raw-address crossing
+  `CreateThread(0,0,to_int(f),0,0,0)` still works on x64), and **`dict` DOES
+  preserve insertion order** 鈥?the
   ordered key/value arrays ARE the iteration order, and an open-addressing
   index (FNV-1a, linear probing) beside them makes lookup O(1) average
   (`ax_dict_find_T`); `dict_del` still shifts and reindexes.

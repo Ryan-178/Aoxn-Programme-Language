@@ -403,6 +403,12 @@ impl<'c> Lexer<'c> {
             "true" | "True" => Tok::True,
             "false" | "False" => Tok::False,
             "none" | "None" => Tok::None,
+            // non-finite float literals (unreleased, language-gaps D4). Lowercase
+            // only: `Inf` / `NaN` are ordinary identifiers (stdlib/math.ax
+            // defines functions under exactly those spellings), and no program
+            // in the tree uses `inf` or `nan` as a name.
+            "inf" => Tok::Float(f64::INFINITY),
+            "nan" => Tok::Float(f64::NAN),
             "int" => Tok::TyInt,
             "float" => Tok::TyFloat,
             "bool" => Tok::TyBool,

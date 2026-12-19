@@ -175,20 +175,14 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     format!("parameter '{}' is a reference and cannot have a default value: every call must name the object it refers to", p.name),
                 ));
             }
-            // v0.40.0: an `extern def` is a C declaration, and the surface has
-            // no way to spell a C function-pointer parameter. Function
-            // pointers live in Aoxn values; cross the FFI boundary through
-            // `to_int` + `store_i64` instead.
+            // an `extern def` is a C declaration. A `fn(...) -> ...`
+            // parameter is a REAL C function pointer now (unreleased gaps
+            // batch): the C prototype spells it with the parenthesised
+            // declarator and a call passes the function's address, so a C
+            // API that takes a callback (qsort, a Win32 handler, libcurl's
+            // write callback) needs no `to_int` cast. The old escape hatch
+            // (pass the address as an `int`) still works.
             if f.is_extern {
-                if let Type::FnPtr { .. } = p.ty {
-                    return Err(Diag::at(
-                        "type",
-                        p.pos.file,
-                        p.pos.line,
-                        p.pos.col,
-                        format!("extern function '{}' cannot take a function-pointer parameter; pass its address as an int", f.name),
-                    ));
-                }
                 // A `ref` parameter is an Aoxn calling convention (unreleased,
                 // A1): the CALLER is forced to spell `ref x`. A C function
                 // has no such rule, and a C out-parameter has whatever width
@@ -1523,6 +1517,24 @@ impl<'a> Tc<'a> {
                         return Err(self.err(pos.line, pos.col, format!("{name}() requires int, float, or bool, found {t}")));
                     }
                     return Ok(if name == "to_int" { Type::Int } else { Type::Float });
+                }
+                // float <-> IEEE-754 bit pattern (unreleased, language-gaps
+                // D4). `to_bits(float) -> int` is the sign/exponent/mantissa
+                // word; `from_bits(int) -> float` reinterprets any 64 bits as
+                // a double. This is the missing half of the numeric library
+                // story: with `inf`/`nan` literals and these two, a program
+                // can build and inspect any IEEE value (subnormals included)
+                // without an extern.
+                if name == "to_bits" || name == "from_bits" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument")));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    let want = if name == "to_bits" { Type::Float } else { Type::Int };
+                    if t != want {
+                        return Err(self.err(pos.line, pos.col, format!("{name}() requires {want}, found {t}")));
+                    }
+                    return Ok(if name == "to_bits" { Type::Int } else { Type::Float });
                 }
                 // raw memory primitives (the self-hosting escape hatch):
                 // addresses are plain `int` (pointer-sized); use with care

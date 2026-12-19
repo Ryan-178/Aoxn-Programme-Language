@@ -5,6 +5,31 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Language-gaps batch 1: extern callbacks (C1), `inf`/`nan` literals and float bit puns (D4)
+
+- **`extern def` takes function-pointer parameters.** `fn(...) -> ...` on an
+  extern is now a real C function-pointer parameter: the prototype uses the
+  parenthesised declarator and a call passes the function's address, so
+  `qsort` / Win32 callbacks / libcurl write callbacks need no `to_int` cast.
+  The old escape hatch (`to_int` + `int` parameter, e.g. `CreateThread`) still
+  works. `tests/c_abi.rs` gains `extern_callback_parameters_and_qsort`.
+- **`inf` / `nan` float literals** (lowercase only). `-inf` is the unary minus
+  on `inf`; `Inf`/`NaN` stay ordinary identifiers (the stdlib defines
+  functions under them). Lowered to `__builtin_inf()` / `__builtin_nan("")`
+  with no header. The self-hosted parser refuses `inf`/`nan` **by name**
+  (`NONFINITE_UNSUPPORTED`), so stage 2 never disagrees with stage 1.
+- **`to_bits(x: float) -> int` / `from_bits(bits: int) -> float`** builtins:
+  the IEEE-754 64-bit word of a double and back, via a C99 union pun helper
+  (`ax_f2bits` / `ax_bits2f`, emitted only when used). NaN payloads and
+  `-0.0` survive the round trip exactly. Together with the literals these let
+  numeric code build and inspect any IEEE value without an `extern def`.
+- Docs: spec (Builtins, Expressions, extern def), language-gaps C1/D4 marked
+  closed, c-compatibility, AGENTS.md card, this entry. Tests:
+  `inf_nan_literals_and_float_bit_puns`, `bit_pun_builtins_check_their_argument_type`
+  (pipeline), `inf-nan-literals` (math), `extern_callback_parameters_and_qsort`
+  (c_abi), selfhost `inf`/`nan` refusals (selfhost_cli). Full suite 473 passed,
+  0 failed (Windows x86_64, clang 23.1.0, 2026-12-19).
+
 ### Security hygiene: five pre-existing Mimosa high findings fixed
 
 The L3 git gate reported five high findings in files this session did not

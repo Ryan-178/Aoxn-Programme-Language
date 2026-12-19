@@ -744,6 +744,13 @@ def parse_struct(p: PState) -> PState:
 def REF_UNSUPPORTED() -> string:
     return "references (`ref`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
 
+# non-finite float literals (unreleased, language-gaps D4): the Rust lexer
+# makes `inf` and `nan` float literals; the self-hosted lexer keeps them
+# identifiers. Refuse them by name so stage 2 cannot accept a program that
+# declares a variable called `inf`/`nan` while stage 1 rejects it.
+def NONFINITE_UNSUPPORTED() -> string:
+    return "non-finite float literals (`inf` / `nan`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
+
 # the sval of the token after the current one, clamped like pk2
 def pk2_sval(p: PState) -> string:
     n = p.idx + 1
@@ -1726,6 +1733,8 @@ def parse_primary(p: PState) -> PState:
         return p
     if k == TK_IDENT():
         name = tk_sval(p.st, p.idx)
+        if name == "inf" or name == "nan":
+            return perr(p, NONFINITE_UNSUPPORTED())
         source_line = ppos_line(p)
         p = pbump(p)
         p = new_node(p, N_VAR(), name, 0)

@@ -231,11 +231,15 @@ def main() -> int:
 
 - `extern def` declares a bodyless function resolved at link time from default
   or explicitly linked libraries. Externs cannot be named `main`, be generic,
-  take void/function-pointer parameters, or have default parameters. Supported
-  scalar mappings are documented under C interoperability below; function-pointer
-  returns are covered by native tests. The checker does not uniformly reject
-  aggregate extern signatures, but acceptance is **not** a guarantee of matching
-  arbitrary C struct-by-value ABI. No header importer or variadic ABI is provided.
+  take void or `ref` parameters, or have default parameters. A `fn(...) -> ...`
+  parameter is a real C function-pointer parameter (unreleased): the C
+  prototype spells it with the parenthesised declarator and a call passes the
+  function's address, so `qsort` and other callback-taking C APIs need no
+  `to_int` cast. Supported scalar mappings are documented under C
+  interoperability below; function-pointer returns are covered by native tests.
+  The checker does not uniformly reject aggregate extern signatures, but
+  acceptance is **not** a guarantee of matching arbitrary C struct-by-value
+  ABI. No header importer or variadic ABI is provided.
 - **Imports** load another file and decide what of it enters scope. The
   Python spellings and the Aoxn-native ones are interchangeable:
   ```Aoxn
@@ -578,6 +582,18 @@ in hexadecimal literal`) instead of lexing `0` plus an identifier, and an
 out-of-range value is rejected with the maximum spelled in its own radix.
 `int` is signed 64-bit, so `0xFFFFFFFFFFFFFFFF` does not fit.
 
+**Non-finite float literals (unreleased)**: `inf` and `nan` denote positive
+infinity and a quiet NaN, and `-inf` is the unary minus on `inf`. They lower to
+`__builtin_inf()` / `__builtin_nan("")` (no header). Only the lowercase
+spellings are literals; `Inf`/`NaN` stay ordinary identifiers (the stdlib
+defines functions under those names), and no program in the repository used
+`inf`/`nan` as a variable. Together with `to_bits`/`from_bits` (see Builtins)
+these are the missing primitives the numeric libraries needed: the language
+now builds and inspects any IEEE-754 value without an `extern def`. The
+self-hosted compiler refuses both words **by name** (`NONFINITE_UNSUPPORTED`
+in `selfhost/parser.ax`), so stage 2 never disagrees with stage 1 about what
+they mean.
+
 - `and`/`or`/`not` and `&&`/`||`/`!` are synonyms. `and`/`or` short-circuit.
 - `True`/`False` and `true`/`false` are synonyms.
 - **Bitwise and shift operators (v0.37.0)**: `&`, `|`, `^`, `~`, `<<`, `>>`.
@@ -639,6 +655,12 @@ out-of-range value is rejected with the maximum spelled in its own radix.
   through the dict's handle.
 - `to_int(f)` on a function value (v0.40.0) is its raw address; `f = addr as
   fn(...) -> ...` converts back. The FFI escape hatch.
+- `to_bits(x: float) -> int` / `from_bits(bits: int) -> float` (unreleased) —
+  the IEEE-754 bit pattern of a double, and back. `to_bits(1.0)` is
+  `4607182418800017408`; `from_bits` reinterprets any 64-bit word. Together
+  with the `inf` / `nan` literals (see Expressions) they let a program build
+  and inspect any IEEE value — subnormals and signed zero included — without
+  an `extern def`.
 - `sizeof(T) -> int` / `addr_of(x) -> int` (unreleased) -- see Raw memory.
   `sizeof` takes a TYPE argument; `addr_of` takes an lvalue.
 - `assert(cond)` / `assert(cond, message)` (v0.42.0) 闁?see Statements.

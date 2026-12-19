@@ -589,6 +589,9 @@ struct GenC<'a> {
     /// arm is `__builtin_pow`, which needs no helper. Emitted only when a
     /// program actually raises an integer to an integer power.
     used_pow_i: bool,
+    /// `to_bits` / `from_bits` (unreleased, language-gaps D4): the two
+    /// union-pun helpers. Emitted only when a program uses either builtin.
+    used_bit_pun: bool,
     /// `s[i]`, `s[a:b]`, `x in s` and `for c in s` (v0.51.2) all ride on the
     /// same three byte-wise string helpers, so they share one flag.
     used_str_seq: bool,
@@ -639,6 +642,7 @@ impl<'a> GenC<'a> {
             used_exit: false,
             used_argv: false,
             used_pow_i: false,
+            used_bit_pun: false,
             used_str_seq: false,
             in_helpers: BTreeMap::new(),
             fmt_helpers: BTreeMap::new(),
@@ -935,6 +939,16 @@ impl<'a> GenC<'a> {
     }
 
     fn float_lit(v: f64) -> String {
+        // Non-finite literals (unreleased, language-gaps D4): no C literal
+        // token denotes them, so they are built with clang's header-free
+        // builtins. `nan` needs a (const char*) argument; "" is the plain
+        // quiet NaN. `-inf` is the unary minus applied to this text.
+        if v.is_nan() {
+            return "(__builtin_nan(\"\"))".to_string();
+        }
+        if v.is_infinite() {
+            return if v > 0.0 { "(__builtin_inf())".to_string() } else { "(-__builtin_inf())".to_string() };
+        }
         let s = format!("{v}");
         if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("nan") {
             s
@@ -1052,6 +1066,20 @@ impl<'a> GenC<'a> {
                  e >>= 1;\n        \
                  if (e > 0) b *= b;\n    }\n    \
                  return r;\n}\n\n",
+            );
+        }
+        if self.used_bit_pun {
+            // union pun: write one member, read the other (C99 6.5.2.3p3) —
+            // no header, no UB, exact bits including NaN payloads and -0.0.
+            s.push_str(
+                "static long long ax_f2bits(double v) {\n    \
+                 union { double d; long long i; } u;\n    \
+                 u.d = v;\n    \
+                 return u.i;\n}\n\
+                 static double ax_bits2f(long long v) {\n    \
+                 union { double d; long long i; } u;\n    \
+                 u.i = v;\n    \
+                 return u.d;\n}\n\n",
             );
         }
         if self.used_str_seq {
@@ -2790,6 +2818,10 @@ fn block_returns_all(block: &Block) -> bool {
                     Ok(Type::Bool)
                 }
                 UnOp::Neg => {
+                    // `-inf` is the unary minus applied to the positive
+                    // literal's text (`(-__builtin_inf())`), not a second
+                    // literal spelling — `float_lit` already emits negative
+                    // infinities as such text when the value carries the sign.
                     self.out.push_str("-(");
                     let t = self.emit_expr_inner(expr)?;
                     self.out.push(')');
@@ -2975,6 +3007,28 @@ fn block_returns_all(block: &Block) -> bool {
             }
             self.out.push(')');
             return Ok(Type::Void);
+        }
+        if name == "to_bits" || name == "from_bits" {
+            // float <-> IEEE-754 bit pattern (unreleased, language-gaps D4).
+            // A union pun reads as plain C with no header and no UB: the
+            // union is written through one member and read through the other,
+            // which C99 permits. `to_bits` yields the 64-bit word as a
+            // non-negative long long (`memcpy` into a signed slot keeps the
+            // bits exactly); `from_bits` is the inverse.
+            if args.len() != 1 {
+                return Err(format!("internal error: {name} expects 1 argument"));
+            }
+            self.used_bit_pun = true;
+            if name == "to_bits" {
+                self.out.push_str("ax_f2bits(");
+                self.emit_expr_inner(&args[0].value)?;
+                self.out.push(')');
+                return Ok(Type::Int);
+            }
+            self.out.push_str("ax_bits2f(");
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push(')');
+            return Ok(Type::Float);
         }
         if name == "to_int" || name == "to_float" {
             // explicit scalar conversions (same semantics as Expr::Cast)
@@ -3699,10 +3753,10 @@ if matches!(op, Is | IsNot) {
                 if eff == "str_fmt" {
                     return Ok(Type::Str);
                 }
-                if eff == "to_int" {
+                if eff == "to_int" || eff == "to_bits" {
                     return Ok(Type::Int);
                 }
-                if eff == "to_float" {
+                if eff == "to_float" || eff == "from_bits" {
                     return Ok(Type::Float);
                 }
                 // v0.42.0 builtins
