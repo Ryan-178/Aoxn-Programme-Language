@@ -3,7 +3,22 @@
 Notable changes to the Aoxn compiler and language. Aoxn follows semver-ish
 minor bumps while pre-1.0: each minor version is a language milestone.
 
-## [Unreleased]
+## [0.55.0-snapshot-6] - 2026-12-19
+
+**Snapshot 6** is a pre-release tag; the compiler version stays 0.55.0. It
+publishes the language-gaps closure on top of the f-string format specifiers,
+tuples, comprehensions, the `aoxn test` runner, the hashed dict index and the
+robustness fuzz pins that had accumulated since snapshot 5: explicit
+non-escaping references (A1), `TVec` (A2), checked division + wrap-around
+overflow (D3), `inf`/`nan` literals + `to_bits`/`from_bits` (D4), `extern def`
+function-pointer callback parameters (C1), `set[T]` (E7), struct methods
+(C4), operator overloading (C5), `with` statements (C6), multiple array
+length parameters + `where` constraints (B5), and `enum` tagged unions with
+`match` plus `Any` (B1). CI is green on the merge commit (Windows, Ubuntu
+22.04/24.04 x86_64, Ubuntu 24.04 ARM64, macOS). The tag was created when the
+user requested this release (2026-12-19). Remaining gaps, documented
+in `docs/language-gaps.md`: classes/traits, closures, generators, GC,
+reflection; array bounds stay unchecked by design.
 
 ### Language-gaps batch 6: `enum` tagged unions with `match`, and `Any` (B1)
 
@@ -996,7 +1011,7 @@ the opposite is true: **clang 23.1.2 lives at `E:\llvm\bin\clang.exe`** and
 batch was built with it). `AOXN_CLANG` must point at a live path — the
 selfhost driver uses it verbatim.
 
-## [0.55.0-snapshot-6] - 2026-11-09
+## 0.55.0-snapshot-5 draft: manifest v2 (never tagged separately; shipped in snapshot 5) - 2026-11-09
 
 **Package manifest v2 and a pip-style dependency CLI.** The project manifest
 is now a pyproject-shaped `aoxn.toml`, and `aoxn install` follows pip's
@@ -1055,7 +1070,7 @@ vocabulary. The compiler version stays 0.55.0; the `aoxn-pkg` crate moves to
   IDE manifest parsing, and a compiler pipeline test that builds and runs a
   program importing a TOML-manifest package with a subpath export.
 
-## [0.55.0-snapshot-5] - 2026-11-08
+## 0.55.0-snapshot-5 draft: Rust bridge (never tagged separately; shipped in snapshot 5) - 2026-11-08
 
 **Snapshot 5 adds the Rust bridge**: the Aoxn compiler can compile Rust code.
 The compiler version stays 0.55.0; this is a pre-release tag, not a new minor.
