@@ -507,8 +507,10 @@ mirrored in `selfhost/codegen.ax`).
 Function pointers: a bare function name in value position IS its address
 (`cb: fn(int) -> int = twice`, then `cb(21)`); `p = to_int(cb)` is the raw
 address for FFI and `f = p as fn(int) -> int` converts back. `extern def`
-rejects fn-pointer parameters (threads go through
-`CreateThread(0, 0, to_int(f), 0, 0, 0)`).
+TAKES function-pointer parameters since the unreleased gaps batch (C1): the
+prototype uses the parenthesised `c_decl` declarator and a call passes the
+function's address, so `qsort` / `CreateThread` callbacks need no `to_int`
+cast (`to_int(f)` still works).
 
 ### References (unreleased, language-gaps A1) -- explicit, non-escaping
 
@@ -604,6 +606,31 @@ tvec_pop(ref tv, ref p)             # remove the last, into `p`
   `tvec_set(grid, 1, mid)`.
 - Indexing is unchecked. Rust-compiler-only (written with `ref`, `sizeof`,
   `addr_of`); the selfhost CLI refuses the whole module.
+
+### Sets (unreleased, language-gaps E7) -- `set[T]`, a hash set handle
+
+```Aoxn
+s: set[int] = {}               # empty needs the annotation
+s = {1, 2, 3}                  # literal; {x} is a one-element set
+t = {x for x in arr}           # comprehension (no filter; dict form unchanged)
+set_add(s, 4)                  # -> bool (was it newly added)
+set_has(s, 2)                  # x in s / x not in s also work
+set_del(s, 2)                  # -> bool
+set_len(s)                     # len(s) too
+set_union(s, t) / set_intersect(s, t) / set_diff(s, t)   # NEW set; inputs unchanged
+set_clear(s)
+for x in s:                    # insertion order
+    print(x)
+```
+- Element types: `int` / `float` / `bool` / `string` only; all literal
+  elements must share one type (`set[T]`; `{1, "a"}` is a named error).
+- It is a HEAP HANDLE like `dict[V]` (`struct ax_set_T*`): copies share it, so
+  a callee's `set_add`/`set_del` is visible to the caller; `set_union` and
+  friends build a fresh set.
+- No indexing (`s[i]` is a named error: use `x in s` / `set_add`), no `==`
+  comparison of sets, and a set cannot be a `ref` target (already shared).
+- Rust-compiler-only: `selfhost/parser.ax` refuses `set[` and `{a, b}` BY NAME;
+  a program that never uses a set emits byte-identical C.
 
 ### Errors: two channels
 
@@ -711,7 +738,8 @@ Closures/lambdas; classes/methods/inheritance; enums, tagged unions, `Any`
 only ever a parameter type or a local binding) and `ref` on `extern def`;
 tuple PACKING/star-args (`f(*(a, b))`,
 `a, *rest = t`), nested destructuring (`(a, b), c = t`), tuple equality;
-set literals; generators/`yield`; `with`;
+set literals (`set[T]` landed in the unreleased gaps batch — see Sets);
+generators/`yield`; `with`;
 decorators; a `char` type; implicit numeric conversions; truthiness
 (conditions must be `bool`); `??`; augmented
 bitwise assignment; unsigned ints; keyword
@@ -1526,6 +1554,9 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   the whole `stdlib/tvec` module (it is written with `ref`, `sizeof` and
   `addr_of`, so a program that merely imports it is a refusal in BOTH
   selfhost stages -- `tests/selfhost_cli.rs`),
+  `set[T]` (the stage-2 parser refuses both the `set[...]` type spelling and a
+  `{a, b}` literal BY NAME in `selfhost/parser.ax`; `tests/selfhost_cli.rs`
+  pins both refusals and that Rust `check` accepts the same source),
   build-command caching (run only),
   and full doctor parity (no installed-root/examples rows, no arch in
   `platform`, smoke compiles but does not capture child output). Imported

@@ -1527,6 +1527,7 @@ impl Parser {
             Expr::Bool(..) => Some(Type::Bool),
             Expr::NoneLit(_) => Some(Type::None),
             Expr::DictLit { .. } => None,
+            Expr::SetLit { .. } => None,
             Expr::Var { name, .. } => self.vars.get(name).cloned(),
             Expr::Cast { to, .. } => Some(to.clone()),
             Expr::SizeOf { .. } => Some(Type::Int),
@@ -1839,7 +1840,7 @@ fn fill_expr(e: &mut Expr, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: &
                 fill_expr(v, opts, totals);
             }
         }
-        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::DictLit { .. } | Expr::Var { .. } => {}
+        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::DictLit { .. } | Expr::SetLit { .. } | Expr::Var { .. } => {}
     }
 }
 

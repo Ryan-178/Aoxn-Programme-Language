@@ -15,6 +15,10 @@ pub enum Type {
     /// `dict[V]` — a string-keyed map with values of type V (v0.40.0).
     /// Mutating a copy mutates the original: the backing buffers are shared.
     Dict(Box<Type>),
+    /// `set[T]` — an insertion-ordered set of comparable values (unreleased,
+    /// language-gaps E7). Like `dict[V]` it is a heap handle: a copy shares
+    /// the table. The element type is one of int / float / bool / string.
+    Set(Box<Type>),
     Array { elem: Box<Type>, len: usize },
     Struct(String),
     /// `(T1, T2, ...)` — a tuple (unreleased). Structural: two spellings are
@@ -50,6 +54,7 @@ impl std::fmt::Display for Type {
             Type::None => write!(f, "None"),
             Type::Opt(inner) => write!(f, "{inner} | None"),
             Type::Dict(inner) => write!(f, "dict[{inner}]"),
+            Type::Set(inner) => write!(f, "set[{inner}]"),
             Type::Array { elem, len } if *len == GENERIC_LEN => write!(f, "[{elem}; N]"),
             Type::Array { elem, len } => write!(f, "[{elem}; {len}]"),
             Type::Struct(name) => write!(f, "{name}"),
@@ -368,6 +373,10 @@ pub enum Expr {
     ArrayRep { elem: Box<Expr>, count: usize, lit_id: usize, pos: Pos },
     /// `{"k": v, ...}` — a dict literal (v0.40.0). Keys must be strings.
     DictLit { entries: Vec<(Expr, Expr)>, lit_id: usize, pos: Pos },
+    /// `{a, b, c}` — a set literal (unreleased, language-gaps E7). `{}` is
+    /// the empty dict literal, so an empty set needs an annotation
+    /// (`s: set[int] = {}`), exactly like the empty dict.
+    SetLit { elems: Vec<Expr>, lit_id: usize, pos: Pos },
     StructLit { name: String, fields: Vec<(String, Expr)>, lit_id: usize, pos: Pos },
     /// explicit scalar conversion (int <-> float) — the TS front end lowers
     /// `as`/numeric-tower promotions here; the Aoxn surface syntax never
@@ -427,6 +436,7 @@ impl Expr {
             | Expr::ArrayLit { pos, .. }
             | Expr::ArrayRep { pos, .. }
             | Expr::DictLit { pos, .. }
+            | Expr::SetLit { pos, .. }
             | Expr::StructLit { pos, .. }
             | Expr::Cast { pos, .. }
             | Expr::SizeOf { pos, .. }

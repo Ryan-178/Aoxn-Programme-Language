@@ -7043,3 +7043,139 @@ fn division_helpers_are_emitted_only_when_used() {
     let mods = aoxn::compile_to_c("def main() -> int:\n    print(7 % 2)\n    return 0\n", true).unwrap();
     assert!(mods.contains("ax_imod(7LL, 2LL)"), "{mods}");
 }
+
+// ---- set[T] (unreleased, language-gaps E7) ----
+
+/// `set[T]` is an insertion-ordered heap-handle set over int / float / bool /
+/// string. `{a, b}` is a set literal (a dict entry needs `:`), `{}` under a
+/// `set[T]` annotation is the empty set, `x in s` tests membership, and the
+/// `set_*` builtins are the operations. Iteration walks insertion order.
+#[test]
+fn set_literals_membership_and_operations() {
+    let out = build_and_run(
+        r#"
+        def dump(tag: string, s: set[int]) -> int:
+            for x in s:
+                print(tag, x)
+            return 0
+
+        def main() -> int:
+            s: set[int] = {}
+            print(len(s))
+            # C argument evaluation order is unspecified: sequence the calls
+            r1 = set_add(s, 3)
+            r2 = set_add(s, 1)
+            r3 = set_add(s, 3)
+            print(r1, r2, r3)
+            print(len(s), 3 in s, 2 in s, 2 not in s)
+            dump("s", s)
+            d1 = set_del(s, 3)
+            print(d1, len(s), 3 in s)
+            d2 = set_del(s, 3)
+            print(d2)
+            a = {10, 20, 30}
+            b = {20, 30, 40}
+            print(len(a), len(b), 20 in a)
+            u = set_union(a, b)
+            i = set_intersect(a, b)
+            d = set_diff(a, b)
+            print(len(u), len(i), len(d))
+            dump("u", u)
+            dump("i", i)
+            dump("d", d)
+            words = {"pear", "apple", "pear"}
+            print(len(words), "apple" in words, "fig" in words)
+            for w in words:
+                print("w", w)
+            fs: set[float] = {}
+            f1 = set_add(fs, 1.5)
+            f2 = set_add(fs, 1.5)
+            f3 = set_add(fs, -0.0)
+            print(f1, f2, f3, len(fs))
+            bs = {True, False, True}
+            print(len(bs), True in bs, False in bs)
+            set_clear(s)
+            print("cleared", len(s), set_has(s, 1))
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "0\ntrue true false\n2 true false true\ns 3\ns 1\ntrue 1 false\nfalse\n3 3 true\n4 2 1\nu 10\nu 20\nu 30\nu 40\ni 20\ni 30\nd 10\n2 true false\nw pear\nw apple\ntrue false true 2\n2 true true\ncleared 0 false\n"
+    );
+}
+
+/// `set[T]` supports generic functions over the element type; the instance
+/// key uses the `e` slug (`f_i.ei` style) and shares the handle semantics.
+#[test]
+fn set_works_in_generics_and_as_a_handle() {
+    let out = build_and_run(
+        r#"
+        def add_all[T](s: set[T], x: T, n: int) -> int:
+            i = 0
+            while i < n:
+                set_add(s, x)
+                i = i + 1
+            return len(s)
+
+        def main() -> int:
+            s: set[int] = {}
+            print(add_all(s, 5, 3))
+            b: set[bool] = {}
+            print(add_all(b, True, 4))
+            w: set[string] = {}
+            print(add_all(w, "k", 2))
+            alias = s
+            set_add(alias, 9)
+            print(len(s), 9 in s, set_has(alias, 5))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "1\n1\n1\n2 true true\n");
+}
+
+/// The checker's set rules, each a named `type` diagnostic: element type,
+/// literal homogeneity, no indexing, no assignment into it, no `ref`/nullable.
+#[test]
+fn set_rules_are_named_type_errors() {
+    let cases = [
+        (
+            "def main() -> int:\n    s = {1, \"x\"}\n    return 0\n",
+            "set literal elements must share one type",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef main() -> int:\n    s: set[P] = {}\n    return 0\n",
+            "a set element must be int, float, bool or string",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    x = s[0]\n    return 0\n",
+            "cannot index a set",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    s[0] = 3\n    return 0\n",
+            "cannot assign into a set",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    r = ref s\n    print(r)\n    return 0\n",
+            "a set is already a shared handle",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    print(set_add(s, \"x\"))\n    return 0\n",
+            "set_add element must be int",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    print(set_add(s, 1) + 1.0)\n    return 0\n",
+            "'+' requires two int or two float operands, found (bool, float)",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+    // the set helpers are emitted only when a set appears
+    let plain = aoxn::compile_to_c("def main() -> int:\n    return 0\n", true).unwrap();
+    assert!(!plain.contains("ax_set_"), "{plain}");
+    let one = aoxn::compile_to_c("def main() -> int:\n    s = {1, 2}\n    print(len(s))\n    return 0\n", true).unwrap();
+    assert!(one.contains("ax_set_new_i"), "{one}");
+    assert!(one.contains("ax_set_add_i"), "{one}");
+}

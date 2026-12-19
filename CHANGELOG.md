@@ -5,6 +5,33 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Language-gaps batch 3: `set[T]` literals, type and operations (E7)
+
+- **A new builtin type `set[T]`** over `int` / `float` / `bool` / `string`
+  elements: `s: set[int] = {}` (empty annotated), `s = {1, 2, 3}` (set literal;
+  a single element `{x}` is a one-element set), `s = {x for x in arr}` (no
+  filter; a dict comprehension is unchanged). It is an insertion-ordered HASH
+  HEAP HANDLE (`struct ax_set_T*`) like `dict[V]`: copies share the set, `for
+  x in s` walks insertion order, `x in s` / `not in` test membership.
+- **Builtins**: `set_add(s, x) -> bool`, `set_has(s, x) -> bool`, `set_del(s,
+  x) -> bool`, `set_len(s) -> int`, `set_clear(s)`, `set_union(a, b)`,
+  `set_intersect(a, b)`, `set_diff(a, b)` (the three answer a NEW set, `a`
+  unchanged); `len(s)` works. Sets cannot be indexed (`s[i]` is a named error
+  pointing at `x in s` / `set_add`), never compare `==`, and are refused as
+  `ref` targets.
+- The C helper family is emitted only when a set type is used (one struct +
+  open-addressing index + FNV-1a/mix64 hash per element token), so a program
+  without sets emits byte-identical C. The selfhost parser refuses both `set[`
+  in type position and a `{a, b}` literal **by name** (stage-2 has no sets),
+  and `tests/selfhost_cli.rs` pins that + the Rust `check` accepts the same
+  source.
+- Docs: spec (Types, a new `## Sets` section, Builtins), language-gaps E7 row,
+  c-compatibility, AGENTS.md card. Tests (`tests/pipeline.rs`):
+  `set_literals_membership_and_operations`,
+  `set_works_in_generics_and_as_a_handle`, `set_rules_are_named_type_errors`;
+  the full compiler suite stands at 480 passed / 0 failed (Windows x86_64,
+  clang 23.1.0, 2026-12-19).
+
 ### Language-gaps batch 2: defined division and wrap-around overflow (D3)
 
 - **Integer `/` and `%` are checked.** They lower to `ax_idiv` / `ax_imod`:

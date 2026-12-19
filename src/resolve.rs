@@ -93,6 +93,7 @@ impl Flattened {
             Type::Struct(n) => Type::Struct(self.source_name(n)),
             Type::Opt(i) => Type::Opt(Box::new(self.source_type(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.source_type(i))),
+            Type::Set(i) => Type::Set(Box::new(self.source_type(i))),
             Type::Ref(i) => Type::Ref(Box::new(self.source_type(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.source_type(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.source_type(elem)), len: *len },
@@ -673,6 +674,11 @@ fn collect_comp_vars(e: &Expr, out: &mut HashSet<String>) {
                 collect_comp_vars(v, out);
             }
         }
+        Expr::SetLit { elems, .. } => {
+            for e in elems {
+                collect_comp_vars(e, out);
+            }
+        }
         Expr::StructLit { fields, .. } => {
             for (_, v) in fields {
                 collect_comp_vars(v, out);
@@ -746,6 +752,7 @@ impl<'a> Ctx<'a> {
             Type::Struct(name) => Type::Struct(self.name_in(name)),
             Type::Opt(i) => Type::Opt(Box::new(self.ty(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.ty(i))),
+            Type::Set(i) => Type::Set(Box::new(self.ty(i))),
             Type::Ref(i) => Type::Ref(Box::new(self.ty(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.ty(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.ty(elem)), len: *len },
@@ -918,6 +925,11 @@ impl<'a> Ctx<'a> {
                 for (k, v) in entries.iter_mut() {
                     self.expr(k);
                     self.expr(v);
+                }
+            }
+            Expr::SetLit { elems, .. } => {
+                for e in elems.iter_mut() {
+                    self.expr(e);
                 }
             }
             Expr::StructLit { name, fields, .. } => {

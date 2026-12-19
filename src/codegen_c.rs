@@ -236,6 +236,11 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                     walk_expr(v, raised, calls);
                 }
             }
+            Expr::SetLit { elems, .. } => {
+                for e in elems {
+                    walk_expr(e, raised, calls);
+                }
+            }
             Expr::StructLit { fields, .. } => {
                 for (_, v) in fields {
                     walk_expr(v, raised, calls);
@@ -329,6 +334,11 @@ fn visit_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
             for (k, v) in entries {
                 visit_expr(k, f);
                 visit_expr(v, f);
+            }
+        }
+        Expr::SetLit { elems, .. } => {
+            for e in elems {
+                visit_expr(e, f);
             }
         }
         Expr::StructLit { fields, .. } => {
@@ -429,6 +439,11 @@ fn collect_free(e: &Expr, bound: &mut Vec<String>, locals: &Locals, out: &mut BT
             for (k, v) in entries {
                 collect_free(k, bound, locals, out);
                 collect_free(v, bound, locals, out);
+            }
+        }
+        Expr::SetLit { elems, .. } => {
+            for e in elems {
+                collect_free(e, bound, locals, out);
             }
         }
         Expr::StructLit { fields, .. } => {
@@ -559,6 +574,9 @@ struct GenC<'a> {
     opt_structs: BTreeMap<String, Type>,
     /// `dict[V]` carrier structs + their runtime helpers: name -> V (v0.40.0)
     dict_structs: BTreeMap<String, Type>,
+    /// `set[T]` carrier structs + their runtime helpers (unreleased, E7):
+    /// name -> T (one of int/float/bool/string)
+    set_structs: BTreeMap<String, Type>,
     /// tuple typedefs: name -> element types (unreleased). Registered lazily by
     /// `c_type`, emitted with the rest of the type graph so element types are
     /// complete first.
@@ -657,6 +675,7 @@ impl<'a> GenC<'a> {
             typedefs: BTreeMap::new(),
             opt_structs: BTreeMap::new(),
             dict_structs: BTreeMap::new(),
+            set_structs: BTreeMap::new(),
             tuple_defs: BTreeMap::new(),
             extern_decls: BTreeMap::new(),
             rep_helpers: BTreeMap::new(),
@@ -808,6 +827,9 @@ impl<'a> GenC<'a> {
             Type::None => "z".to_string(),
             Type::Opt(inner) => format!("o{}", Self::type_token(inner)),
             Type::Dict(inner) => format!("d{}", Self::type_token(inner)),
+            // `e` for set (unreleased, E7): the token must not collide with
+            // the dict's `d` or an array's token
+            Type::Set(inner) => format!("e{}", Self::type_token(inner)),
             // `r` + the token of the object type (unreleased, A1). No C type
             // is named after it — a reference is spelled `T*` inline — but
             // the token must exist and must not collide with the others, so
@@ -893,6 +915,12 @@ impl<'a> GenC<'a> {
             Type::Dict(inner) => {
                 let name = format!("ax_dict_{}", Self::type_token(inner));
                 self.dict_structs.insert(name.clone(), (**inner).clone());
+                format!("struct {name}*")
+            }
+            // a set is a HEAP HANDLE like the dict (unreleased, E7)
+            Type::Set(inner) => {
+                let name = format!("ax_set_{}", Self::type_token(inner));
+                self.set_structs.insert(name.clone(), (**inner).clone());
                 format!("struct {name}*")
             }
             Type::Struct(n) => format!("struct {}", self.c_ident(n)),
@@ -1328,6 +1356,9 @@ impl<'a> GenC<'a> {
         for name in self.dict_structs.keys() {
             roots.push(format!("d:{name}"));
         }
+        for name in self.set_structs.keys() {
+            roots.push(format!("e:{name}"));
+        }
         for name in self.tuple_defs.keys() {
             roots.push(format!("x:{name}"));
         }
@@ -1513,6 +1544,104 @@ impl<'a> GenC<'a> {
 }}
 
 "
+            ));
+        } else if let Some(sname) = id.strip_prefix("e:") {
+            // `set[T]` (unreleased, language-gaps E7): one array of elements
+            // in INSERTION order plus an open-addressing index (FNV-1a /
+            // mix64, linear probing, slots hold index+1), exactly like the
+            // dict's key table without values. T is one of int / float /
+            // bool / string (the checker enforces it), each with its own
+            // hash + equality snippet.
+            let elem = self
+                .set_structs
+                .get(sname)
+                .cloned()
+                .ok_or_else(|| format!("internal error: set '{sname}' referenced but never registered"))?;
+            let vt = self.c_type(&elem);
+            let tok = Self::type_token(&elem);
+            let hash_body = match elem {
+                Type::Str => format!(
+                    "    unsigned long long h = 14695981039346656037ULL;\n    \
+                     const char* p = x;\n    \
+                     while (*p) {{ h = (h ^ (unsigned long long)(unsigned char)(*p)) * 1099511628211ULL; p = p + 1; }}\n    \
+                     return h;\n"
+                ),
+                Type::Float => "    union { double d; unsigned long long u; } p;\n    \
+                     p.d = x;\n    \
+                     unsigned long long h = p.u;\n    \
+                     h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;\n    \
+                     return h;\n".to_string(),
+                _ => "    unsigned long long h = (unsigned long long)x;\n    \
+                     h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;\n    \
+                     return h;\n".to_string(),
+            };
+            let eq_expr = if elem == Type::Str {
+                "!__builtin_strcmp(a[e - 1], x)".to_string()
+            } else {
+                "a[e - 1] == x".to_string()
+            };
+            out.push_str(&format!(
+                "struct {sname} {{\n    {vt}* items;\n    long long len;\n    long long cap;\n    long long* idx;\n    long long icap;\n}};\n"
+            ));
+            out.push_str(&format!(
+                "static struct {sname}* ax_set_new_{tok}(void) {{\n    \
+                 struct {sname}* s = (struct {sname}*)__builtin_malloc(sizeof(struct {sname}));\n    \
+                 s->items = 0; s->len = 0; s->cap = 0; s->idx = 0; s->icap = 0;\n    \
+                 return s;\n}}\n\
+                 static unsigned long long ax_set_hash_{tok}({vt} x) {{\n{hash_body}}}\n\
+                 static void ax_set_reindex_{tok}(struct {sname}* s, long long need) {{\n    \
+                 long long ncap = 8;\n    while (ncap < need * 2) ncap = ncap * 2;\n    \
+                 s->idx = (long long*)__builtin_realloc(s->idx, (unsigned long long)ncap * (unsigned long long)sizeof(long long));\n    \
+                 for (long long i = 0; i < ncap; i++) s->idx[i] = 0;\n    \
+                 s->icap = ncap;\n    \
+                 for (long long i = 0; i < s->len; i++) {{\n        \
+                 unsigned long long h = ax_set_hash_{tok}(s->items[i]) & (unsigned long long)(ncap - 1);\n        \
+                 while (s->idx[h]) h = (h + 1) & (unsigned long long)(ncap - 1);\n        \
+                 s->idx[h] = i + 1;\n    }}\n}}\n\
+                 static long long ax_set_find_{tok}(struct {sname}* s, {vt} x) {{\n    \
+                 if (!s->icap) return -1;\n    \
+                 unsigned long long mask = (unsigned long long)(s->icap - 1);\n    \
+                 unsigned long long h = ax_set_hash_{tok}(x) & mask;\n    \
+                 for (;;) {{\n        \
+                 long long e = s->idx[h];\n        \
+                 if (!e) return -1;\n        \
+                 {vt}* a = s->items;\n        \
+                 if ({eq_expr}) return e - 1;\n        \
+                 h = (h + 1) & mask;\n    }}\n}}\n\
+                 static long long ax_set_add_{tok}(struct {sname}* s, {vt} x) {{\n    \
+                 if (ax_set_find_{tok}(s, x) >= 0) return 0;\n    \
+                 if (s->len == s->cap) {{\n        \
+                 long long ncap = s->cap ? s->cap * 2 : 4;\n        \
+                 s->items = ({vt}*)__builtin_realloc(s->items, (unsigned long long)ncap * (unsigned long long)sizeof({vt}));\n        \
+                 s->cap = ncap;\n    }}\n    \
+                 if (!s->icap || (s->len + 1) * 2 > s->icap) ax_set_reindex_{tok}(s, s->len + 1);\n    \
+                 s->items[s->len] = x;\n    s->len = s->len + 1;\n    \
+                 unsigned long long mask = (unsigned long long)(s->icap - 1);\n    \
+                 unsigned long long h = ax_set_hash_{tok}(x) & mask;\n    \
+                 while (s->idx[h]) h = (h + 1) & mask;\n    \
+                 s->idx[h] = s->len;\n    return 1;\n}}\n\
+                 static long long ax_set_has_{tok}(struct {sname}* s, {vt} x) {{ return ax_set_find_{tok}(s, x) >= 0; }}\n\
+                 static long long ax_set_del_{tok}(struct {sname}* s, {vt} x) {{\n    \
+                 long long i = ax_set_find_{tok}(s, x);\n    if (i < 0) return 0;\n    \
+                 s->len = s->len - 1;\n    \
+                 for (long long j = i; j < s->len; j++) s->items[j] = s->items[j + 1];\n    \
+                 if (s->icap) ax_set_reindex_{tok}(s, s->len);\n    return 1;\n}}\n\
+                 static void ax_set_clear_{tok}(struct {sname}* s) {{\n    \
+                 s->len = 0;\n    \
+                 for (long long i = 0; i < s->icap; i++) s->idx[i] = 0;\n}}\n\
+                 static struct {sname}* ax_set_union_{tok}(struct {sname}* a, struct {sname}* b) {{\n    \
+                 struct {sname}* r = ax_set_new_{tok}();\n    \
+                 for (long long i = 0; i < a->len; i++) ax_set_add_{tok}(r, a->items[i]);\n    \
+                 for (long long i = 0; i < b->len; i++) ax_set_add_{tok}(r, b->items[i]);\n    \
+                 return r;\n}}\n\
+                 static struct {sname}* ax_set_intersect_{tok}(struct {sname}* a, struct {sname}* b) {{\n    \
+                 struct {sname}* r = ax_set_new_{tok}();\n    \
+                 for (long long i = 0; i < a->len; i++) if (ax_set_has_{tok}(b, a->items[i])) ax_set_add_{tok}(r, a->items[i]);\n    \
+                 return r;\n}}\n\
+                 static struct {sname}* ax_set_diff_{tok}(struct {sname}* a, struct {sname}* b) {{\n    \
+                 struct {sname}* r = ax_set_new_{tok}();\n    \
+                 for (long long i = 0; i < a->len; i++) if (!ax_set_has_{tok}(b, a->items[i])) ax_set_add_{tok}(r, a->items[i]);\n    \
+                 return r;\n}}\n\n"
             ));
         } else if let Some(oname) = id.strip_prefix("o:") {
             // `T | None` (v0.40.0): the value plus a presence tag. Structs
@@ -1817,6 +1946,7 @@ fn block_returns_all(block: &Block) -> bool {
             Expr::DictLit { entries, .. } => entries
                 .iter()
                 .any(|(k, v)| self.expr_may_raise(k) || self.expr_may_raise(v)),
+            Expr::SetLit { elems, .. } => elems.iter().any(|e| self.expr_may_raise(e)),
             Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| self.expr_may_raise(v)),
             // A comprehension becomes a helper CALL. Any call inside its body
             // is treated as raising: the loop variable is bound only inside
@@ -1856,6 +1986,29 @@ fn block_returns_all(block: &Block) -> bool {
             let (ktext, _) = self.emit_expr(k)?;
             let (vtext, _) = self.emit_expr(v)?;
             self.line(indent, &format!("ax_dict_set_{tok}({tmp}, {ktext}, {vtext});"));
+        }
+        if into != tmp {
+            self.line(indent, &format!("{into} = {tmp};"));
+        }
+        Ok(())
+    }
+
+    /// `{a, b, ...}` / `set(...)` literal as a STATEMENT (unreleased, E7):
+    /// an empty set handle plus one `ax_set_add_T` per element, landing in
+    /// `into`. An EMPTY literal (`s: set[int] = {}`) emits only the handle.
+    fn emit_set_literal_into(&mut self, elems: &[Expr], sty: &Type, into: &str, indent: usize) -> Result<(), String> {
+        let Type::Set(elem) = sty else {
+            return Err("internal error: set literal bound to a non-set".into());
+        };
+        let et = (**elem).clone();
+        let tok = Self::type_token(&et);
+        let tmp = self.fresh_tmp();
+        let decl = self.c_decl(sty, &tmp);
+        self.decls.push(format!("{decl};"));
+        self.line(indent, &format!("{tmp} = ax_set_new_{tok}();"));
+        for e in elems {
+            let (etext, _) = self.emit_expr(e)?;
+            self.line(indent, &format!("ax_set_add_{tok}({tmp}, {etext});"));
         }
         if into != tmp {
             self.line(indent, &format!("{into} = {tmp};"));
@@ -2083,8 +2236,22 @@ fn block_returns_all(block: &Block) -> bool {
                 };
                 self.declare(name, &bind_ty);
                 if let Expr::DictLit { entries, .. } = expr {
-                    self.emit_dict_literal_into(entries, &bind_ty, &slot, indent)?;
+                    // `s: set[T] = {}` is the EMPTY SET literal (unreleased,
+                    // E7): the checker read the annotation and typed it
+                    // set[T], so the statement emits a set handle, not a dict.
+                    if matches!(bind_ty, Type::Set(_)) {
+                        self.emit_set_literal_into(&[], &bind_ty, &slot, indent)?;
+                    } else {
+                        self.emit_dict_literal_into(entries, &bind_ty, &slot, indent)?;
+                    }
                     // the view update below still applies to the binding
+                    if self.narrowed.contains_key(name) {
+                        self.narrowed.remove(name);
+                    }
+                    return Ok(());
+                }
+                if let Expr::SetLit { elems, .. } = expr {
+                    self.emit_set_literal_into(elems, &bind_ty, &slot, indent)?;
                     if self.narrowed.contains_key(name) {
                         self.narrowed.remove(name);
                     }
@@ -2348,6 +2515,24 @@ fn block_returns_all(block: &Block) -> bool {
             }
             ForIter::Array(e) | ForIter::Dict(e) => {
                 let ty = self.hint(e)?;
+                if let Type::Set(elem) = &ty {
+                    // `for x in s` walks the ELEMENT array in insertion order
+                    // (unreleased, E7)
+                    let tmp = self.fresh_tmp();
+                    let decl = self.c_decl(&ty, &tmp);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{decl} = {val};"));
+                    self.declare(var, &(**elem).clone());
+                    let idx = self.fresh_tmp();
+                    let vi = self.c_ident(var);
+                    self.line(indent, "{");
+                    self.line(indent + 1, &format!("for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) {{"));
+                    self.line(indent + 2, &format!("{vi} = {tmp}->items[{idx}];"));
+                    self.emit_block(body, indent + 2)?;
+                    self.line(indent + 1, "}");
+                    self.line(indent, "}");
+                    return Ok(());
+                }
                 if let Type::Dict(_) = &ty {
                     // `for k in d` walks the KEY array in insertion order.
                     // The handle is captured before the loop, so a value write
@@ -2698,6 +2883,7 @@ fn block_returns_all(block: &Block) -> bool {
                         self.out.push_str(&format!("ax_dict_get_{tok}({dtext}, {ktext})"));
                         Ok((**val).clone())
                     }
+                    Type::Set(_) => Err("internal error: a set index (the checker rejects indexing a set)".into()),
                     Type::Array { elem, .. } => {
                         let elem = (**elem).clone();
                         self.out.push_str(".data[");
@@ -2881,6 +3067,7 @@ fn block_returns_all(block: &Block) -> bool {
                 Ok(arr_ty)
             }
             Expr::DictLit { .. } => Err("internal error: dict literal outside a statement".into()),
+            Expr::SetLit { .. } => Err("internal error: set literal outside a statement".into()),
             Expr::Comp { dict, key, expr, var, iter, cond, .. } => {
                 self.build_comp(*dict, key.as_deref(), expr, var, iter, cond.as_deref())
             }
@@ -3188,6 +3375,13 @@ fn block_returns_all(block: &Block) -> bool {
                     self.out.push_str(&format!("({base})->len"));
                     Ok(Type::Int)
                 }
+                Type::Set(_) => {
+                    let start = self.out.len();
+                    self.emit_expr_inner(&args[0].value)?;
+                    let base = self.out.split_off(start);
+                    self.out.push_str(&format!("({base})->len"));
+                    Ok(Type::Int)
+                }
                 other => Err(format!("internal error: len on {other} at codegen")),
             };
         }
@@ -3358,6 +3552,83 @@ fn block_returns_all(block: &Block) -> bool {
             self.emit_expr_inner(&args[2].value)?;
             self.out.push(')');
             return Ok(Type::Void);
+        }
+        if name == "set_add" || name == "set_has" || name == "set_del" {
+            // set builtins (unreleased, E7): the first argument is the set
+            // handle, the second the element; each is a helper call per
+            // element type token.
+            if args.len() != 2 {
+                return Err(format!("internal error: {name} expects 2 arguments"));
+            }
+            let st = self.hint(&args[0].value)?;
+            let Type::Set(elem) = st else {
+                return Err(format!("internal error: {name} on a non-set at codegen"));
+            };
+            let tok = Self::type_token(&elem);
+            let start = self.out.len();
+            self.emit_expr_inner(&args[0].value)?;
+            let stext = self.out.split_off(start);
+            let start2 = self.out.len();
+            self.emit_expr_inner(&args[1].value)?;
+            let etext = self.out.split_off(start2);
+            match name {
+                "set_add" => self.out.push_str(&format!("(ax_set_add_{tok}({stext}, {etext}) != 0)")),
+                "set_has" => self.out.push_str(&format!("(ax_set_has_{tok}({stext}, {etext}) != 0)")),
+                _ => self.out.push_str(&format!("(ax_set_del_{tok}({stext}, {etext}) != 0)")),
+            }
+            return Ok(Type::Bool);
+        }
+        if name == "set_clear" {
+            if args.len() != 1 {
+                return Err("internal error: set_clear expects 1 argument".into());
+            }
+            let st = self.hint(&args[0].value)?;
+            let Type::Set(elem) = st else {
+                return Err("internal error: set_clear on a non-set at codegen".into());
+            };
+            let tok = Self::type_token(&elem);
+            let start = self.out.len();
+            self.emit_expr_inner(&args[0].value)?;
+            let stext = self.out.split_off(start);
+            self.out.push_str(&format!("ax_set_clear_{tok}({stext})"));
+            return Ok(Type::Void);
+        }
+        if name == "set_len" {
+            if args.len() != 1 {
+                return Err("internal error: set_len expects 1 argument".into());
+            }
+            let st = self.hint(&args[0].value)?;
+            let Type::Set(_) = st else {
+                return Err("internal error: set_len on a non-set at codegen".into());
+            };
+            let start = self.out.len();
+            self.emit_expr_inner(&args[0].value)?;
+            let stext = self.out.split_off(start);
+            self.out.push_str(&format!("(({stext})->len)"));
+            return Ok(Type::Int);
+        }
+        if name == "set_union" || name == "set_intersect" || name == "set_diff" {
+            if args.len() != 2 {
+                return Err(format!("internal error: {name} expects 2 arguments"));
+            }
+            let st = self.hint(&args[0].value)?;
+            let Type::Set(elem) = st else {
+                return Err(format!("internal error: {name} on a non-set at codegen"));
+            };
+            let tok = Self::type_token(&elem);
+            let start = self.out.len();
+            self.emit_expr_inner(&args[0].value)?;
+            let atext = self.out.split_off(start);
+            let start2 = self.out.len();
+            self.emit_expr_inner(&args[1].value)?;
+            let btext = self.out.split_off(start2);
+            let helper = match name {
+                "set_union" => "ax_set_union",
+                "set_intersect" => "ax_set_intersect",
+                _ => "ax_set_diff",
+            };
+            self.out.push_str(&format!("{helper}_{tok}({atext}, {btext})"));
+            return Ok(Type::Set(elem));
         }
         if name == "dict_has" || name == "dict_del" {
             // `dict_has(d, k)` is the find index >= 0; `dict_del` is the
@@ -3583,6 +3854,10 @@ if matches!(op, Is | IsNot) {
                 Type::Dict(val) => {
                     let tok = Self::type_token(val);
                     self.out.push_str(&format!("{neg}(ax_dict_find_{tok}({ctext}, {ntext}) >= 0)"));
+                }
+                Type::Set(elem) => {
+                    let tok = Self::type_token(elem);
+                    self.out.push_str(&format!("{neg}(ax_set_has_{tok}({ctext}, {ntext}) != 0)"));
                 }
                 Type::Array { elem, len } => {
                     let tok = Self::type_token(elem);
@@ -3830,7 +4105,14 @@ if matches!(op, Is | IsNot) {
                 }
                 None => Err("internal error: empty dict literal in type hint".into()),
             },
-            Expr::Call { name, .. } => {
+            Expr::SetLit { elems, .. } => match elems.first() {
+                Some(e) => {
+                    let et = self.hint(e)?;
+                    Ok(Type::Set(Box::new(et)))
+                }
+                None => Err("internal error: empty set literal in type hint".into()),
+            },
+            Expr::Call { name, args, .. } => {
                 let node = expr as *const Expr as usize;
                 let eff: &str = self
                     .call_map
@@ -3852,6 +4134,22 @@ if matches!(op, Is | IsNot) {
                 }
                 if eff == "len" || eff == "dict_has" || eff == "dict_del" {
                     return Ok(if eff == "len" { Type::Int } else { Type::Bool });
+                }
+                if eff == "set_len" {
+                    return Ok(Type::Int);
+                }
+                if eff == "set_clear" {
+                    return Ok(Type::Void);
+                }
+                if eff == "set_add" || eff == "set_has" || eff == "set_del" {
+                    return Ok(Type::Bool);
+                }
+                if eff == "set_union" || eff == "set_intersect" || eff == "set_diff" {
+                    // the result is the SAME set type as the first argument
+                    if let Some(a) = args.first() {
+                        return self.hint(&a.value);
+                    }
+                    return Err(format!("internal error: {eff} without arguments in type hint"));
                 }
                 if eff == "str" {
                     return Ok(Type::Str);

@@ -502,6 +502,18 @@ impl Parser {
             }
             return Ok(Type::Dict(Box::new(inner)));
         }
+        // `set[T]` — an insertion-ordered set (unreleased, language-gaps E7),
+        // identifier-led like `dict`/`fn` so `set = 1` stays an assignment.
+        if matches!(self.peek(), Tok::Ident(n) if n == "set") && matches!(self.peek2(), Tok::LBracket) {
+            self.bump();
+            self.bump(); // '['
+            let inner = self.ty()?;
+            self.eat(&Tok::RBracket)?;
+            if inner == Type::Void {
+                return Err(self.perr(self.pos().line, self.pos().col, "void cannot be a set element type"));
+            }
+            return Ok(Type::Set(Box::new(inner)));
+        }
         // `(int, string)` — a tuple type (unreleased). At least two elements;
         // a lone parenthesized type is not a tuple, so its comma is required.
         if *self.peek() == Tok::LParen {
@@ -1456,26 +1468,66 @@ impl Parser {
             Tok::LBrace => {
                 // dict literal (v0.40.0): {"k": v, ...}. `{}` is the empty one.
                 // `{"k": v for ...}` is a dict comprehension (unreleased).
+                // `{a, b}` with NO colon is a SET literal (unreleased, E7):
+                // at least one element; `{}` stays the empty dict literal.
                 let mut entries: Vec<(Expr, Expr)> = Vec::new();
                 if *self.peek() != Tok::RBrace {
-                    loop {
-                        let key = self.expr()?;
-                        self.eat(&Tok::Colon)?;
-                        let value = self.expr()?;
-                        if *self.peek() == Tok::For {
-                            let (var, iter, cond) = self.comp_clause()?;
-                            self.eat(&Tok::RBrace)?;
-                            return Ok(Expr::Comp {
-                                dict: true,
-                                key: Some(Box::new(key)),
-                                expr: Box::new(value),
-                                var,
-                                iter: Box::new(iter),
-                                cond: cond.map(Box::new),
-                                pos,
-                            });
+                    let first = self.expr()?;
+                    if *self.peek() == Tok::Comma {
+                        // set literal: scan the rest of the elements
+                        let mut elems = vec![first];
+                        loop {
+                            match self.peek() {
+                                Tok::Comma => {
+                                    self.bump();
+                                    if *self.peek() == Tok::RBrace {
+                                        break;
+                                    }
+                                }
+                                Tok::RBrace => break,
+                                _ => return Err(self.unexpected(&Tok::RBrace)),
+                            }
+                            let e = self.expr()?;
+                            if matches!(self.peek(), Tok::Colon) {
+                                return Err(self.perr(
+                                    self.pos().line,
+                                    self.pos().col,
+                                    "a set literal cannot mix elements with `key: value` entries (a dict literal has NO bare elements)",
+                                ));
+                            }
+                            elems.push(e);
                         }
-                        entries.push((key, value));
+                        self.eat(&Tok::RBrace)?;
+                        let lit_id = self.lit_id();
+                        return Ok(Expr::SetLit { elems, lit_id, pos });
+                    }
+                    if *self.peek() == Tok::RBrace {
+                        // `{one}` with no colon: a ONE-ELEMENT SET literal —
+                        // a special spelling would be Python's `{one,}`; here
+                        // braces with a single expression and no colon are
+                        // unambiguously a set because a dict entry needs `:`.
+                        self.bump();
+                        let lit_id = self.lit_id();
+                        return Ok(Expr::SetLit { elems: vec![first], lit_id, pos });
+                    }
+                    let key = first;
+                    self.eat(&Tok::Colon)?;
+                    let value = self.expr()?;
+                    if *self.peek() == Tok::For {
+                        let (var, iter, cond) = self.comp_clause()?;
+                        self.eat(&Tok::RBrace)?;
+                        return Ok(Expr::Comp {
+                            dict: true,
+                            key: Some(Box::new(key)),
+                            expr: Box::new(value),
+                            var,
+                            iter: Box::new(iter),
+                            cond: cond.map(Box::new),
+                            pos,
+                        });
+                    }
+                    entries.push((key, value));
+                    loop {
                         match self.peek() {
                             Tok::Comma => {
                                 self.bump();
@@ -1486,6 +1538,10 @@ impl Parser {
                             Tok::RBrace => break,
                             _ => return Err(self.unexpected(&Tok::RBrace)),
                         }
+                        let key = self.expr()?;
+                        self.eat(&Tok::Colon)?;
+                        let value = self.expr()?;
+                        entries.push((key, value));
                     }
                 }
                 self.eat(&Tok::RBrace)?;

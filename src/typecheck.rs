@@ -508,10 +508,29 @@ impl<'a> Tc<'a> {
                 // one case that needs it is resolved here.
                 let t = match (expr, ty.as_ref()) {
                     (Expr::DictLit { entries, .. }, Some(Type::Dict(v))) if entries.is_empty() => Type::Dict(v.clone()),
+                    // `{}` under a `set[T]` annotation is the EMPTY SET
+                    // (unreleased, E7) — the same "{} needs an annotation"
+                    // rule as the empty dict, resolved in the one place that
+                    // sees the annotation. The element type is validated here
+                    // too: an annotation is the one place `set[T]` can be
+                    // spelled without an initializer to disagree with it.
+                    (Expr::DictLit { entries, .. }, Some(Type::Set(v))) if entries.is_empty() => {
+                        resolve_set_elem(v).map_err(|m| self.err(pos.line, pos.col, m))?;
+                        Type::Set(v.clone())
+                    }
                     _ => self.check_expr(expr, scopes)?,
                 };
                 if t == Type::Void {
                     return Err(self.err(pos.line, pos.col, format!("cannot bind a void expression to '{name}'")));
+                }
+                // an annotation that names a `set[T]` is checked here too:
+                // a non-empty literal or a handle assignment would be caught
+                // by assignability, but `s: set[Point] = {...}` with a handle
+                // of the same shape could slip through otherwise
+                if let Some(ann) = ty {
+                    if let Type::Set(elem) = ann {
+                        resolve_set_elem(elem).map_err(|m| self.err(pos.line, pos.col, m))?;
+                    }
                 }
                 // `p = e` on a reference variable writes THROUGH it
                 // (unreleased, A1): the object it names takes the value and
@@ -772,6 +791,9 @@ impl<'a> Tc<'a> {
                             // iterating a dict walks its KEYS, in insertion
                             // order (v0.40.0)
                             Type::Dict(_) => Type::Str,
+                            // iterating a set walks its ELEMENTS in insertion
+                            // order (unreleased, E7)
+                            Type::Set(elem) => *elem,
                             // iterating a string walks its BYTES, one one-byte
                             // string each (v0.51.2) — the same byte-wise
                             // contract `len(s)` and `s[i]` already have.
@@ -948,6 +970,7 @@ impl<'a> Tc<'a> {
                     // codegen from turning it into an `internal` error.
                     Type::Str => Err(self.err(pos.line, pos.col, "cannot assign into a string: it is immutable, so s[i] is a read")),
                     Type::Tuple(_) => Err(self.err(pos.line, pos.col, "cannot assign into a tuple: its elements are read-only")),
+                    Type::Set(_) => Err(self.err(pos.line, pos.col, "cannot assign into a set: it has no index (use set_add(s, x) / set_del(s, x))")),
                     other => Err(self.err(pos.line, pos.col, format!("cannot index a value of type {other}"))),
                 }
             }
@@ -1107,6 +1130,9 @@ impl<'a> Tc<'a> {
                         }
                         Ok(*val)
                     }
+                    // a set has no index at all (unreleased, E7): membership is
+                    // `x in s`, insertion is `set_add(s, x)`
+                    Type::Set(_) => Err(self.err(pos.line, pos.col, "cannot index a set: it has no positions (test membership with `x in s`, add with `set_add(s, x)`)" )),
                     // `s[i]` on a string is ONE BYTE as a string (v0.51.2),
                     // the same byte-wise contract `len(s)` already has.
                     Type::Str => {
@@ -1325,6 +1351,35 @@ impl<'a> Tc<'a> {
                     None => Err(self.err(pos.line, pos.col, "an empty dict literal needs an annotation: d: dict[int] = {}")),
                 }
             }
+            Expr::SetLit { elems, pos, .. } => {
+                // set literal (unreleased, language-gaps E7): one comparable
+                // element type (int / float / bool / string). `{a, b}` and
+                // `{a}` are sets; `{}` reaches this arm only without an
+                // annotation, where the element type is unknowable.
+                if elems.is_empty() {
+                    return Err(self.err(pos.line, pos.col, "an empty set literal needs an annotation: s: set[int] = {}"));
+                }
+                let first = self.check_expr(&elems[0], scopes)?;
+                let comparable = matches!(first, Type::Int | Type::Float | Type::Bool | Type::Str);
+                if !comparable {
+                    return Err(self.err(
+                        elems[0].pos().line,
+                        elems[0].pos().col,
+                        format!("a set element must be int, float, bool or string, found {first}"),
+                    ));
+                }
+                for e in &elems[1..] {
+                    let t = self.check_expr(e, scopes)?;
+                    if t != first {
+                        return Err(self.err(
+                            e.pos().line,
+                            e.pos().col,
+                            format!("set literal elements must share one type: found {first} and {t}"),
+                        ));
+                    }
+                }
+                Ok(Type::Set(Box::new(first)))
+            }
             Expr::StructLit { name, fields, pos, .. } => {
                 let layout = self.structs.get(name).ok_or_else(|| self.err(pos.line, pos.col, format!("unknown struct '{name}'")))?;
                 // every field exactly once (any order), types must match
@@ -1433,10 +1488,63 @@ impl<'a> Tc<'a> {
                         return Err(self.err(pos.line, pos.col, "len expects exactly 1 positional argument"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
-                    if !matches!(t, Type::Array { .. } | Type::Str | Type::Dict(_)) {
-                        return Err(self.err(pos.line, pos.col, format!("len requires an array, string, or dict, found {t}")));
+                    if !matches!(t, Type::Array { .. } | Type::Str | Type::Dict(_) | Type::Set(_)) {
+                        return Err(self.err(pos.line, pos.col, format!("len requires an array, string, dict or set, found {t}")));
                     }
                     return Ok(Type::Int);
+                }
+                // set operations (unreleased, language-gaps E7): one element
+                // type, all comparable — the same comparability the `in`
+                // operator uses.
+                if name == "set_add" || name == "set_has" || name == "set_del" {
+                    let ok_args = args.len() == 2 && args.iter().all(|a| a.name.is_none());
+                    if !ok_args {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects (set, element)")));
+                    }
+                    let st = self.check_expr(&args[0].value, scopes)?;
+                    let et = self.check_expr(&args[1].value, scopes)?;
+                    let Type::Set(elem) = st.clone() else {
+                        return Err(self.err(pos.line, pos.col, format!("{name} requires a set, found {st}")));
+                    };
+                    if et != *elem {
+                        return Err(self.err(pos.line, pos.col, format!("{name} element must be {}, found {et}", elem)));
+                    }
+                    if name == "set_add" || name == "set_del" {
+                        return Ok(Type::Bool);
+                    }
+                    return Ok(Type::Bool);
+                }
+                if name == "set_len" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, "set_len expects exactly 1 positional argument (s: set)"));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if !matches!(t, Type::Set(_)) {
+                        return Err(self.err(pos.line, pos.col, format!("set_len requires a set, found {t}")));
+                    }
+                    return Ok(Type::Int);
+                }
+                if name == "set_clear" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, "set_clear expects exactly 1 positional argument (s: set)"));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if !matches!(t, Type::Set(_)) {
+                        return Err(self.err(pos.line, pos.col, format!("set_clear requires a set, found {t}")));
+                    }
+                    return Ok(Type::Void);
+                }
+                if name == "set_union" || name == "set_intersect" || name == "set_diff" {
+                    let ok_args = args.len() == 2 && args.iter().all(|a| a.name.is_none());
+                    if !ok_args {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects (set, set)")));
+                    }
+                    let a = self.check_expr(&args[0].value, scopes)?;
+                    let b = self.check_expr(&args[1].value, scopes)?;
+                    if a != b || !matches!(a, Type::Set(_)) {
+                        return Err(self.err(pos.line, pos.col, format!("{name} requires two sets of the same element type, found {a} and {b}")));
+                    }
+                    return Ok(a);
                 }
                 // dict membership / deletion (v0.40.0)
                 if name == "dict_has" || name == "dict_del" {
@@ -1810,6 +1918,8 @@ impl<'a> Tc<'a> {
                             Type::Str if lt == Type::Str => Ok(Type::Bool),
                             Type::Array { elem, .. } if comparable(elem) && lt == **elem => Ok(Type::Bool),
                             Type::Dict(_) if lt == Type::Str => Ok(Type::Bool),
+                            // `x in s` on a set (unreleased, E7): membership
+                            Type::Set(elem) if comparable(elem) && lt == **elem => Ok(Type::Bool),
                             other => Err(self.err(pos.line, pos.col, format!(
                                     "'{}' cannot test a {lt} against {other}: a string is searched for the substring, \
                                      an array for the element, a dict for the key",
@@ -2269,6 +2379,11 @@ fn unify(
                 .all(|(d, a)| unify(d, a, params, subst_t, n)),
             _ => false,
         },
+        // `def f[T](s: set[T])` binds T to the ELEMENT type (unreleased, E7)
+        Type::Set(de) => match actual {
+            Type::Set(ae) => unify(de, ae, params, subst_t, n),
+            _ => false,
+        },
         _ => declared == actual,
     }
 }
@@ -2297,6 +2412,8 @@ fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, n: Option<usize>) -> Re
             }
             Ok(Type::Tuple(out))
         }
+        Type::Set(inner) => Ok(Type::Set(Box::new(subst_type(inner, subst_t, n)?))),
+        Type::Dict(inner) => Ok(Type::Dict(Box::new(subst_type(inner, subst_t, n)?))),
         other => Ok(other.clone()),
     }
 }
@@ -2346,6 +2463,7 @@ fn has_generic_len(t: &Type) -> bool {
         Type::Array { elem, len } => *len == GENERIC_LEN || has_generic_len(elem),
         Type::Tuple(elems) => elems.iter().any(has_generic_len),
         Type::Ref(inner) => has_generic_len(inner),
+        Type::Set(inner) | Type::Dict(inner) | Type::Opt(inner) => has_generic_len(inner),
         _ => false,
     }
 }
@@ -2361,6 +2479,7 @@ fn is_refable(t: &Type) -> bool {
 fn unrefable_why(t: &Type) -> &'static str {
     match t {
         Type::Dict(_) => "a dict is already a shared handle (every copy sees the same entries), so passing it by value already shares it",
+        Type::Set(_) => "a set is already a shared handle (every copy sees the same elements), so passing it by value already shares it",
         Type::Opt(_) | Type::None => "a nullable slot is a tagged carrier, not the value — bind the value to a plain local first (`v = x` inside an `is not None` branch)",
         Type::FnPtr { .. } => "a function pointer is a plain value (its raw address is to_int(f))",
         Type::Void => "void has no value to name",
@@ -2374,7 +2493,7 @@ fn unrefable_why(t: &Type) -> &'static str {
 fn contains_ref(t: &Type) -> bool {
     match t {
         Type::Ref(_) => true,
-        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) => contains_ref(elem),
+        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) | Type::Set(elem) => contains_ref(elem),
         Type::Tuple(elems) => elems.iter().any(contains_ref),
         Type::FnPtr { ret, params } => contains_ref(ret) || params.iter().any(contains_ref),
         _ => false,
@@ -2421,6 +2540,7 @@ fn first_var_naming(e: &Expr, is_forbidden: &dyn Fn(&str) -> bool) -> Option<Str
         Expr::DictLit { entries, .. } => entries
             .iter()
             .find_map(|(k, v)| first_var_naming(k, is_forbidden).or_else(|| first_var_naming(v, is_forbidden))),
+        Expr::SetLit { elems, .. } => elems.iter().find_map(|e| first_var_naming(e, is_forbidden)),
         Expr::StructLit { fields, .. } => fields.iter().find_map(|(_, v)| first_var_naming(v, is_forbidden)),
         Expr::Call { args, .. } => args.iter().find_map(|a| first_var_naming(&a.value, is_forbidden)),
         Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::SizeOf { .. } => None,
@@ -2537,6 +2657,11 @@ fn subst_expr(e: &mut Expr, subst_t: &HashMap<String, Type>, n: Option<usize>, l
                 subst_expr(v, subst_t, n, len_param)?;
             }
         }
+        Expr::SetLit { elems, .. } => {
+            for e in elems {
+                subst_expr(e, subst_t, n, len_param)?;
+            }
+        }
         Expr::Call { args, .. } => {
             for a in args {
                 subst_expr(&mut a.value, subst_t, n, len_param)?;
@@ -2585,6 +2710,7 @@ fn type_slug(t: &Type) -> String {
         Type::None => "z".into(),
         Type::Opt(inner) => format!("n{}", type_slug(inner)),
         Type::Dict(inner) => format!("d{}", type_slug(inner)),
+        Type::Set(inner) => format!("e{}", type_slug(inner)),
         // a reference to T is `r` + T's slug: `swap[T](a: ref T)` and a
         // by-value twin never share an instance name
         Type::Ref(inner) => format!("r{}", type_slug(inner)),
@@ -2821,6 +2947,16 @@ fn resolve_ty(ty: &Type, structs: &StructTable) -> Result<(), String> {
     resolve_ty_at(ty, structs, true)
 }
 
+/// The element of a `set[T]` must be one of the comparable scalar types
+/// (unreleased, language-gaps E7). Shared by annotations, literals and the
+/// `set_*` builtins so every path gives the same sentence.
+fn resolve_set_elem(t: &Type) -> Result<(), String> {
+    match t {
+        Type::Int | Type::Float | Type::Bool | Type::Str => Ok(()),
+        other => Err(format!("a set element must be int, float, bool or string, found {other}")),
+    }
+}
+
 /// `resolve_ty` with the one bit of context a `ref` needs (unreleased, A1):
 /// `ref_ok` says whether a `ref` may stand at THIS node. It is true only for
 /// the whole type of a parameter or of an annotated binding. Inside an
@@ -2859,6 +2995,15 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
         Type::Dict(inner) => {
             if **inner == Type::Void {
                 Err("void cannot be a dict value type".into())
+            } else {
+                resolve_ty_at(inner, structs, false)
+            }
+        }
+        Type::Set(inner) => {
+            if **inner == Type::Void {
+                Err("void cannot be a set element type".into())
+            } else if !matches!(**inner, Type::Int | Type::Float | Type::Bool | Type::Str) {
+                Err(format!("set element type must be int, float, bool or string, found {inner}"))
             } else {
                 resolve_ty_at(inner, structs, false)
             }

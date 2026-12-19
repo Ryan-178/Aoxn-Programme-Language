@@ -34,6 +34,7 @@ the deviation is called out explicitly below.
 | `[T; N]` | fixed-size array, N > 0  | C struct wrapping `T data[N]` |
 | `(T1, T2, ...)` | fixed tuple, two or more elements (unreleased) | generated C struct (`ax_tuple_<tokens>`) |
 | `dict[V]`| string-keyed map of V (v0.40.0) | heap handle (`struct ax_dict_V*`) |
+| `set[T]` | insertion-ordered set of int/float/bool/string (unreleased) | heap handle (`struct ax_set_T*`) |
 | `T \| None` | nullable T; the only union form (v0.40.0) | carrier struct (value + tag) |
 | `fn(A, ...) -> R` | function pointer (v0.40.0) | raw address |
 | `ref T` | non-escaping reference to one live `T` (unreleased) | C `T*` — a parameter or a local binding only |
@@ -661,6 +662,10 @@ they mean.
   `dict_del(d: dict[V], k: string) -> bool` (v0.40.0) 闂?membership and
   removal; `dict_del` is `False` when the key was absent. Both mutate
   through the dict's handle.
+- `set_add(s, x) -> bool` / `set_has(s, x) -> bool` / `set_del(s, x) -> bool`
+  (unreleased) — insert / membership / removal on `set[T]`; `set_len(s)` and
+  `len(s)` give the count; `set_clear(s)` empties it; `set_union`,
+  `set_intersect`, `set_diff` answer new sets. `x in s` is `set_has`.
 - `to_int(f)` on a function value (v0.40.0) is its raw address; `f = addr as
   fn(...) -> ...` converts back. The FFI escape hatch.
 - `to_bits(x: float) -> int` / `from_bits(bits: int) -> float` (unreleased) —
@@ -1012,6 +1017,43 @@ for k in d:                 # walks KEYS, in insertion order
   probing) over the ordered key/value arrays; insertion order is still the
   iteration order, growth doubles, and `dict_del` keeps its shift (so a
   re-inserted key lands at the end and a delete reindexes the table).
+
+## Sets (unreleased)
+
+`set[T]` is an insertion-ordered set of values of one **comparable** type:
+`int`, `float`, `bool` or `string`. It is a heap handle, like `dict[V]`.
+
+```Aoxn
+s: set[int] = {}             # the empty set needs the annotation
+a = {10, 20, 30}             # a set literal: braces with NO colon
+print(set_add(s, 3))         # True when inserted, False when already present
+print(3 in s, 2 in s)        # membership; `not in` works too
+print(len(s))                # element count
+for x in s:                  # walks ELEMENTS, in insertion order
+    print(x)
+print(set_del(s, 3))         # remove; False when it was absent
+b = {20, 30, 40}
+u = set_union(a, b)          # new set {10, 20, 30, 40}
+i = set_intersect(a, b)      # new set {20, 30}
+d = set_diff(a, b)           # new set {10}; all three keep insertion order
+```
+
+- `{a, b}` and `{a}` are set literals; a dict entry always carries `:`, so the
+  two forms cannot be confused. `{}` alone is the empty dict literal, so an
+  empty set is written with its annotation (`s: set[int] = {}`).
+- The element type must be one of `int`, `float`, `bool`, `string`; the
+  checker rejects any other (`a set element must be int, float, bool or
+  string`).
+- Builtins: `set_add(s, x) -> bool`, `set_has(s, x) -> bool`,
+  `set_del(s, x) -> bool`, `len(s)` / `set_len(s) -> int`, `set_clear(s)`,
+  `set_union(a, b)`, `set_intersect(a, b)`, `set_diff(a, b)`. A set is not
+  indexable and nothing is assignable into one.
+- Like the dict it is a **heap handle** (`struct ax_set_T*`): copying the
+  handle shares the set. Lookup is O(1) average through a per-type
+  open-addressing index; insertion order is the iteration order.
+- Every runtime helper (`ax_set_*`) is emitted only when a set appears, so a
+  program without one emits byte-identical C. The self-hosted compiler
+  refuses `set[` and set literals **by name**.
 
 ## Tuples (unreleased)
 

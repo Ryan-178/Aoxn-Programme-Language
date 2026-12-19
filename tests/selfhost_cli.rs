@@ -628,6 +628,35 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         );
     }
 
+    // `set[T]` and set literals (unreleased, gap E7): stage 2 refuses both
+    // the type annotation and the brace literal BY NAME (a set literal has no
+    // top-level colon, which a dict literal always does).
+    for (file, src, needle) in [
+        (
+            "set_ty.ax",
+            "def main() -> int:\n    s: set[int] = {}\n    return 0\n",
+            "the `set` type is not supported by the self-hosted compiler",
+        ),
+        (
+            "set_lit.ax",
+            "def main() -> int:\n    s = {1, 2}\n    print(len(s))\n    return 0\n",
+            "set literals (`{a, b}`) are not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+    }
+    // ... and the Rust compiler accepts both (the refusal is stage-2 only)
+    let out = ctx.invoke(&rust_cli, &["check", "set_ty.ax"]);
+    status(&out, 0, "rust check set_ty.ax");
+
     // The socket stdlib module must be buildable by the selfhost CLI with the
     // same link contract as the Rust compiler.
     let sock_exe = format!("sock{}", exe_suffix());

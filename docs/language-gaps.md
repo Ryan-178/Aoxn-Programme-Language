@@ -36,7 +36,7 @@
 | **D3** ~~浮点与整数除零都是 UB，无检查~~ —— **unreleased 已闭合**（`ax_idiv`/`ax_imod` 除零 raise、`ax_fdiv` IEEE、`-fwrapv` 溢出回绕） | ~~原生崩溃~~ | 所有数值库 |
 | **D4** ~~没有 `inf`/`nan` 字面量，位运算 int-only~~ —— **unreleased 已闭合**（`inf`/`nan` 字面量 + `to_bits`/`from_bits` IEEE 位重解释） | 戳不进 float 的 IEEE 位 | 所有数值库 |
 | **D5** ~~float 只能 `%f` 6 位小数~~ **unreleased 已闭合** | f-string 格式说明符 `{x:.2f}` / `{x:g}` / `{n:08x}` / `{n:b}`，selfhost 同步 | 科学计数法、刻度标签已可用 |
-| **E1–E8** 语法糖 | 见 §5 | 零散但面广 |
+| **E1–E8** 语法糖 | 见 §5（E1–E7 均已落地，E8 索引无边界检查按设计保留） | 零散但面广 |
 
 ---
 
@@ -633,8 +633,26 @@ roadmap 第 1–5 条已经列了，这里补上它们各自**挡了什么**：
 | **E4** ~~没有默认参数值~~ | **v0.51.0 已落地**（由调用点物化） | — |
 | **E5** ~~没有字符串索引 / 迭代~~ | **v0.51.2 已落地**，但**没有 `char` 类型**，也没有计划有 | — |
 | **E6** ~~没有推导式（list/dict comprehension）~~ | **unreleased 已落地**（Rust 编译器；selfhost 干净拒绝 `for`） | — |
-| **E7** 没有 set 字面量 / set 类型 | 去重、集合运算 | 中 |
+| **E7** ~~没有 set 字面量 / set 类型~~ —— **unreleased 已落地**（`set[T]`、`{a, b}`、`set_add/has/del/len/clear/union/intersect/diff`；Rust 编译器；selfhost 点名拒绝） | ~~去重、集合运算~~ | ~~中~~ |
 | **E8** 数组索引无边界检查 | 与 D3 同源，安全靠纪律 | 语言层的检查会让每个循环变慢 |
+
+### E7 没有 set 字面量 / set 类型 —— **unreleased 已落地**
+
+**unreleased 的实现**　`set[T]` 是插入序的堆句柄（和 `dict[V]` 同构：元素数组 +
+开放寻址索引，FNV-1a / mix64、线性探测、装载率 ≤ 1/2），`T` 只能是
+int/float/bool/string（`resolve_set_elem`，检查器具名拒绝其它类型）。
+`{a, b}` 与 `{a}` 是集合字面量（dict 条目必须带 `:`，所以无歧义）；
+`s: set[int] = {}` 是空集合（和空 dict 一样需要注解）。`x in s` 测成员，
+`for x in s` 按插入序遍历。内建：`set_add(s, x) -> bool`（新增返回 true，
+已存在返回 false）、`set_has(s, x) -> bool`、`set_del(s, x) -> bool`、
+`len(s)`、`set_len(s)`、`set_clear(s)`、`set_union/intersect/diff(a, b)`（都
+返回新集合）。`ref` 拒绝 `set`（它本来就是共享句柄）。C 表示 `struct ax_set_<tok>*`，
+辅助函数只在程序里出现 `set` 时才发射，**不用 set 的程序 C 逐字节不变**。
+**自举边界**：`selfhost/parser.ax` 在 `parse_ty` 对 `set[` 点名拒绝，并对
+无顶层 `:` 的 `{...}`（`brace_has_top_colon`）点名拒绝集合字面量。
+测试：`tests/pipeline.rs` 的 `set_literals_membership_and_operations`、
+`set_works_in_generics_and_as_a_handle`、`set_rules_are_named_type_errors`，
+`tests/selfhost_cli.rs` 的两个拒绝用例。
 
 ### E5 的三个结论：`char` 不会有，字节就是单位
 
