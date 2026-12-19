@@ -1250,6 +1250,160 @@ def main() -> int:
   stages, and a program that merely uses the word as a name compiles to the
   same C in both compilers.
 
+## Methods (unreleased)
+
+A **method** is an ordinary top-level function whose name is `Type.name`
+(dotted): the first parameter is the receiver `self`, and a call
+`p.name(args)` on a value whose type is `Type` resolves to it. There is no
+class, no inheritance and no dynamic dispatch — C4's struct-method half, the
+shape the toolkit already used by hand (`TableModel` + get/set functions).
+
+```Aoxn
+struct Point:
+    x: int
+    y: int
+
+def Point.norm2(self: Point) -> int:
+    return self.x * self.x + self.y * self.y
+
+def Point.scaled(self: Point, k: int) -> Point:
+    return Point(x=self.x * k, y=self.y * k)
+
+def main() -> int:
+    p = Point(x=3, y=4)
+    print(p.norm2())          # 25
+    q = p.scaled(2)           # 6 8
+    return 0
+```
+
+- **The receiver is an ordinary value parameter** (value semantics stay the
+  default): a method that must change the caller's object returns the new
+  value, or the struct holds a heap handle (`dict[V]`, `set[T]`, `TVec`) whose
+  mutators the caller sees. A `self: ref Point` method is refused by name: the
+  `ref` spelling belongs at the call, and `p.m()` has nowhere to say it —
+  call such a function by name (`Point.add(ref p)`).
+- **The receiver may be any expression** (`p.scaled(10).norm2()`); the
+  checker resolves the method from the expression's static type. A method
+  must be unique per `(Type, name)`; a struct type is the only namespace.
+- **No generic methods**: a generic method's monomorphized instance name
+  would have to carry the receiver type too. Declare a free generic function
+  (`def scale[T](p: T, k: int) -> T`) instead; a call to a generic method
+  name is a named error.
+- **`for` / `if` / `with` and every other statement are unaffected**: a
+  method call is an expression, and `m.f(args)` on a module is still the
+  module-qualified call (the resolver tells them apart: a receiver that is a
+  local or an expression is a method; a bare module name is a namespace).
+- Lowering: the checker records the resolved flat name `<Type>.<name>` on the
+  call node (the same address-keyed `call_map` generic instances use); codegen
+  emits an ordinary call with the receiver as argument 0 (coerced, `ref`
+  eligible, omitted trailing defaults filled). No new runtime, no helper, and a
+  program without methods emits byte-identical C.
+- The selfhost parser refuses `def Type.name` and `p.name(...)` **by name**
+  (stage 2 has no method layer; `tests/selfhost_cli.rs` pins both refusals and
+  that Rust accepts the same source).
+
+## Operator overloading (unreleased)
+
+A struct type opts an operator in by declaring the protocol method
+`def T.op_<name>(self: T, other: <right operand type>) -> R` (unary ones take
+only `self`). The LEFT operand's struct type picks the method; builtin types
+never overload, and an implicit conversion is still a type error.
+
+```Aoxn
+struct Vec2:
+    x: int
+    y: int
+
+def Vec2.op_add(self: Vec2, other: Vec2) -> Vec2:
+    return Vec2(x=self.x + other.x, y=self.y + other.y)
+
+def Vec2.op_eq(self: Vec2, other: Vec2) -> bool:
+    return self.x == other.x and self.y == other.y
+
+def Vec2.op_neg(self: Vec2) -> Vec2:
+    return Vec2(x=0 - self.x, y=0 - self.y)
+
+def main() -> int:
+    a = Vec2(x=1, y=2)
+    b = Vec2(x=3, y=4)
+    c = a + b                  # 4 6
+    print(a == Vec2(x=1, y=2)) # true
+    print(a == b)              # false
+    f = -a                     # (-1, -2)
+    return 0
+```
+
+- **Protocol names**: `op_add` `op_sub` `op_mul` `op_div` `op_mod` `op_pow`
+  `op_shl` `op_shr` `op_and` `op_or` `op_xor` (binary, `self` + one other) and
+  `op_eq` `op_ne` `op_lt` `op_le` `op_gt` `op_ge` (comparisons, MUST return
+  `bool`) plus the unary `op_neg` `op_invert` `op_not` (`op_not` returns
+  `bool`). `is` / `is not` / `in` / `not in` / `and` / `or` are NEVER
+  overloadable.
+- **The left operand decides**; there is no reflected method (`1 + p` is a
+  named error, not a call to `P.op_add`).
+- **The trigger is strict**: only a `Type::Struct` receiver whose type
+  declares the method. An `int + float` stays a type error (`'+' requires
+  two int or two float operands`), because builtin types have no methods and
+  the language refuses implicit conversion — the "weakens verifiability"
+  concern is answered by the strict trigger, not by loosening the rule.
+- **Arity and return are checked**: a binary protocol method takes exactly two
+  parameters with `self: T` first; an ordering protocol must return `bool`
+  (a struct result would be usable as a condition only by accident).
+- The checker records the protocol method's flat name on the operator node;
+  codegen emits a plain call (`emit_binary` / the unary arm consult the same
+  `call_map`). `compute_fn_raises` records a `#op_<name>` wildcard for every
+  overloaded operator so a raising implementation still propagates; a program
+  that uses no overload emits byte-identical C.
+- Stage 2 refuses operator methods by name (they are dotted `def` methods,
+  same refusal as Methods).
+
+## `with` statements (unreleased)
+
+`with <resource> as <name>: <body>` acquires a resource, binds it to a fresh
+local `name`, and calls `def Type.close(self: Type)` when the block is left —
+deterministically, on every exit path. This is C6's answer to "no RAII": the
+release is emitted by the compiler, so it cannot be forgotten and it also
+runs while an exception unwinds.
+
+```Aoxn
+struct Res:
+    id: int
+
+def Res.close(self: Res):
+    print("close", self.id)
+
+def main() -> int:
+    with Res(id=1) as a:
+        with Res(id=2) as b:
+            print("nested", a.id, b.id)
+    return 0
+# nested 1 2 / close 2 / close 1
+```
+
+- **The resource must be a struct type with a `close` method** taking it by
+  value (`def T.close(self: T)`). A file/socket can be a struct wrapping its
+  handle; the method is the release. A `close` that takes its receiver by
+  `ref` is refused by name (the call site has no `ref` word).
+- **`name` must be a fresh local** (the body must be able to name the
+  resource); it is an ordinary local of the function (a struct **value**, or a
+  heap handle whose close frees the block). Re-assigning `name` in the body
+  does not change what gets closed: the emitter captures the acquired value in
+  a hidden slot at entry and releases THAT.
+- **Released on every exit path, innermost first**: normal completion,
+  `return` (the result expression is evaluated first), `raise` and the pending
+  error propagation checks, `break` and `continue` out of an enclosing loop,
+  and a raise in the resource expression itself (the body and release do not
+  run — the resource was never acquired). A `try`/`except` whose `with` raises
+  releases the `with` before the handler runs.
+- Lowering: the checker resolves the release method (`<Type>.close`) and
+  validates the resource type; codegen emits the acquire into a hidden slot
+  plus the release call at each exit site. A `with` body that always leaves
+  contributes that verdict to the enclosing function's all-paths-return /
+  unreachable-statement checks. No runtime helper; a program without `with`
+  emits byte-identical C.
+- Stage 2 has no `with` keyword (its lexer keeps `with` an identifier) and
+  refuses a statement that begins with `with` **by name** (`tests/selfhost_cli.rs`).
+
 ## Platform query
 
 - `target_os() -> string` - compile-time platform query, folded to a

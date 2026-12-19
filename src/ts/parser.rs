@@ -1572,6 +1572,9 @@ impl Parser {
                 "to_float" => Some(Type::Float),
                 _ => self.ret_of_call(name, args),
             },
+            // a method call is an Aoxn-only form (unreleased, C4); the TS
+            // front end never builds one, and its result type is unknown
+            Expr::MethodCall { .. } => None,
             Expr::ArrayLit { elems, .. } => {
                 let elem = elems.first().and_then(|x| self.infer_type(x))?;
                 Some(Type::Array { elem: Box::new(elem), len: elems.len() })
@@ -1737,6 +1740,12 @@ fn fill_stmt(st: &mut Stmt, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: 
         Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr: Some(expr), .. } => {
             fill_expr(expr, opts, totals)
         }
+        // `with` is an Aoxn-only statement (unreleased, C6); the TS front end
+        // never produces one. Walk what it holds to keep the traversal total.
+        Stmt::With { expr, body, .. } => {
+            fill_expr(expr, opts, totals);
+            fill_block(body, opts, totals);
+        }
         Stmt::Return { expr: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Raise { .. } | Stmt::Try { .. } => {}
         Stmt::ExprStmt { expr } => fill_expr(expr, opts, totals),
         // tuples are an Aoxn-only form; the TS front end never produces one
@@ -1812,6 +1821,13 @@ fn fill_expr(e: &mut Expr, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: &
             fill_expr(else_expr, opts, totals);
         }
         Expr::Field { obj, .. } => fill_expr(obj, opts, totals),
+        // unreachable from .ts source (C4 is Aoxn-only); visit the parts
+        Expr::MethodCall { recv, args, .. } => {
+            fill_expr(recv, opts, totals);
+            for a in args.iter_mut() {
+                fill_expr(&mut a.value, opts, totals);
+            }
+        }
         Expr::ArrayLit { elems, .. } => {
             for x in elems.iter_mut() {
                 fill_expr(x, opts, totals);

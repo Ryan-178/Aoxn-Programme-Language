@@ -632,6 +632,62 @@ for x in s:                    # insertion order
 - Rust-compiler-only: `selfhost/parser.ax` refuses `set[` and `{a, b}` BY NAME;
   a program that never uses a set emits byte-identical C.
 
+### Methods, operator overloading, `with` (unreleased, language-gaps C4/C5/C6)
+
+```Aoxn
+struct Point:
+    x: int
+    y: int
+
+def Point.norm2(self: Point) -> int:          # a METHOD: top-level, dotted name
+    return self.x * self.x + self.y * self.y
+
+def Point.scaled(self: Point, k: int) -> Point:
+    return Point(x=self.x * k, y=self.y * k)
+
+def Point.op_add(self: Point, o: Point) -> Point:   # OPERATOR PROTOCOL (C5)
+    return Point(x=self.x + o.x, y=self.y + o.y)
+
+def Point.close(self: Point):                 # `with` release (C6)
+    print("closed", self.x)
+
+def main() -> int:
+    p = Point(x=3, y=4)
+    print(p.norm2())                          # 25
+    q = p.scaled(2)                           # 6 8
+    r = q + p                                 # op_add
+    with p as h:                              # close() runs on EVERY exit
+        print(h.x)
+    return 0
+```
+
+- **Methods (C4, method half)**: `def Type.name(self: Type, ...)`; `p.name(a)`
+  resolves through `p`'s static struct type. The receiver is an ordinary
+  VALUE parameter; a `self: ref Type` method is a named error; generic methods
+  are named errors; a receiver may be any expression (`p.scaled(10).norm2()`).
+  `m.f(args)` on a module still resolves as a module-qualified call. There
+  are NO classes / inheritance / traits.
+- **Operator overloading (C5)**: the LEFT operand's struct type declares a
+  protocol method — binary `op_add op_sub op_mul op_div op_mod op_pow op_shl
+  op_shr op_and op_or op_xor`, comparisons `op_eq op_ne op_lt op_le op_gt op_ge`
+  (must return `bool`), unary `op_neg op_invert op_not` (`op_not` returns
+  `bool`). Builtin types NEVER overload (`1 + 2.0` is still a type error);
+  no reflected method (`1 + p` is an error); `is` / `in` / `and` / `or` are
+  never overloadable. A method returning a non-bool for an ordering operator
+  is a named error.
+- **`with` (C6)**: `with <res> as <name>:` requires a struct type with
+  `def T.close(self: T)` (a `ref` receiver is refused); `name` must be a fresh
+  local. `close` is emitted on EVERY exit path, innermost-first: normal end,
+  `return` (result evaluated first), `raise`, pending-error propagation,
+  `break` / `continue`, a raise inside a `try` that contains the `with`. A
+  raise from the resource expression itself propagates without running the
+  body or the release. The acquired value is captured in a hidden slot, so
+  re-assigning `name` in the body does not change what is closed.
+- **Stage 2 refuses all three BY NAME** (`selfhost/parser.ax`): a dotted
+  `def`, a `p.name(...)` call, and a statement starting with `with`
+  (`tests/selfhost_cli.rs` pins the refusals and that Rust accepts the same
+  sources). A program using none of them emits byte-identical C.
+
 ### Errors: two channels
 
 - `raise` / `try` / `except` for a flow the program cannot continue
@@ -733,13 +789,16 @@ if target_os() == "windows":
 
 ### Does NOT exist (do not try it, do not probe for it)
 
-Closures/lambdas; classes/methods/inheritance; enums, tagged unions, `Any`
-(the only union is `T | None`); storable or returnable references (`ref` is
+Closures/lambdas; classes/inheritance/traits (struct METHODS landed in the
+unreleased gaps batch — see Methods above; there is no class system); enums,
+tagged unions, `Any` (the only union is `T | None`); storable or returnable
+references (`ref` is
 only ever a parameter type or a local binding) and `ref` on `extern def`;
 tuple PACKING/star-args (`f(*(a, b))`,
 `a, *rest = t`), nested destructuring (`(a, b), c = t`), tuple equality;
 set literals (`set[T]` landed in the unreleased gaps batch — see Sets);
-generators/`yield`; `with`;
+generators/`yield`; `with` (`with` landed in the unreleased gaps batch — see
+Methods, operator overloading, `with`);
 decorators; a `char` type; implicit numeric conversions; truthiness
 (conditions must be `bool`); `??`; augmented
 bitwise assignment; unsigned ints; keyword
@@ -1557,6 +1616,10 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   `set[T]` (the stage-2 parser refuses both the `set[...]` type spelling and a
   `{a, b}` literal BY NAME in `selfhost/parser.ax`; `tests/selfhost_cli.rs`
   pins both refusals and that Rust `check` accepts the same source),
+  methods / operator overloading / `with` (unreleased, C4/C5/C6; the stage-2
+  parser refuses dotted `def Type.name`, `p.name(...)` calls and statements
+  beginning with `with` BY NAME; `tests/selfhost_cli.rs` pins the three
+  refusals),
   build-command caching (run only),
   and full doctor parity (no installed-root/examples rows, no arch in
   `platform`, smoke compiles but does not capture child output). Imported

@@ -657,6 +657,42 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
     let out = ctx.invoke(&rust_cli, &["check", "set_ty.ax"]);
     status(&out, 0, "rust check set_ty.ax");
 
+    // Methods / operator overloading (C4, C5) and `with` (C6): stage 2
+    // refuses all three BY NAME. The cases are chosen so the refusal is the
+    // FIRST error stage 2 reaches: the method call and the `with` statement
+    // each appear in a file that does not also declare a method (a dotted
+    // `def` is refused earlier, at the declaration itself).
+    for (file, src, needle) in [
+        (
+            "method_decl.ax",
+            "struct P:\n    x: int\n\ndef P.get(self: P) -> int:\n    return self.x\n\ndef main() -> int:\n    return 0\n",
+            "methods (`def Type.name(...)`) and operator overloading are not supported by the self-hosted compiler",
+        ),
+        (
+            "method_call.ax",
+            "struct P:\n    x: int\n\ndef main() -> int:\n    p = P(x=1)\n    print(p.get())\n    return 0\n",
+            "method calls (`x.name(...)`) are not supported by the self-hosted compiler",
+        ),
+        (
+            "with_stmt.ax",
+            "def main() -> int:\n    with x as h:\n        print(h)\n    return 0\n",
+            "`with` statements are not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+    }
+    // ... the method-declaration case is a complete valid program for Rust
+    let out = ctx.invoke(&rust_cli, &["check", "method_decl.ax"]);
+    status(&out, 0, "rust check method_decl.ax");
+
     // The socket stdlib module must be buildable by the selfhost CLI with the
     // same link contract as the Rust compiler.
     let sock_exe = format!("sock{}", exe_suffix());

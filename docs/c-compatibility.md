@@ -116,7 +116,10 @@ Rust-compiler-only as a whole for the same reasons (`ref`, `sizeof`,
 stages. `set[T]` (unreleased, language-gaps E7) is likewise Rust-compiler-only:
 the selfhost parser refuses the `set[...]` type spelling and a `{a, b}` literal
 **by name** (`tests/selfhost_cli.rs` pins the refusals and that Rust `check`
-accepts the same source). Embedded NUL escapes and
+accepts the same source). Struct methods and operator overloading (unreleased,
+C4/C5) and `with` statements (C6) are Rust-compiler-only too: the selfhost
+parser refuses a dotted `def Type.name`, a `p.name(...)` call and a statement
+beginning with `with` **by name**. Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same
@@ -278,7 +281,8 @@ No new support is introduced here for C source import, arbitrary struct-by-value
 externs, variadic externs, `sizeof`, taking a struct address, general references
 (the Rust compiler's non-escaping `ref` parameters and bindings have no selfhost
 mirror; storable or returnable references exist nowhere),
-`set[T]` / `dict[V]` / tuple / comprehension selfhost mirrors, closures or GC. Porting newer Rust-only language features into selfhost is a
+`set[T]` / `dict[V]` / tuple / comprehension selfhost mirrors, struct methods,
+operator overloading, `with`, closures or GC. Porting newer Rust-only language features into selfhost is a
 separate project. Documentation cleanup outside this compatibility boundary and
 changes to the frozen `wiki/` are not part of this work.
 

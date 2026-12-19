@@ -5,7 +5,7 @@ use crate::lexer::{FStrPart, Tok, Token};
 use crate::Diag;
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Diag> {
-    Parser { toks: tokens, idx: 0, next_lit_id: 0, cur_type_params: Vec::new(), cur_len_params: Vec::new() }.parse_program()
+    Parser { toks: tokens, idx: 0, next_lit_id: 0, cur_type_params: Vec::new(), cur_len_params: Vec::new(), no_as_cast: false }.parse_program()
 }
 
 struct Parser {
@@ -16,6 +16,9 @@ struct Parser {
     cur_type_params: Vec<String>,
     /// length parameter names actually used in the current fn (v0.7: max 1)
     cur_len_params: Vec<String>,
+    /// `with <expr> as <name>:` (unreleased, C6): while parsing the resource
+    /// expression, `as` ends the expression rather than starting a cast.
+    no_as_cast: bool,
 }
 
 impl Parser {
@@ -395,10 +398,28 @@ impl Parser {
             self.eat(&Tok::Extern)?;
         }
         self.eat(&Tok::Def)?;
-        let name = match self.bump() {
+        let mut name = match self.bump() {
             Tok::Ident(n) => n,
             _ => return Err(self.unexpected(&Tok::Ident("name".into()))),
         };
+        // `def Point.norm(self: Point) -> int:` — a METHOD declaration
+        // (unreleased, language-gaps C4, the struct-method half). The dotted
+        // name is the only new spelling: the method is an ordinary top-level
+        // function named `Point.norm` whose first parameter must be the
+        // receiver, and `p.norm()` resolves `p`'s type to that name. The
+        // parser leaves the dotted spelling in `name`; `resolve` maps each
+        // segment through the module bindings exactly like a `m.Point` type
+        // (`def m.Point.norm` — a method added to another module's struct).
+        while *self.peek() == Tok::Dot {
+            self.bump();
+            match self.bump() {
+                Tok::Ident(m) => {
+                    name.push('.');
+                    name.push_str(&m);
+                }
+                _ => return Err(self.unexpected(&Tok::Ident("method name".into()))),
+            }
+        }
         // optional generic header: `def name[T, N](...)`
         let mut type_params: Vec<String> = Vec::new();
         if *self.peek() == Tok::LBracket {
@@ -741,6 +762,30 @@ impl Parser {
                 self.bump();
                 Ok(Stmt::Pass)
             }
+            Tok::With => {
+                // `with <expr> as <name>: <block>` (unreleased, language-gaps
+                // C6). The expression is the resource; `as name` REQUIRES a
+                // fresh local name (the body must be able to name the
+                // resource) — the checker enforces that. `as` is
+                // identifier-led like every other `as` in the language, and
+                // the resource expression is parsed with the cast form off
+                // so `as` ends it.
+                self.bump();
+                let saved_no_as = self.no_as_cast;
+                self.no_as_cast = true;
+                let expr = self.expr();
+                self.no_as_cast = saved_no_as;
+                let expr = expr?;
+                let name = match self.bump() {
+                    Tok::Ident(n) if n == "as" => match self.bump() {
+                        Tok::Ident(n) => n,
+                        _ => return Err(self.unexpected(&Tok::Ident("name".into()))),
+                    },
+                    _ => return Err(self.perr(self.pos().line, self.pos().col, "expected 'as <name>' after the `with` expression")),
+                };
+                let body = self.block()?;
+                Ok(Stmt::With { expr, name, body, pos })
+            }
             Tok::Raise => {
                 self.bump();
                 let expr = self.expr()?;
@@ -926,14 +971,14 @@ impl Parser {
                     }
                 }
                 FStrPart::ExprTokens(toks) => {
-                    let mut sub = Parser { toks, idx: 0, next_lit_id: self.next_lit_id, cur_type_params: Vec::new(), cur_len_params: Vec::new() };
+                    let mut sub = Parser { toks, idx: 0, next_lit_id: self.next_lit_id, cur_type_params: Vec::new(), cur_len_params: Vec::new(), no_as_cast: false };
                     let value = sub.expr()?;
                     self.next_lit_id = sub.next_lit_id;
                     let lit_id = self.lit_id();
                     exprs.push(Expr::Call { name: "str".into(), args: vec![Arg { name: None, value }], pos, lit_id });
                 }
                 FStrPart::Formatted { toks, spec } => {
-                    let mut sub = Parser { toks, idx: 0, next_lit_id: self.next_lit_id, cur_type_params: Vec::new(), cur_len_params: Vec::new() };
+                    let mut sub = Parser { toks, idx: 0, next_lit_id: self.next_lit_id, cur_type_params: Vec::new(), cur_len_params: Vec::new(), no_as_cast: false };
                     let value = sub.expr()?;
                     self.next_lit_id = sub.next_lit_id;
                     let lit_id = self.lit_id();
@@ -1292,20 +1337,28 @@ impl Parser {
         loop {
             match self.peek() {
                 Tok::LParen => {
-                    // Bare names are callable, and so is a qualified one
-                    // (`m.f(...)`, v0.43.0) — no other dotted call parsed
-                    // before, so flattening the chain onto the name is
-                    // unambiguous. Whether `m` turns out to be a module or a
-                    // struct is the loader's call, not the parser's.
+                    // `p.norm()` is a METHOD CALL (unreleased, language-gaps
+                    // C4): the receiver is an arbitrary expression and the
+                    // checker resolves `name` on the receiver's struct type.
+                    // A module-qualified `m.f(...)` also parses this way; the
+                    // resolver turns it back into a plain call when `m` is a
+                    // module binding and not a local.
+                    // Bare names are callable: `f(...)`.
+                    let method_recv = match &e {
+                        Expr::Field { obj, name, .. } => Some((obj.as_ref().clone(), name.clone())),
+                        _ => None,
+                    };
+                    if let Some((recv, mname)) = method_recv {
+                        self.bump(); // '('
+                        let args = self.call_args()?;
+                        self.eat(&Tok::RParen)?;
+                        let pos = e.pos();
+                        let lit_id = self.lit_id();
+                        e = Expr::MethodCall { recv: Box::new(recv), name: mname, args, pos, lit_id };
+                        continue;
+                    }
                     let name = match &e {
                         Expr::Var { name, .. } => name.clone(),
-                        Expr::Field { .. } => match dotted_name(&e) {
-                            Some(n) => n,
-                            None => {
-                                let p = e.pos();
-                                return Err(self.perr(p.line, p.col, "only named functions can be called"));
-                            }
-                        },
                         other => {
                             let p = other.pos();
                             return Err(self.perr(p.line, p.col, "only named functions can be called"));
@@ -1362,8 +1415,10 @@ impl Parser {
                 }
                 // `expr as T` — an explicit conversion (v0.40.0). Identifier-
                 // led for the same reason as `is`: `as` is ordinary in prose
-                // and must stay usable as a name.
-                Tok::Ident(n) if n == "as" => {
+                // and must stay usable as a name. Inside a `with` header the
+                // word belongs to the statement (`with e as name:`), so the
+                // cast form is off there.
+                Tok::Ident(n) if n == "as" && !self.no_as_cast => {
                     self.bump();
                     let to = self.ty()?;
                     let pos = e.pos();
@@ -1645,23 +1700,5 @@ fn ref_operand(t: &Tok) -> bool {
         Tok::Ident(n) => n != "as" && n != "is",
         Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::True | Tok::False | Tok::None | Tok::FStr(_) | Tok::LBrace => true,
         _ => false,
-    }
-}
-
-/// Flatten a `Var`/`Field` chain into the dotted spelling `a.b.c`.
-///
-/// Only chains rooted at a plain identifier qualify: `p.x.y` is a struct
-/// field read, and `a.b.c` is a path into a module. Both look identical
-/// here, which is why the loader — the only stage that knows which modules a
-/// program imported — decides (v0.43.0).
-fn dotted_name(e: &Expr) -> Option<String> {
-    match e {
-        Expr::Var { name, .. } if !name.contains('.') => Some(name.clone()),
-        Expr::Var { .. } => None,
-        Expr::Field { obj, name, .. } => {
-            let base = dotted_name(obj)?;
-            Some(format!("{base}.{name}"))
-        }
-        _ => None,
     }
 }

@@ -28,9 +28,9 @@
 | **C1** ~~extern 拒绝 fn-ptr 参数~~ —— **unreleased 已闭合**（`fn(...) -> ...` 参数就是真正的 C 函数指针） | ~~但有逃生口（见 §3）~~ | ~~线程~~ ——实际不挡；`qsort` 等回调 C API 直接可调 |
 | **C2** 没有闭包 / lambda | 函数指针只指顶层函数 | 回调生态、装饰器 |
 | **C3** 没有 `yield` / 生成器 | | itertools 惰性、游标 |
-| **C4** 没有类 / 方法 / 接口 | | unittest fixture、ORM 实体、多态 |
-| **C5** 没有运算符重载 | | `a + b` 的形状语法、BigInt |
-| **C6** 没有 `with` | | 确定性资源释放 |
+| **C4** ~~没有类 / 方法 / 接口~~ —— **unreleased 落地了方法（struct 方法）**；trait/接口未做（Rust 编译器专有） | | unittest fixture、ORM 实体、多态 |
+| **C5** ~~没有运算符重载~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | | `a + b` 的形状语法、BigInt |
+| **C6** ~~没有 `with`~~ —— **unreleased 已落地**（`with <res> as <name>:` + `def T.close(self: T)`，每条出口都 release） | | 确定性资源释放 |
 | **D1** ~~argv 缺失~~ **v0.42.0 已闭合** | `argc()` / `arg(i)`，`main` 签名校验 | sys、argparse、CLI（pytest 还差一个运行器，见 stdlib-todo §0.7） |
 | **D2** 没有线程/同步原语 | 见 §3，线程本身可行 | 线程池、锁、条件变量 |
 | **D3** ~~浮点与整数除零都是 UB，无检查~~ —— **unreleased 已闭合**（`ax_idiv`/`ax_imod` 除零 raise、`ax_fdiv` IEEE、`-fwrapv` 溢出回绕） | ~~原生崩溃~~ | 所有数值库 |
@@ -458,46 +458,58 @@ codegen 的环境布局、自举镜像。闭包会引入**共享可变状态**�
 
 **代价　大**（需要改调用约定、栈帧结构、codegen 全面）。
 
-### C4 没有类 / 方法 / 接口（trait）
+### C4 没有类 / 方法 / 接口（trait）—— **unreleased 已落地方法（struct 方法）**
 
-**缺什么**　只有 `struct`（纯数据，字段只能按值读写）和自由函数。
+**unreleased 的实现**　`def Type.name(self: Type, ...)` 是顶层函数，名字带
+到点号（`Point.norm`）；`p.norm(args)` 按 receiver 的静态类型解析到该函数，
+receiver 作为第 0 个参数照常传值（值语义不变；要改调用方对象就返回新值或
+用堆句柄）。没有类、没有继承、没有动态分派；generic method 点名拒绝（发射
+独立泛型函数）。同名方法按类型唯一。`resolve` 把「receiver 是纯模块路径」
+的 `m.f(...)` 仍还原成模块限定调用。下层冗余：checker 把 `<Type>.<name>` 写
+进 call_map，codegen 发射普通调用，无运行时；不用方法的程序 C 逐字节不变。
+stage-2 按名拒绝 `def Type.name` 和 `p.m(...)`（`tests/selfhost_cli.rs`）。
 
-**挡住了什么**
+**仍然没有的**（不属于已实现的方法）　`trait` / 接口（同一族类型各自实现
+一个行为的静态多态）、继承、默认方法。现在只用「指针 struct + 函数指针」
+手工搭。
 
-- `unittest` 的 fixture 组织、pytest 的 fixture 参数注入
-- ORM 实体与多态
-- 任何「同一族类型各自实现一个行为」
+**原缺口记录（历史）**　只有 `struct` 和自由函数；`TableModel`/`TreeModel`
+是指针 struct + get/set 函数的对冲形状。
 
-**现有的对冲**　**指针 struct + get/set 函数**：`TableModel`/`TreeModel`
-就是这个形状（AGENTS.md 的「Model/view without interfaces」）。
-可行但笨：没有方法分派、没有继承、每个「虚调用」是一根函数指针。
+### C5 没有运算符重载 —— **unreleased 已落地（协议方法 `op_*`）**
 
-**代价　大**（类型系统要加方法解析和 trait 求解）。
+**unreleased 的实现**　结构体类型声明协议方法 `def T.op_<name>(self: T,
+other: ...) -> R` 后，该类型的左操作数上的运算符就调用它：
+二元 `op_add op_sub op_mul op_div op_mod op_pow op_shl op_shr op_and op_or
+op_xor`（取 `self` + 另一个操作数）；比较 `op_eq op_ne op_lt op_le op_gt
+op_ge`（必须返回 `bool`）；一元 `op_neg op_invert op_not`（`op_not` 必须
+返回 `bool`）。**只有 STRUCT 左操作数触发**（无反射方法：`1 + p` 仍是报
+错）；内建类型永不重载（`1 + 2.0` 仍是类型错误）。`is/is not/in/not in/
+and/or` 永不可重载。checker 把协议方法平坦名写进运算符节点的 call_map，
+codegen 发射普通调用；`compute_fn_raises` 为每个被重载的运算符记一个
+`#op_<name>` 通配，实现里 raise 仍能展开；不用重载的程序 C 逐字节不变。
+stage-2 按名拒绝（方法声明本身就是点号 `def`）。
 
-### C5 没有运算符重载
+**原缺口记录（历史）**　`+` 等按语法固定语义；曾担心削弱可验证性——用
+「触发条件严格」而非「放松规则」回应：只有显式声明了协议方法的 struct 才
+触发。
 
-**缺什么**　`+` 等按**语法**固定语义，不查用户函数。
+### C6 没有 `with` / 确定性析构 —— **unreleased 已落地（`with` 语句）**
 
-**挡住了什么**
+**unreleased 的实现**　`with <resource> as <name>: <body>`：资源必须是带
+`def T.close(self: T)` 的结构体类型，`name` 是新局部名（资源的值）。清理
+在每一条出口发射、由内到外：正常走完、`return`（先求结果、存临时、再清理、
+再返回）、`raise` 与 pending 错误传播检查、跳出循环的 `break`/`continue`；
+资源表达式自己 raise 时（未获得资源）只传播、不跑 body 也不 release；`with`
+在 `try` 内 raise 时先 release 再进 handler。`name` 在 body 里被重新赋值也
+不影响 release——发射器在进入时把获得的资源存进隐藏槽、关闭的是那个槽。
+checker 解析并验证 `close`；`with` body 的全路径退出判定参与外周函数的
+all-paths-return / unreachable 检查。无运行时助手；不用 `with` 的程序 C 逐
+字节不变。stage-2 词法器没有 `with` 关键字，遇到以 `with` 开头的语句按名
+拒绝（`tests/selfhost_cli.rs`）。
 
-- numpy 的 `a + b`（只能写成 `add(a, b)`，可读性损失）
-- BigInt / 任意精度数
-- 矩阵运算的直觉写法
-
-**要动哪里**　typechecker 里每个运算符节点要接入函数查找；
-codegen 侧把 `a + b` 改写成 `op_add(a, b)`。
-
-**代价　中**　—— 出奇地便宜，但会**削弱「严格、无隐式转换」的可验证性**
-（一个 `+` 可能意味着完全不同的东西）。要仔细限制触发条件。
-
-### C6 没有 `with` / 确定性析构
-
-**缺什么**　roadmap 第 9 条。**没有 RAII。**
-
-**挡住了什么**　文件、socket、锁的确定性释放。**而且 v0.40.0 引入了
-`raise` 之后这个需求变强了**——异常展开时资源不释放是真实泄漏路径。
-
-**代价　中**　—— 主要是 codegen 里的展开期清理表，以及 selfhost 镜像。
+**原缺口记录（历史）**　roadmap 第 9 条，没有 RAII——加了 `raise` 之后异常
+展开期的资源释放是真实泄漏路径；解法是编译器发射清理表。
 
 ---
 
@@ -789,13 +801,15 @@ docs/spec.md  tests/pipeline.rs
 | ~~**7**~~ | ~~`dict` 换哈希/排序数组（B2）~~ —— **unreleased 已落地**（每类型开放寻址索引，插入序与删除语义不变） | ~~中~~ | 会话、路由表、词表的规模；5000 键 20 万次读取约 10× |
 | — | ~~**显式引用 `ref T`（A1）**~~ —— **unreleased 已落地**（Rust 编译器；stage-2 点名拒绝） | ~~中~~ | 「同一对象多处可见」的非句柄形态；push 后递归的 `Vec` 助手；`swap` / out 参数。值语义仍是默认 |
 | **8** | **`enum` / 可标记联合**（B1） | 大 | pandas、ORM —— 唯一出路 |
-| **9** | 运算符重载（C5） | 中 | numpy 语法、BigInt（**但会削弱可验证性，谨慎**） |
-| **10** | 闭包（C2）/ 生成器（C3）/ 类（C4） | 大 | 回调生态、fixture、多态 |
+| ~~**9**~~ | ~~运算符重载（C5）~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | ~~中~~ | numpy 语法、BigInt |
+| **10** | 闭包（C2）/ 生成器（C3）/ 类（C4）—— C4 的**方法**部分已落地（`def T.name(self: T, ...)` + `p.name(...)`）；类/继承/trait 未做 | 大 | 回调生态、fixture、多态 |
 
 **第 1–7 项都已落地**：前六项是「小到中」的功能改动且互相独立，第 7 项是
 字典查找性能；A1 的显式 `ref` 随后落地（它不在这张表里，因为本节当初的建议
-是「保持现状」——落地的是其中的显式形式，不是默认引用语义）。
-第 8–10 项每一个都是「改变语言性格」级别的设计，不该顺手做。
+是「保持现状」——落地的是其中的显式形式，不是默认引用语义）。随后 C4 的
+struct 方法、C5 的运算符重载、C6 的 `with` 也都落地（见上文各节）。
+剩余大项是第 8 项（enum / 可标记联合）与第 10 项里的闭包 / 生成器 / 类。
+第 8、10 项每一个都是「改变语言性格」级别的设计。
 
 ---
 

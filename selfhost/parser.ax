@@ -612,6 +612,12 @@ def parse_fn(p: PState, is_extern: int) -> PState:
     else:
         p = perr(p, "expected function name")
         return p
+    # `def Type.method(...)` (unreleased, language-gaps C4/C5): the method
+    # and operator-overload spellings are Rust-compiler-only. Refuse the
+    # dotted declaration BY NAME so stage 2 never reads `def P.m` as an
+    # ordinary function named `P` followed by junk.
+    if pk(p) == TK_DOT():
+        return perr(p, "methods (`def Type.name(...)`) and operator overloading are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
     p = new_node(p, tag, name, is_extern)
     n = p.res_node
     vec_set(p.n_line, n, decl_line)
@@ -1077,6 +1083,12 @@ def parse_stmt(p: PState) -> PState:
         p.res_node = n
         return p
     if k == TK_IDENT():
+        if tk_sval(p.st, p.idx) == "with":
+            # `with <expr> as <name>:` (unreleased, language-gaps C6): the
+            # Rust lexer makes `with` a keyword. Refuse BY NAME so stage 2
+            # never reads `with e as h:` as an expression statement about a
+            # variable called `with`.
+            return perr(p, "`with` statements are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         if pk2(p) == TK_COLON():
             # annotated binding: x: t = e
             name = tk_sval(p.st, p.idx)
@@ -1607,6 +1619,11 @@ def parse_postfix(p: PState) -> PState:
             if node_tag(p, e) == N_VAR():
                 name = node_sval(p, e)
             else:
+                # `p.m(...)` (unreleased, language-gaps C4): a method call on
+                # a struct value is Rust-compiler-only. Refuse BY NAME so
+                # stage 2 cannot read `p.m()` as a field access plus junk.
+                if node_tag(p, e) == N_FIELDACCESS():
+                    return perr(p, "method calls (`x.name(...)`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
                 return perr(p, "only named functions can be called")
             source_line = vec_get(p.n_line, e)
             p = pbump(p)

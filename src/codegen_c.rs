@@ -104,7 +104,29 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
         if direct {
             register(&mut raises, &mut pending, &f.name);
         }
-        scans.push((f.name.as_str(), calls));
+        // expand method / operator wildcards against every function whose
+        // name ends in `.<suffix>`: a method call's target depends on the
+        // receiver's static type, and an overloaded operator's on the left
+        // operand's type — neither is tracked by this scan. `#proto` means
+        // "any `<Type>.<proto>` method" (an operator use; over-approximates
+        // when several structs define the same protocol, which at worst adds
+        // one untaken pending check).
+        let all_names: Vec<String> = program.funcs.iter().map(|g| g.name.clone()).collect();
+        let mut expanded = Vec::with_capacity(calls.len());
+        for c in calls {
+            let wild = c.strip_prefix("*.").or_else(|| c.strip_prefix('#'));
+            if let Some(meth) = wild {
+                let suffix = format!(".{meth}");
+                for n in &all_names {
+                    if n.ends_with(&suffix) {
+                        expanded.push(n.clone());
+                    }
+                }
+            } else {
+                expanded.push(c);
+            }
+        }
+        scans.push((f.name.as_str(), expanded));
     }
     // Most existing programs (including the self-host) have no raisers.
     // Do not construct an unused reverse graph for them.
@@ -178,6 +200,15 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                 // own raises escape this function
                 walk_block(handler, raised, calls);
             }
+            Stmt::With { expr, body, .. } => {
+                // the resource expression and the body run in this function;
+                // the release call (a `<Type>.close` method chosen by the
+                // checker) is emitted by the emitter on every exit path, so
+                // record the `#close` wildcard to reach every close method
+                calls.push("#close".to_string());
+                walk_expr(expr, raised, calls);
+                walk_block(body, raised, calls);
+            }
             _ => {}
         }
     }
@@ -185,6 +216,17 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
         match e {
             Expr::Call { name, args, .. } => {
                 calls.push(name.clone());
+                for a in args {
+                    walk_expr(&a.value, raised, calls);
+                }
+            }
+            // `p.norm(...)`: the receiver's type picks `Point.norm`, which
+            // this scan cannot know — record a wildcard `*.name` that
+            // `compute_fn_raises` expands against every function whose name
+            // ends in `.<name>`.
+            Expr::MethodCall { recv, name, args, .. } => {
+                calls.push(format!("*.{name}"));
+                walk_expr(recv, raised, calls);
                 for a in args {
                     walk_expr(&a.value, raised, calls);
                 }
@@ -198,10 +240,21 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                 if matches!(op, BinOp::Div | BinOp::Mod) {
                     *raised = true;
                 }
+                // an overloaded operator (unreleased, C5) calls a method
+                // chosen by the left operand's type; record the protocol so
+                // the fixpoint reaches every `<Type>.op_*` implementation
+                if let Some(proto) = op.overload_method() {
+                    calls.push(format!("#{proto}"));
+                }
                 walk_expr(lhs, raised, calls);
                 walk_expr(rhs, raised, calls);
             }
-            Expr::Unary { expr, .. } => walk_expr(expr, raised, calls),
+            Expr::Unary { op, expr, .. } => {
+                if let Some(proto) = op.overload_method() {
+                    calls.push(format!("#{proto}"));
+                }
+                walk_expr(expr, raised, calls);
+            }
             Expr::Cast { expr, .. } => walk_expr(expr, raised, calls),
             // `ref a[i()]`: the path to the object is an expression too
             Expr::RefOf { expr, .. } => walk_expr(expr, raised, calls),
@@ -401,6 +454,14 @@ fn collect_free(e: &Expr, bound: &mut Vec<String>, locals: &Locals, out: &mut BT
             if !bound.iter().any(|b| b == name) && locals.contains_key(name) {
                 out.insert(name.clone());
             }
+            for a in args {
+                collect_free(&a.value, bound, locals, out);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            // the receiver and the explicit arguments are free names; the
+            // method name resolves through the receiver's TYPE, never a local
+            collect_free(recv, bound, locals, out);
             for a in args {
                 collect_free(&a.value, bound, locals, out);
             }
@@ -663,6 +724,19 @@ struct GenC<'a> {
     /// deterministic and a repeated spec reuses its helper.
     fmt_helpers: BTreeMap<String, (String, String)>,
     fmt_count: usize,
+    /// `with` release stack (unreleased, language-gaps C6): (method name,
+    /// local variable name) for each active `with` block, innermost last.
+    /// A release call is emitted at every exit path that crosses the entry:
+    /// normal completion, `return`, `raise`, `break`/`continue` and the
+    /// pending-error propagation check.
+    withs: Vec<(String, String)>,
+    /// `withs.len()` when each enclosing `try` body began — parallel to
+    /// `catch_labels`. A jump to that handler only cleans up the `with`s
+    /// entered INSIDE the try body.
+    try_with_marks: Vec<usize>,
+    /// `withs.len()` at each enclosing loop — parallel to the loop nesting.
+    /// `break` / `continue` clean the `with`s entered inside that loop.
+    loop_with_marks: Vec<usize>,
 }
 
 impl<'a> GenC<'a> {
@@ -708,6 +782,9 @@ impl<'a> GenC<'a> {
             in_helpers: BTreeMap::new(),
             fmt_helpers: BTreeMap::new(),
             fmt_count: 0,
+            withs: Vec::new(),
+            try_with_marks: Vec::new(),
+            loop_with_marks: Vec::new(),
         };
         for s in &program.structs {
             g.struct_names.insert(s.name.clone());
@@ -1697,6 +1774,9 @@ impl<'a> GenC<'a> {
         self.decls.clear();
         self.locals.clear();
         self.narrowed.clear();
+        self.withs.clear();
+        self.try_with_marks.clear();
+        self.loop_with_marks.clear();
         self.tmpn = 0;
         for p in &f.params {
             self.locals.insert(p.name.clone(), p.ty.clone());
@@ -1895,9 +1975,44 @@ fn block_returns_all(block: &Block) -> bool {
             // same statements as before.
             if let Some(target) = self.catch_labels.last().cloned().or_else(|| self.exit_label.clone()) {
                 if self.stmt_may_raise(stmt) {
-                    self.line(indent, &format!("if (ax_err_pending) {{ goto {target}; }}"));
+                    let mark = self.target_with_mark();
+                    if mark < self.withs.len() {
+                        // `with` resources entered inside this unwind region
+                        // are released before the jump (unreleased, C6)
+                        self.line(indent, "if (ax_err_pending) {");
+                        self.emit_with_cleanups(indent + 1, mark, &crate::typecheck::stmt_pos(stmt))?;
+                        self.line(indent + 1, &format!("goto {target};"));
+                        self.line(indent, "}");
+                    } else {
+                        self.line(indent, &format!("if (ax_err_pending) {{ goto {target}; }}"));
+                    }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// the `withs` index of the unwind target currently in force: the
+    /// nearest `try` handler's mark, or 0 for the function's unwind exit
+    fn target_with_mark(&self) -> usize {
+        self.try_with_marks.last().copied().unwrap_or(0)
+    }
+
+    /// Emit the `close` calls for every active `with` resource entered at or
+    /// after index `from`, innermost first (unreleased, language-gaps C6).
+    /// The entry stores a HIDDEN temp that holds the acquired resource, not
+    /// the user's binding name: when the body re-assigns `name`, the release
+    /// must still close the resource that was acquired on entry.
+    fn emit_with_cleanups(&mut self, indent: usize, from: usize, pos: &Pos) -> Result<(), String> {
+        let _ = pos;
+        let active: Vec<(String, String)> = self.withs[from.min(self.withs.len())..].to_vec();
+        for (mname, slot) in active.iter().rev() {
+            let c_name = self
+                .sigs
+                .get(mname)
+                .map(|s| s.c_name.clone())
+                .ok_or_else(|| format!("internal error: `with` release method '{mname}' missing at codegen"))?;
+            self.line(indent, &format!("{c_name}({slot});"));
         }
         Ok(())
     }
@@ -1914,6 +2029,10 @@ fn block_returns_all(block: &Block) -> bool {
                 ForIter::Range(args) => args.iter().any(|a| self.expr_may_raise(a)),
                 ForIter::Array(e) | ForIter::Dict(e) => self.expr_may_raise(e),
             },
+            // a `with` statement's own emitted lines (the resource evaluation,
+            // the body statements, the release call) manage their own
+            // propagation checks; the statement-level check would duplicate one
+            Stmt::With { .. } => false,
             _ => false,
         }
     }
@@ -1926,10 +2045,46 @@ fn block_returns_all(block: &Block) -> bool {
                 }
                 args.iter().any(|a| self.expr_may_raise(&a.value))
             }
-            Expr::Binary { op, lhs, rhs, .. } => {
-                matches!(op, BinOp::Div | BinOp::Mod) || self.expr_may_raise(lhs) || self.expr_may_raise(rhs)
+            // `p.m()` calls `<Type>.m`: a method that raises makes the call
+            // raise. The receiver's type is not tracked here, so ask the
+            // call_map (the checker recorded the flat method name) and, when
+            // absent, only look at the argument expressions.
+            Expr::MethodCall { recv, args, .. } => {
+                let node = e as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node) {
+                    if self.fn_raises.contains(mname) {
+                        return true;
+                    }
+                }
+                self.expr_may_raise(recv) || args.iter().any(|a| self.expr_may_raise(&a.value))
             }
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => self.expr_may_raise(expr),
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    return true;
+                }
+                // an overloaded operator (unreleased, C5) calls the protocol
+                // method the checker recorded under this node's address; that
+                // method may raise
+                let node = e as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node) {
+                    if self.fn_raises.contains(mname) {
+                        return true;
+                    }
+                }
+                self.expr_may_raise(lhs) || self.expr_may_raise(rhs)
+            }
+            Expr::Unary { op, expr, .. } => {
+                if op.overload_method().is_some() {
+                    let node = e as *const Expr as usize;
+                    if let Some(mname) = self.call_map.get(&node) {
+                        if self.fn_raises.contains(mname) {
+                            return true;
+                        }
+                    }
+                }
+                self.expr_may_raise(expr)
+            }
+            Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => self.expr_may_raise(expr),
             Expr::Index { arr, idx, .. } => self.expr_may_raise(arr) || self.expr_may_raise(idx),
             Expr::Slice { base, from, to, .. } => {
                 self.expr_may_raise(base)
@@ -2404,21 +2559,66 @@ fn block_returns_all(block: &Block) -> bool {
             Stmt::While { cond, body, .. } => {
                 let (c, _) = self.emit_expr(cond)?;
                 self.line(indent, &format!("while ({c}) {{"));
+                self.loop_with_marks.push(self.withs.len());
                 self.emit_block(body, indent + 1)?;
+                self.loop_with_marks.pop();
                 self.line(indent, "}");
             }
-            Stmt::For { var, iter, body, .. } => self.emit_for(var, iter, body, indent)?,
-            Stmt::Break { .. } => self.line(indent, "break;"),
-            Stmt::Continue { .. } => self.line(indent, "continue;"),
-            Stmt::Return { expr, .. } => match expr {
-                None => self.line(indent, "return;"),
-                Some(e) => {
-                    // the function's return type decides the coercion
-                    let want = self.cur_ret.clone();
-                    let (r, _) = self.emit_coerced_expr(e, &want)?;
-                    self.line(indent, &format!("return {r};"));
+            Stmt::For { var, iter, body, .. } => {
+                self.loop_with_marks.push(self.withs.len());
+                let r = self.emit_for(var, iter, body, indent);
+                self.loop_with_marks.pop();
+                r?;
+            }
+            Stmt::Break { .. } => {
+                if let Some(&m) = self.loop_with_marks.last() {
+                    self.emit_with_cleanups(indent, m, &crate::typecheck::stmt_pos(stmt))?;
                 }
-            },
+                self.line(indent, "break;");
+            }
+            Stmt::Continue { .. } => {
+                if let Some(&m) = self.loop_with_marks.last() {
+                    self.emit_with_cleanups(indent, m, &crate::typecheck::stmt_pos(stmt))?;
+                }
+                self.line(indent, "continue;");
+            }
+            Stmt::Return { expr, .. } => {
+                if self.withs.is_empty() {
+                    // unchanged fast path (byte-identical C for programs
+                    // without `with`, which the self-host fixed point needs)
+                    match expr {
+                        None => self.line(indent, "return;"),
+                        Some(e) => {
+                            // the function's return type decides the coercion
+                            let want = self.cur_ret.clone();
+                            let (r, _) = self.emit_coerced_expr(e, &want)?;
+                            self.line(indent, &format!("return {r};"));
+                        }
+                    }
+                } else {
+                    // `with` release on a return (unreleased, C6): evaluate
+                    // the result FIRST (its effects and raises happen), hold
+                    // it in a temp, release every active resource innermost-
+                    // first, then return the temp.
+                    let pos = crate::typecheck::stmt_pos(stmt);
+                    match expr {
+                        None => {
+                            self.emit_with_cleanups(indent, 0, &pos)?;
+                            self.line(indent, "return;");
+                        }
+                        Some(e) => {
+                            let want = self.cur_ret.clone();
+                            let (r, _) = self.emit_coerced_expr(e, &want)?;
+                            let t = self.fresh_tmp();
+                            let decl = self.c_decl(&want, &t);
+                            self.decls.push(format!("{decl};"));
+                            self.line(indent, &format!("{t} = {r};"));
+                            self.emit_with_cleanups(indent, 0, &pos)?;
+                            self.line(indent, &format!("return {t};"));
+                        }
+                    }
+                }
+            }
             Stmt::Raise { expr, .. } => {
                 self.used_err = true;
                 // land in the nearest handler, else unwind out of the fn
@@ -2430,8 +2630,13 @@ fn block_returns_all(block: &Block) -> bool {
                     .ok_or_else(|| "internal error: raise without an unwind target".to_string())?;
                 let (msg, t) = self.emit_expr(expr)?;
                 debug_assert_eq!(t, Type::Str, "raise payload type drift");
+                // the unwind target's `with` region: resources entered inside
+                // it are released before the jump (unreleased, C6); with none
+                // active this emits nothing and the C is unchanged
+                let mark = self.target_with_mark();
                 self.line(indent, &format!("ax_err_msg = {msg};"));
                 self.line(indent, "ax_err_pending = 1;");
+                self.emit_with_cleanups(indent, mark, &crate::typecheck::stmt_pos(stmt))?;
                 self.line(indent, &format!("goto {target};"));
             }
             Stmt::Try { body, err_name, handler, .. } => {
@@ -2442,7 +2647,9 @@ fn block_returns_all(block: &Block) -> bool {
                 let end = format!("ax_end_{n}");
                 self.line(indent, "ax_err_pending = 0;");
                 self.catch_labels.push(catch.clone());
+                self.try_with_marks.push(self.withs.len());
                 self.emit_block(body, indent)?;
+                self.try_with_marks.pop();
                 self.catch_labels.pop();
                 // belt and braces: every raising statement inside already
                 // jumped; this catches anything the analysis under-counted
@@ -2460,6 +2667,65 @@ fn block_returns_all(block: &Block) -> bool {
                 }
                 self.emit_block(handler, indent)?;
                 self.line(indent, &format!("{end}:;"));
+            }
+            Stmt::With { expr, name, body, .. } => {
+                // `with <resource> as <name>:` (unreleased, C6). The resource
+                // is evaluated once into the fresh local `name`; the close
+                // call is emitted on EVERY exit path (the normal fall-through
+                // below, `return`, `raise`, `break`/`continue`, a pending
+                // error propagation). The checker proved `Type.close(self:
+                // Type)` exists; `hint(expr)` is the value's struct type.
+                let rty = self.hint(expr)?;
+                let Type::Struct(s) = &rty else {
+                    return Err(format!("internal error: `with` resource is not a struct at codegen ({rty})"));
+                };
+                let mname = format!("{s}.close");
+                let (val, _) = self.emit_expr(expr)?;
+                // the resource is captured in a HIDDEN slot the release reads:
+                // the body may re-assign the user's binding, and the release
+                // must still close what was acquired on entry
+                let slot = self.fresh_tmp();
+                let sdecl = self.c_decl(&rty, &slot);
+                self.decls.push(format!("{sdecl};"));
+                self.line(indent, &format!("{slot} = {val};"));
+                self.declare(name, &rty);
+                self.line(indent, &format!("{} = {slot};", self.c_ident(name)));
+                // if the resource expression itself raised, the resource was
+                // never acquired: propagate without running the body or a
+                // release (the release call would read an uninitialised slot),
+                // closing any OUTER `with` entered in the same unwind region
+                if self.expr_may_raise(expr) {
+                    let mark = self.target_with_mark();
+                    if let Some(target) = self.catch_labels.last().cloned().or_else(|| self.exit_label.clone()) {
+                        self.line(indent, "if (ax_err_pending) {");
+                        self.emit_with_cleanups(indent + 1, mark, &crate::typecheck::stmt_pos(stmt))?;
+                        self.line(indent + 1, &format!("goto {target};"));
+                        self.line(indent, "}");
+                    }
+                }
+                self.withs.push((mname.clone(), slot.clone()));
+                let r = self.emit_block(body, indent);
+                self.withs.pop();
+                let mark = self.withs.len();
+                r?;
+                // normal completion: release this resource (the hidden slot)
+                let vpos = crate::typecheck::stmt_pos(stmt);
+                let c_name = self
+                    .sigs
+                    .get(&mname)
+                    .map(|s| s.c_name.clone())
+                    .ok_or_else(|| format!("internal error: `with` release method '{mname}' missing at codegen"))?;
+                self.line(indent, &format!("{c_name}({slot});"));
+                // a release that raises propagates like any other call; outer
+                // `with`s in the same unwind region release first
+                if self.fn_raises.contains(&mname) {
+                    if let Some(target) = self.catch_labels.last().cloned().or_else(|| self.exit_label.clone()) {
+                        self.line(indent, "if (ax_err_pending) {");
+                        self.emit_with_cleanups(indent + 1, mark, &vpos)?;
+                        self.line(indent + 1, &format!("goto {target};"));
+                        self.line(indent, "}");
+                    }
+                }
             }
             Stmt::Pass => {}
             Stmt::ExprStmt { expr } => {
@@ -3076,31 +3342,48 @@ fn block_returns_all(block: &Block) -> bool {
                 self.emit_struct_construction(name, iter)
             }
             Expr::Call { name, args, pos, .. } => self.emit_call(name, args, pos, expr),
-            Expr::Unary { op, expr, .. } => match op {
-                UnOp::Not => {
-                    self.out.push_str("!(");
-                    self.emit_expr_inner(expr)?;
-                    self.out.push(')');
-                    Ok(Type::Bool)
+            Expr::MethodCall { recv, name, args, .. } => self.emit_method_call(recv, name, args, expr),
+            Expr::Unary { op, expr: inner, .. } => {
+                // an overloaded unary operator (unreleased, C5) was routed to
+                // `<Type>.op_<name>` by the checker; emit the call
+                let node = expr as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node).cloned() {
+                    return self.emit_user_call(&mname, &[&**inner], &expr.pos());
                 }
-                UnOp::Neg => {
-                    // `-inf` is the unary minus applied to the positive
-                    // literal's text (`(-__builtin_inf())`), not a second
-                    // literal spelling — `float_lit` already emits negative
-                    // infinities as such text when the value carries the sign.
-                    self.out.push_str("-(");
-                    let t = self.emit_expr_inner(expr)?;
-                    self.out.push(')');
-                    Ok(t)
+                match op {
+                    UnOp::Not => {
+                        self.out.push_str("!(");
+                        self.emit_expr_inner(inner)?;
+                        self.out.push(')');
+                        Ok(Type::Bool)
+                    }
+                    UnOp::Neg => {
+                        // `-inf` is the unary minus applied to the positive
+                        // literal's text (`(-__builtin_inf())`), not a second
+                        // literal spelling — `float_lit` already emits negative
+                        // infinities as such text when the value carries the sign.
+                        self.out.push_str("-(");
+                        let t = self.emit_expr_inner(inner)?;
+                        self.out.push(')');
+                        Ok(t)
+                    }
+                    UnOp::BitNot => {
+                        self.out.push_str("~(");
+                        let t = self.emit_expr_inner(inner)?;
+                        self.out.push(')');
+                        Ok(t)
+                    }
                 }
-                UnOp::BitNot => {
-                    self.out.push_str("~(");
-                    let t = self.emit_expr_inner(expr)?;
-                    self.out.push(')');
-                    Ok(t)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                // an overloaded operator (unreleased, C5) was routed to
+                // `<Type>.op_<name>` by the checker; emit the call
+                let node = expr as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node).cloned() {
+                    return self.emit_user_call(&mname, &[&**lhs, &**rhs], &expr.pos());
                 }
-            },
-            Expr::Binary { op, lhs, rhs, .. } => self.emit_binary(*op, lhs, rhs),
+                self.emit_binary(*op, lhs, rhs)
+            }
             // `ref e` is not a value expression (unreleased, A1). The checker
             // admits it only as a `ref` argument (emitted by `emit_call`) and
             // as the right side of a reference binding (`Stmt::Let`), and
@@ -3732,6 +4015,14 @@ fn block_returns_all(block: &Block) -> bool {
         // below, so each argument can still be read on demand, which is what
         // the old `params.get(i).cloned()` already did. Output is unchanged:
         // same parameter types, same coercion decisions, same bytes.
+        self.emit_user_call(name, args.iter().map(|a| &a.value).collect::<Vec<_>>().as_slice(), pos)
+    }
+
+    /// Emit a call to a known user function `name` with positional argument
+    /// EXPRESSIONS (the receiver-first T-VEC method call plans to share this).
+    /// `ref` parameters receive the ADDRESS of a `ref x` argument; omitted
+    /// trailing parameters get their defaults written in here.
+    fn emit_user_call(&mut self, name: &str, args: &[&Expr], pos: &Pos) -> Result<Type, String> {
         let (c_name, ret, nparams) = {
             let sig = &self.sigs[name];
             (sig.c_name.clone(), sig.ret.clone(), sig.params.len())
@@ -3753,7 +4044,7 @@ fn block_returns_all(block: &Block) -> bool {
                 // argument here and only for a `ref` parameter, so the two
                 // spellings cannot be swapped by mistake.
                 Some(Type::Ref(_)) => {
-                    let Expr::RefOf { expr: target, .. } = &a.value else {
+                    let Expr::RefOf { expr: target, .. } = a else {
                         return Err(format!(
                             "internal error: reference parameter {} of '{}' called without a `ref` argument at line {}",
                             i + 1,
@@ -3765,10 +4056,10 @@ fn block_returns_all(block: &Block) -> bool {
                     self.out.push_str(&text);
                 }
                 Some(w) => {
-                    self.emit_coerced(&a.value, &w)?;
+                    self.emit_coerced(a, &w)?;
                 }
                 None => {
-                    self.emit_expr_inner(&a.value)?;
+                    self.emit_expr_inner(a)?;
                 }
             }
         }
@@ -3796,6 +4087,24 @@ fn block_returns_all(block: &Block) -> bool {
         }
         self.out.push(')');
         Ok(ret)
+    }
+
+    /// `recv.name(args)` (unreleased, language-gaps C4): the receiver is
+    /// argument 0 of the method function `<Type>.<name>`. The flat name was
+    /// resolved by the checker and rides `call_map` keyed by the AST node's
+    /// address, exactly like a generic call's instance name.
+    fn emit_method_call(&mut self, recv: &Expr, name: &str, args: &[Arg], expr: &Expr) -> Result<Type, String> {
+        let node = expr as *const Expr as usize;
+        let mname = match self.call_map.get(&node) {
+            Some(n) => n.clone(),
+            None => return Err(format!("internal error: method call '{name}' has no resolved target at codegen")),
+        };
+        let mut vals: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+        vals.push(recv);
+        for a in args {
+            vals.push(&a.value);
+        }
+        self.emit_user_call(&mname, &vals, &expr.pos())
     }
 
     fn emit_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Type, String> {
@@ -4112,6 +4421,17 @@ if matches!(op, Is | IsNot) {
                 }
                 None => Err("internal error: empty set literal in type hint".into()),
             },
+            Expr::MethodCall { .. } => {
+                let node = expr as *const Expr as usize;
+                let mname = self
+                    .call_map
+                    .get(&node)
+                    .ok_or_else(|| "internal error: method call has no resolved target in type hint".to_string())?;
+                match self.sigs.get(mname) {
+                    Some(sig) => Ok(sig.ret.clone()),
+                    None => Err(format!("internal error: unknown method '{mname}' in type hint")),
+                }
+            }
             Expr::Call { name, args, .. } => {
                 let node = expr as *const Expr as usize;
                 let eff: &str = self
@@ -4184,14 +4504,36 @@ if matches!(op, Is | IsNot) {
                 }
                 Err(format!("internal error: unknown call '{eff}' in type hint"))
             }
-            Expr::Unary { expr, .. } => self.hint(expr),
-            Expr::Binary { op, lhs, rhs, .. } => match op {
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or | BinOp::Is | BinOp::IsNot
-                | BinOp::In | BinOp::NotIn => {
-                    Ok(Type::Bool)
+            // an overloaded operator (unreleased, C5) was routed to a method
+            // function by the checker; its return type is that function's.
+            Expr::Unary { expr: inner, .. } => {
+                let node = expr as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node) {
+                    return self
+                        .sigs
+                        .get(mname)
+                        .map(|sig| sig.ret.clone())
+                        .ok_or_else(|| format!("internal error: overloaded operator target '{mname}' missing in type hint"));
                 }
-                _ => self.hint(lhs).or_else(|_| self.hint(rhs)),
-            },
+                self.hint(inner)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let node = expr as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node) {
+                    return self
+                        .sigs
+                        .get(mname)
+                        .map(|sig| sig.ret.clone())
+                        .ok_or_else(|| format!("internal error: overloaded operator target '{mname}' missing in type hint"));
+                }
+                match op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or | BinOp::Is | BinOp::IsNot
+                    | BinOp::In | BinOp::NotIn => {
+                        Ok(Type::Bool)
+                    }
+                    _ => self.hint(lhs).or_else(|_| self.hint(rhs)),
+                }
+            }
             Expr::Index { arr, idx, .. } => match self.hint(arr)? {
                 Type::Array { elem, .. } => Ok(*elem),
                 Type::Str => Ok(Type::Str),

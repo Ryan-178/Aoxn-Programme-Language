@@ -616,6 +616,13 @@ fn collect_locals(blk: &Block, out: &mut HashSet<String>) {
                 }
                 collect_locals(handler, out);
             }
+            // `with <expr> as <name>:` (unreleased, C6): the name is a fresh
+            // local, the resource expression is ordinary source
+            Stmt::With { expr, name, body, .. } => {
+                out.insert(name.clone());
+                collect_comp_vars(expr, out);
+                collect_locals(body, out);
+            }
             Stmt::Return { expr: Some(e), .. } => collect_comp_vars(e, out),
             Stmt::Raise { expr, .. } => collect_comp_vars(expr, out),
             _ => {}
@@ -689,6 +696,15 @@ fn collect_comp_vars(e: &Expr, out: &mut HashSet<String>) {
                 collect_comp_vars(&a.value, out);
             }
         }
+        // `p.norm(...)`: the receiver is an ordinary expression (a local name
+        // in it must stay local, not be rewritten to a module member); the
+        // method name is a member of the receiver's TYPE, not a binding.
+        Expr::MethodCall { recv, args, .. } => {
+            collect_comp_vars(recv, out);
+            for a in args {
+                collect_comp_vars(&a.value, out);
+            }
+        }
         _ => {}
     }
 }
@@ -702,7 +718,14 @@ fn rewrite_fn(f: &mut FnDecl, b: &Bindings, members: &[HashMap<String, Member>])
     let ctx = Ctx { b, members, locals };
     // the DECLARATION takes the flat name too — that is the whole point: two
     // modules may both define `helper`, and only the mangled pair survives
-    f.name = ctx.plain(&f.name);
+    f.name = if let Some((ty, meth)) = f.name.rsplit_once('.') {
+        // a METHOD declaration `def Point.norm(...)` (unreleased, C4): the
+        // struct half resolves like a type name (so `def m.Point.norm` and
+        // the flat `m_Point` line up), the method half stays as written.
+        format!("{}.{}", ctx.name_in(ty), meth)
+    } else {
+        ctx.plain(&f.name)
+    };
     for p in &mut f.params {
         p.ty = ctx.ty(&p.ty);
         // a default value is ordinary source: `def f(n: int = util.limit())`
@@ -724,6 +747,17 @@ fn rewrite_struct(s: &mut StructDecl, b: &Bindings, members: &[HashMap<String, M
 }
 
 impl<'a> Ctx<'a> {
+    /// Flatten a `Var`/`Field` chain into `a.b.c` — the spelling a module
+    /// path uses. `None` for anything else (an index, a call result, a
+    /// literal): only a pure name chain can be a module qualifier.
+    fn dotted_of(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Var { name, .. } => Some(name.clone()),
+            Expr::Field { obj, name, .. } => Some(format!("{}.{}", Self::dotted_of(obj)?, name)),
+            _ => None,
+        }
+    }
+
     /// An unqualified name: a binding if there is one, otherwise left alone so
     /// typecheck reports it exactly as it always has.
     fn plain(&self, name: &str) -> String {
@@ -825,6 +859,10 @@ impl<'a> Ctx<'a> {
                 self.block(body);
                 self.block(handler);
             }
+            Stmt::With { expr, body, .. } => {
+                self.expr(expr);
+                self.block(body);
+            }
             Stmt::ExprStmt { expr } => self.expr(expr),
             Stmt::MultiLet { expr, .. } => self.expr(expr),
             Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Pass => {}
@@ -857,6 +895,55 @@ impl<'a> Ctx<'a> {
                 }
             }
             Expr::Unary { expr, .. } => self.expr(expr),
+            // `p.norm(args)` (unreleased, C4). A module-qualified call
+            // `m.f(...)` or `a.b.c.f(...)` ALSO parses as a method call (the
+            // parser cannot tell a module from a struct); when the receiver
+            // flattens to a dotted module path, rewrite it back to an ordinary
+            // Call / StructLit, exactly as the pre-C4 parser produced.
+            Expr::MethodCall { recv, name, args, pos, lit_id } => {
+                let recv_dotted = Self::dotted_of(recv);
+                if let Some(base) = &recv_dotted {
+                    let root = base.split('.').next().unwrap_or(base.as_str());
+                    if !self.locals.contains(root) {
+                        if let Some(mem) = self.qualified(&format!("{base}.{name}")) {
+                            let flat = mem.flat.clone();
+                            let is_struct = mem.is_struct;
+                            let (pos2, lit2) = (*pos, *lit_id);
+                            if is_struct {
+                                let fields: Vec<(String, Expr)> = args
+                                    .iter()
+                                    .filter_map(|a| a.name.clone().map(|n| (n, a.value.clone())))
+                                    .collect();
+                                let mut e2 = Expr::StructLit { name: flat, fields, lit_id: lit2, pos: pos2 };
+                                if let Expr::StructLit { fields, .. } = &mut e2 {
+                                    for (_, v) in fields.iter_mut() {
+                                        self.expr(v);
+                                    }
+                                }
+                                *e = e2;
+                            } else {
+                                let mut e2 = Expr::Call {
+                                    name: flat,
+                                    args: std::mem::take(args),
+                                    pos: pos2,
+                                    lit_id: lit2,
+                                };
+                                if let Expr::Call { args, .. } = &mut e2 {
+                                    for a in args.iter_mut() {
+                                        self.expr(&mut a.value);
+                                    }
+                                }
+                                *e = e2;
+                            }
+                            return;
+                        }
+                    }
+                }
+                self.expr(recv);
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value);
+                }
+            }
             // `ref a.b[i]` (unreleased, A1): the path to the object is an
             // ordinary expression — `a` may name a module, the index may
             // call a module function — so it resolves like any other read

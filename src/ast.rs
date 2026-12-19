@@ -295,6 +295,20 @@ pub enum Stmt {
     ExprStmt {
         expr: Expr,
     },
+    /// `with <expr> as <name>: ...` (unreleased, language-gaps C6) — a
+    /// contextual-resource statement with a DETERMINISTIC release. The
+    /// resource was declared by `def Type.close(self: Type)` (or
+    /// `def Type.close(self: ref Type)`), which is called when the body
+    /// completes, returns, raises, or breaks/continues out of an enclosing
+    /// loop. The release call is emitted at EVERY exit path, and a raise in
+    /// the body still propagates after the release runs. `name` is a fresh
+    /// local bound to the resource expression's value for the body.
+    With {
+        expr: Expr,
+        name: String,
+        body: Block,
+        pos: Pos,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,6 +351,45 @@ pub enum UnOp {
     BitNot,
 }
 
+impl BinOp {
+    /// The operator-method protocol name (unreleased, language-gaps C5): a
+    /// struct `T` opts a binary operator in by declaring a method
+    /// `def T.op_<name>(self: T, other: ...) -> ...`. `None` for the forms
+    /// that are not overloadable (`is`, `in`, `and`, `or` stay builtin).
+    pub fn overload_method(self) -> Option<&'static str> {
+        Some(match self {
+            BinOp::Add => "op_add",
+            BinOp::Sub => "op_sub",
+            BinOp::Mul => "op_mul",
+            BinOp::Div => "op_div",
+            BinOp::Mod => "op_mod",
+            BinOp::Pow => "op_pow",
+            BinOp::Shl => "op_shl",
+            BinOp::Shr => "op_shr",
+            BinOp::BitAnd => "op_and",
+            BinOp::BitOr => "op_or",
+            BinOp::BitXor => "op_xor",
+            BinOp::Eq => "op_eq",
+            BinOp::Ne => "op_ne",
+            BinOp::Lt => "op_lt",
+            BinOp::Le => "op_le",
+            BinOp::Gt => "op_gt",
+            BinOp::Ge => "op_ge",
+            BinOp::Is | BinOp::IsNot | BinOp::In | BinOp::NotIn | BinOp::And | BinOp::Or => return None,
+        })
+    }
+}
+
+impl UnOp {
+    pub fn overload_method(self) -> Option<&'static str> {
+        Some(match self {
+            UnOp::Neg => "op_neg",
+            UnOp::BitNot => "op_invert",
+            UnOp::Not => "op_not",
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Arg {
     pub name: Option<String>,
@@ -353,6 +406,12 @@ pub enum Expr {
     NoneLit(Pos),
     Var { name: String, pos: Pos },
     Call { name: String, args: Vec<Arg>, pos: Pos, lit_id: usize },
+    /// `recv.name(args)` — a METHOD CALL (unreleased, language-gaps C4).
+    /// Methods are top-level `def Type.name(self: Type, ...)` declarations
+    /// stored under the dotted name `Type.name`; the receiver expression's
+    /// type picks the method at check time. `recv` may be any expression
+    /// (a variable, a field path, an index, or another call result).
+    MethodCall { recv: Box<Expr>, name: String, args: Vec<Arg>, pos: Pos, lit_id: usize },
     Unary { op: UnOp, expr: Box<Expr>, pos: Pos },
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr>, pos: Pos },
     Index { arr: Box<Expr>, idx: Box<Expr>, pos: Pos },
@@ -427,6 +486,7 @@ impl Expr {
             Expr::NoneLit(p) => *p,
             Expr::Var { pos, .. }
             | Expr::Call { pos, .. }
+            | Expr::MethodCall { pos, .. }
             | Expr::Unary { pos, .. }
             | Expr::Binary { pos, .. }
             | Expr::Index { pos, .. }

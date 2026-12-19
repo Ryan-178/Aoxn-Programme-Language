@@ -37,6 +37,8 @@ pub enum Tok {
     Raise,
     Try,
     Except,
+    /// `with ... as ...:` — deterministic release (unreleased, C6)
+    With,
     TyInt,
     TyFloat,
     TyBool,
@@ -397,6 +399,9 @@ impl<'c> Lexer<'c> {
             "raise" => Tok::Raise,
             "try" => Tok::Try,
             "except" => Tok::Except,
+            // deterministic release (unreleased, language-gaps C6). A real
+            // keyword: no source in the tree uses `with` as a name.
+            "with" => Tok::With,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,

@@ -873,6 +873,50 @@ impl<'a> Tc<'a> {
                 r?;
                 Ok(())
             }
+            Stmt::With { expr, name, body, pos } => {
+                // `with <resource> as <name>: <body>` (unreleased, language-gaps
+                // C6). The resource must be a struct whose type declares a
+                // `close` method taking the value by value:
+                // `def File.close(self: File)`. The release is emitted by
+                // codegen on every exit path (normal end, return, raise,
+                // break/continue); the checker's job is to prove such a
+                // method exists and to bind the fresh local `name`.
+                let t = self.check_expr(expr, scopes)?;
+                let Type::Struct(s) = &t else {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "a `with` resource must be a struct type with a `close` method, found {t}"
+                    )));
+                };
+                let mname = format!("{s}.close");
+                let sig = match self.sigs.get(&mname).cloned() {
+                    Some(sig) => sig,
+                    None => {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "type {t} has no `close` method: declare `def {s}.close(self: {s})` to use it with `with`"
+                        )))
+                    }
+                };
+                if sig.params.len() != 1 || sig.params[0] != t {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "`with` calls `{mname}` as the release: it must take exactly one parameter of type {t} (a `ref` receiver cannot be spelled at this call)"
+                    )));
+                }
+                if scopes.contains_key(name) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "the `with` binding '{name}' is already declared: a `with` target must be a fresh name"
+                    )));
+                }
+                scopes.insert(name.clone(), t);
+                self.local_decls.push((name.clone(), pos.line, pos.col));
+                // a reference bound inside the body does not survive the `with`
+                // (a raise or a loop exit may skip the rest of the body): the
+                // same conservative rule a loop body follows
+                let bound_before = self.ref_bound.clone();
+                let r = self.check_block(body, f, scopes, loop_depth, try_depth);
+                self.ref_bound = bound_before;
+                r?;
+                Ok(())
+            }
             Stmt::Pass => Ok(()),
             Stmt::ExprStmt { expr } => {
                 self.check_expr(expr, scopes)?;
@@ -1420,6 +1464,33 @@ impl<'a> Tc<'a> {
                 }
                 Ok(Type::Struct(name.clone()))
             }
+            // `p.norm(args)` — a METHOD CALL (unreleased, language-gaps C4).
+            // A method is a top-level function declared `def Point.norm(
+            // self: Point, ...)`; the receiver's struct type picks the
+            // function `Point.norm`. The receiver is an ORDINARY value
+            // argument (value semantics stay the default): `self` is the
+            // first parameter, passed by value, and a method that must write
+            // to the caller's object returns the new value or works on a heap
+            // handle — the same rules as every other function. A `ref`
+            // receiver is refused by name (see the `ref` check in pass 1):
+            // `f(ref x)` spells the word at the call, and `p.m()` does not.
+            Expr::MethodCall { recv, name, args, pos, .. } => {
+                let rt = self.check_expr(recv, scopes)?;
+                let mname = match &rt {
+                    Type::Struct(s) => format!("{s}.{name}"),
+                    other => {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "cannot call method '{name}' on a value of type {other}: methods are declared on a struct type (`def Type.{name}(self: Type, ...)`)"
+                        )))
+                    }
+                };
+                let ret = self.check_method_call(&mname, &rt, name, recv, args, pos, scopes)?;
+                // the emitter needs the resolved flat name (the receiver's
+                // type may not be spelled in the call itself) — the same
+                // address-keyed table generic calls use
+                self.call_map.insert(expr as *const Expr as usize, mname);
+                Ok(ret)
+            }
             Expr::Call { name, args, pos, .. } => {
                 // builtins first (they are not in the function table)
                 // assert / exit / command-line arguments (v0.42.0)
@@ -1857,8 +1928,32 @@ impl<'a> Tc<'a> {
                 }
                 Ok(self.sigs[name].ret.clone())
             }
-            Expr::Unary { op, expr, pos } => {
-                let t = self.check_expr(expr, scopes)?;
+            Expr::Unary { op, expr: inner, pos } => {
+                let t = self.check_expr(inner, scopes)?;
+                // `-p` / `~p` / `not p` on a struct (unreleased, language-gaps
+                // C5): an operator method `def Point.op_neg(self: Point) ->
+                // Point` makes the operator mean that function. With no
+                // method the builtin error below fires unchanged.
+                if let Type::Struct(s) = &t {
+                    if let Some(proto) = op.overload_method() {
+                        let mname = format!("{s}.{proto}");
+                        if let Some(sig) = self.sigs.get(&mname).cloned() {
+                            if sig.params.len() != 1 || sig.params[0] != t {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' must take exactly one parameter of type {t} (the value the operator applies to)"
+                                )));
+                            }
+                            if matches!(op, UnOp::Not) && sig.ret != Type::Bool {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' for `not` must return bool, found {}",
+                                    sig.ret
+                                )));
+                            }
+                            self.call_map.insert(expr as *const Expr as usize, mname);
+                            return Ok(sig.ret);
+                        }
+                    }
+                }
                 match (op, t) {
                     (UnOp::Not, Type::Bool) => Ok(Type::Bool),
                     (UnOp::Not, other) => Err(self.err(pos.line, pos.col, format!("'!' requires bool, found {other}"))),
@@ -1885,6 +1980,48 @@ impl<'a> Tc<'a> {
                     }
                 }
                 use BinOp::*;
+                // Operator overloading (unreleased, language-gaps C5): a
+                // STRUCT left operand opts an operator in by declaring the
+                // protocol method `def T.op_<name>(self: T, other: <the right
+                // operand type>) -> R`. The LEFT operand's type is the only
+                // one consulted (no reflected `__radd__`: `1 + p` stays a
+                // named error). Builtin types never overload: `1 + 2.0` is
+                // still a type error, because a builtin type has no methods
+                // and an implicit conversion is exactly the determinism the
+                // language refuses. `is` / `is not` / `in` / `not in` / `and`
+                // / `or` are never overloadable.
+                if let Some(proto) = op.overload_method() {
+                    if let Type::Struct(s) = &lt {
+                        let mname = format!("{s}.{proto}");
+                        if let Some(sig) = self.sigs.get(&mname).cloned() {
+                            if sig.params.len() != 2 {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' must take two parameters (self and the other operand)"
+                                )));
+                            }
+                            if sig.params[0] != lt {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' must take its receiver type {lt} first, found {}",
+                                    sig.params[0]
+                                )));
+                            }
+                            if !assignable(&sig.params[1], &rt) {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "'{}' on {lt} calls '{mname}', which expects a {} as its right operand, found {rt}",
+                                    op_str(*op), sig.params[1]
+                                )));
+                            }
+                            if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) && sig.ret != Type::Bool {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' for '{}' must return bool, found {}",
+                                    op_str(*op), sig.ret
+                                )));
+                            }
+                            self.call_map.insert(expr as *const Expr as usize, mname);
+                            return Ok(sig.ret);
+                        }
+                    }
+                }
                 match op {
                     // `is` / `is not` exist for the nullable test (v0.40.0):
                     // one side must be the `None` literal. Anything else is a
@@ -2176,6 +2313,69 @@ impl<'a> Tc<'a> {
                 )));
         }
         Ok(tt)
+    }
+
+    /// `p.name(args)` — resolve the method `Type.name` on the receiver's
+    /// struct type (unreleased, language-gaps C4). The method's FIRST
+    /// parameter is the receiver (conventionally `self`), so argument i of
+    /// the call checks against parameter i+1. A `ref` receiver is refused by
+    /// name: the `ref` spelling belongs at a call site, and `p.m()` has no
+    /// place to say it; `Point.m(ref p)` is the verifiable spelling.
+    ///
+    /// Generic methods are not supported: a method name is `<Type>.<name>`
+    /// in the flat table, and the monomorphizer keys instances by a plain
+    /// base name. Declare a free generic function instead.
+    #[allow(clippy::too_many_arguments)]
+    fn check_method_call(
+        &mut self,
+        mname: &str,
+        rt: &Type,
+        name: &str,
+        recv: &Expr,
+        args: &[Arg],
+        pos: &Pos,
+        scopes: &mut Scopes,
+    ) -> Result<Type, Diag> {
+        if self.generics.contains_key(mname) {
+            return Err(self.err(pos.line, pos.col, format!(
+                "generic method '{mname}' is not supported: declare a free generic function and call it as a function"
+            )));
+        }
+        let sig = match self.sigs.get(mname).cloned() {
+            Some(s) => s,
+            None => {
+                return Err(self.err(pos.line, pos.col, format!(
+                    "type {rt} has no method '{name}' (declare it as `def {rt}.{name}(self: {rt}, ...)`)"
+                )))
+            }
+        };
+        if let Some(Type::Ref(inner)) = sig.params.first() {
+            return Err(self.err(pos.line, pos.col, format!(
+                "method '{name}' of {rt} takes its receiver by reference (`self: ref {inner}`): a `ref` call must spell `ref` at the call site, and `p.{name}()` does not — declare `def {rt}.{name}(self: {rt})` or call the function by name"
+            )));
+        }
+        // the receiver is argument 0, the explicit args are 1..
+        let total = 1 + args.len();
+        if total < sig.required || total > sig.params.len() {
+            return Err(self.err(pos.line, pos.col, format!(
+                "method '{name}' of {rt} expects {} argument(s), found {}",
+                if sig.required == sig.params.len() {
+                    format!("{}", sig.params.len().saturating_sub(1))
+                } else {
+                    format!("{} to {}", sig.required.saturating_sub(1), sig.params.len().saturating_sub(1))
+                },
+                args.len()
+            )));
+        }
+        if args.iter().any(|a| a.name.is_some()) {
+            return Err(self.err(pos.line, pos.col, format!("method '{name}' takes positional arguments only")));
+        }
+        self.check_arg_against(recv, &sig.params[0].clone(), 0, mname, scopes)?;
+        for (i, a) in args.iter().enumerate() {
+            let want = sig.params[i + 1].clone();
+            self.check_arg_against(&a.value, &want, i + 1, mname, scopes)?;
+        }
+        Ok(sig.ret)
     }
 
     /// unify arguments against the generic declaration, create/reuse the
@@ -2543,6 +2743,10 @@ fn first_var_naming(e: &Expr, is_forbidden: &dyn Fn(&str) -> bool) -> Option<Str
         Expr::SetLit { elems, .. } => elems.iter().find_map(|e| first_var_naming(e, is_forbidden)),
         Expr::StructLit { fields, .. } => fields.iter().find_map(|(_, v)| first_var_naming(v, is_forbidden)),
         Expr::Call { args, .. } => args.iter().find_map(|a| first_var_naming(&a.value, is_forbidden)),
+        // `p.norm(x)`: the receiver and the explicit arguments; the method
+        // name is a type member, never a variable
+        Expr::MethodCall { recv, args, .. } => first_var_naming(recv, is_forbidden)
+            .or_else(|| args.iter().find_map(|a| first_var_naming(&a.value, is_forbidden))),
         Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::SizeOf { .. } => None,
     }
 }
@@ -2595,6 +2799,10 @@ fn subst_stmt_types(stmt: &mut Stmt, subst_t: &HashMap<String, Type>, n: Option<
         }
         Stmt::ExprStmt { expr } => {
             subst_expr(expr, subst_t, n, len_param)
+        }
+        Stmt::With { expr, body, .. } => {
+            subst_expr(expr, subst_t, n, len_param)?;
+            subst_block_types(body, subst_t, n, len_param)
         }
         _ => Ok(()),
     }
@@ -2663,6 +2871,12 @@ fn subst_expr(e: &mut Expr, subst_t: &HashMap<String, Type>, n: Option<usize>, l
             }
         }
         Expr::Call { args, .. } => {
+            for a in args {
+                subst_expr(&mut a.value, subst_t, n, len_param)?;
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            subst_expr(recv, subst_t, n, len_param)?;
             for a in args {
                 subst_expr(&mut a.value, subst_t, n, len_param)?;
             }
@@ -3044,6 +3258,9 @@ fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
         // a `try` and whose `else` bound `r = ref x` was followed by an
         // accepted write through an unbound reference.
         Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_returns_all(handler),
+        // a `with` body always runs, and its release runs before the `with`
+        // completes; so the `with` leaves exactly when its body does
+        Stmt::With { body, .. } => block_returns_all(body),
         _ => false,
     }
 }
@@ -3075,11 +3292,12 @@ fn stmt_ends_in_exit(stmt: &Stmt) -> bool {
                 && else_block.as_ref().map(|e| block_ends_in_exit(e)).unwrap_or(false)
         }
         Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_ends_in_exit(handler),
+        Stmt::With { body, .. } => block_ends_in_exit(body),
         _ => false,
     }
 }
 
-fn stmt_pos(s: &Stmt) -> Pos {
+pub(crate) fn stmt_pos(s: &Stmt) -> Pos {
     match s {
         Stmt::Let { pos, .. }
         | Stmt::Assign { pos, .. }
@@ -3091,6 +3309,7 @@ fn stmt_pos(s: &Stmt) -> Pos {
         | Stmt::Continue { pos }
         | Stmt::Raise { pos, .. }
         | Stmt::Try { pos, .. }
+        | Stmt::With { pos, .. }
         | Stmt::Return { pos, .. } => *pos,
         Stmt::Pass => Pos { line: 0, col: 0, file: u32::MAX },
         Stmt::ExprStmt { expr } => expr.pos(),

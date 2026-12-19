@@ -5,6 +5,47 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Language-gaps batch 4: struct methods (C4), operator overloading (C5), `with` (C6)
+
+- **Methods on struct types (C4, method half)**: a method is an ordinary
+  top-level `def Type.name(self: Type, ...)` whose name is dotted; a call
+  `p.name(args)` resolves through the receiver's static struct type. The
+  receiver is an ordinary value parameter (value semantics stay the default);
+  a `self: ref Type` method is refused by name (the `ref` word belongs at a
+  call site); generic methods are refused by name. The receiver may be any
+  expression (`p.scaled(10).norm2()`). The checker records the resolved flat
+  name on the call node (the same address-keyed table generic instances use);
+  codegen emits an ordinary call. Classes, inheritance and traits remain out
+  of scope — the language has no class system.
+- **Operator overloading (C5)**: a struct `T` opts an operator in by
+  declaring the protocol method `def T.op_<name>(self: T, other: ...) -> R`
+  — `op_add op_sub op_mul op_div op_mod op_pow op_shl op_shr op_and op_or
+  op_xor`; comparisons `op_eq op_ne op_lt op_le op_gt op_ge` (must return
+  `bool`); unary `op_neg op_invert op_not` (`op_not` must return `bool`).
+  Only a STRUCT LEFT operand triggers (`1 + p` is a named error — no
+  reflected method); builtin types never overload (`1 + 2.0` stays a type
+  error); `is` / `in` / `and` / `or` are never overloadable. A `#op_<name>`
+  wildcard keeps a raising implementation in the exception fixpoint.
+- **`with` statements (C6)**: `with <resource> as <name>: <body>` requires a
+  struct type with `def T.close(self: T)` and calls it on EVERY exit path,
+  innermost-first: normal completion, `return` (result evaluated first),
+  `raise`, the pending-error propagation checks, `break` / `continue`, and a
+  raise inside a `try` body (released before the handler). A raise from the
+  resource expression itself propagates without running the body or the
+  release. The acquired value is captured in a hidden slot so re-assigning
+  `name` in the body does not change what is closed. The `with` body's
+  exit verdict feeds all-paths-return / unreachable statements.
+- All three are Rust-compiler-only: the stage-2 parser refuses dotted `def`
+  names, `p.name(...)` calls and statements beginning with `with` **by
+  name** (`tests/selfhost_cli.rs` pins the refusals and that Rust accepts the
+  same sources). A program using none of them emits byte-identical C.
+- Docs: spec gains three sections (Methods, Operator overloading, `with`
+  statements); language-gaps C4 (method half) / C5 / C6 marked landed with
+  their priority-table rows updated; AGENTS.md card; this entry. Tests:
+  `struct_methods_resolve_by_receiver_type`,
+  `method_rules_are_named_type_errors`, `operator_overload_protocol_methods`,
+  `with_statement_releases_deterministically` (tests/pipeline.rs).
+
 ### Language-gaps batch 3: `set[T]` literals, type and operations (E7)
 
 - **A new builtin type `set[T]`** over `int` / `float` / `bool` / `string`

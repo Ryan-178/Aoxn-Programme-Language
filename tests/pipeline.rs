@@ -7179,3 +7179,219 @@ fn set_rules_are_named_type_errors() {
     assert!(one.contains("ax_set_new_i"), "{one}");
     assert!(one.contains("ax_set_add_i"), "{one}");
 }
+
+// ---- struct methods, operator overloading and `with` (C4 / C5 / C6) ----
+
+/// Methods are top-level `def Type.name(self: Type, ...)` declarations; the
+/// receiver's struct type picks the function. The receiver is an ordinary
+/// value parameter (value semantics stay the default).
+#[test]
+fn struct_methods_resolve_by_receiver_type() {
+    let out = build_and_run(
+        r#"
+        struct Point:
+            x: int
+            y: int
+
+        def Point.norm2(self: Point) -> int:
+            return self.x * self.x + self.y * self.y
+
+        def Point.scaled(self: Point, k: int) -> Point:
+            return Point(x=self.x * k, y=self.y * k)
+
+        def Point.plus(self: Point, other: Point) -> Point:
+            return Point(x=self.x + other.x, y=self.y + other.y)
+
+        def main() -> int:
+            p = Point(x=3, y=4)
+            print(p.norm2())
+            q = p.scaled(2)
+            print(q.x, q.y)
+            r = q.plus(p)
+            print(r.x, r.y)
+            # a receiver that is an arbitrary expression
+            print(p.scaled(10).norm2())
+            return 0
+        "#,
+    );
+    assert_eq!(out, "25\n6 8\n9 12\n2500\n");
+}
+
+#[test]
+fn method_rules_are_named_type_errors() {
+    let cases = [
+        (
+            "struct P:\n    x: int\n\ndef main() -> int:\n    p = P(x=1)\n    p.nope()\n    return 0\n",
+            "type P has no method 'nope'",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef P.bump(self: ref P):\n    self.x = self.x + 1\n\ndef main() -> int:\n    p = P(x=1)\n    p.bump()\n    return 0\n",
+            "takes its receiver by reference",
+        ),
+        (
+            "def main() -> int:\n    x = 5\n    x.foo()\n    return 0\n",
+            "cannot call method 'foo' on a value of type int",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef P.get(self: P) -> int:\n    return self.x\n\ndef ok() -> int:\n    return 1\n\ndef main() -> int:\n    p = P(x=1)\n    print(p.get(2))\n    return 0\n",
+            "expects 0 argument(s), found 1",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+/// Operator overloading via the protocol methods `def T.op_add(self: T,
+/// other: ...) -> ...`. The LEFT operand's struct type picks the method;
+/// builtin types never overload, and `is` / `in` / `and` / `or` are never
+/// overloadable.
+#[test]
+fn operator_overload_protocol_methods() {
+    let out = build_and_run(
+        r#"
+        struct Vec2:
+            x: int
+            y: int
+
+        def Vec2.op_add(self: Vec2, other: Vec2) -> Vec2:
+            return Vec2(x=self.x + other.x, y=self.y + other.y)
+
+        def Vec2.op_sub(self: Vec2, other: Vec2) -> Vec2:
+            return Vec2(x=self.x - other.x, y=self.y - other.y)
+
+        def Vec2.op_mul(self: Vec2, k: int) -> Vec2:
+            return Vec2(x=self.x * k, y=self.y * k)
+
+        def Vec2.op_eq(self: Vec2, other: Vec2) -> bool:
+            return self.x == other.x and self.y == other.y
+
+        def Vec2.op_lt(self: Vec2, other: Vec2) -> bool:
+            return self.x * self.x + self.y * self.y < other.x * other.x + other.y * other.y
+
+        def Vec2.op_neg(self: Vec2) -> Vec2:
+            return Vec2(x=0 - self.x, y=0 - self.y)
+
+        def main() -> int:
+            a = Vec2(x=1, y=2)
+            b = Vec2(x=3, y=4)
+            c = a + b
+            print(c.x, c.y)
+            d = b - a
+            print(d.x, d.y)
+            e = a * 3
+            print(e.x, e.y)
+            print(a == Vec2(x=1, y=2))
+            print(a == b)
+            print(a < b)
+            f = -a
+            print(f.x, f.y)
+            return 0
+        "#,
+    );
+    assert_eq!(out, "4 6\n2 2\n3 6\ntrue\nfalse\ntrue\n-1 -2\n");
+
+    // no structural default: a struct without the protocol method still gets
+    // the builtin error, unchanged
+    let msg = expect_compile_error(
+        "struct P:\n    x: int\n\ndef main() -> int:\n    a = P(x=1)\n    b = P(x=2)\n    if a == b:\n        return 1\n    return 0\n",
+    );
+    assert!(msg.contains("cannot compare compound type"), "{msg}");
+    // an int + float is still a type error: builtin types never overload
+    let msg = expect_compile_error("def main() -> int:\n    x = 1 + 2.0\n    return 0\n");
+    assert!(msg.contains("'+' requires two int or two float operands"), "{msg}");
+    // an operator method that returns a non-bool for an ordering operator
+    let msg = expect_compile_error(
+        "struct P:\n    x: int\n\ndef P.op_eq(self: P, other: P) -> int:\n    return 1\n\ndef main() -> int:\n    a = P(x=1)\n    b = P(x=2)\n    print(a == b)\n    return 0\n",
+    );
+    assert!(msg.contains("for '==' must return bool"), "{msg}");
+}
+
+/// `with <resource> as <name>:` (C6): `def Type.close(self: Type)` is
+/// emitted at every exit — normal completion, return, raise, break — in
+/// innermost-first order, and a raise in the body still propagates after the
+/// release runs.
+#[test]
+fn with_statement_releases_deterministically() {
+    let out = build_and_run(
+        r#"
+        struct Res:
+            id: int
+
+        def Res.close(self: Res):
+            print("close", self.id)
+
+        def work(r: Res) -> int:
+            with r as h:
+                print("in", h.id)
+            return 7
+
+        def early(r: Res) -> int:
+            with r as h:
+                print("early", h.id)
+                return 5
+
+        def nested() -> int:
+            with Res(id=1) as a:
+                with Res(id=2) as b:
+                    print("nested", a.id, b.id)
+            return 0
+
+        def loop_break() -> int:
+            i = 0
+            while i < 3:
+                with Res(id=100 + i) as h:
+                    if i == 1:
+                        break
+                    print("body", h.id)
+                i = i + 1
+            return 0
+
+        def main() -> int:
+            r = Res(id=10)
+            print("work ret", work(r))
+            print("early ret", early(r))
+            print("nested ret", nested())
+            loop_break()
+            try:
+                with Res(id=50) as h:
+                    print("try", h.id)
+                    raise "oops"
+            except as e:
+                print("caught", e)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "in 10\nclose 10\nwork ret 7\nearly 10\nclose 10\nearly ret 5\nnested 1 2\nclose 2\nclose 1\nnested ret 0\nbody 100\nclose 100\nclose 101\ntry 50\nclose 50\ncaught oops\n"
+    );
+
+    let cases = [
+        (
+            "def main() -> int:\n    with 5 as x:\n        print(x)\n    return 0\n",
+            "a `with` resource must be a struct type with a `close` method",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef main() -> int:\n    with P(x=1) as h:\n        print(h.x)\n    return 0\n",
+            "has no `close` method",
+        ),
+        (
+            "struct R:\n    x: int\n\ndef R.close(self: R):\n    print(self.x)\n\ndef main() -> int:\n    with R(x=1) as h:\n        h = R(x=2)\n    return 0\n",
+            "",
+        ),
+    ];
+    for (src, needle) in cases {
+        if needle.is_empty() {
+            // a `with` binding is a normal local: re-assignment of the same
+            // type compiles (the release reads the variable at the end)
+            let s = dedent(src);
+            let c = aoxn::compile_to_c(&s, true).unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(c.contains("R_close"), "{c}");
+            continue;
+        }
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
