@@ -32,7 +32,7 @@
 | **C5** ~~没有运算符重载~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | | `a + b` 的形状语法、BigInt |
 | **C6** ~~没有 `with`~~ —— **unreleased 已落地**（`with <res> as <name>:` + `def T.close(self: T)`，每条出口都 release） | | 确定性资源释放 |
 | **D1** ~~argv 缺失~~ **v0.42.0 已闭合** | `argc()` / `arg(i)`，`main` 签名校验 | sys、argparse、CLI（pytest 还差一个运行器，见 stdlib-todo §0.7） |
-| **D2** 没有线程/同步原语 | 见 §3，线程本身可行 | 线程池、锁、条件变量 |
+| **D2** ~~没有线程/同步原语~~ —— **unreleased 已闭合**（`stdlib/threading` + `stdlib/futures`：`thread_spawn/join`、mutex、`fut_parallel`） | 见 §3，线程本身可行 | 线程池、锁、条件变量 |
 | **D3** ~~浮点与整数除零都是 UB，无检查~~ —— **unreleased 已闭合**（`ax_idiv`/`ax_imod` 除零 raise、`ax_fdiv` IEEE、`-fwrapv` 溢出回绕） | ~~原生崩溃~~ | 所有数值库 |
 | **D4** ~~没有 `inf`/`nan` 字面量，位运算 int-only~~ —— **unreleased 已闭合**（`inf`/`nan` 字面量 + `to_bits`/`from_bits` IEEE 位重解释） | 戳不进 float 的 IEEE 位 | 所有数值库 |
 | **D5** ~~float 只能 `%f` 6 位小数~~ **unreleased 已闭合** | f-string 格式说明符 `{x:.2f}` / `{x:g}` / `{n:08x}` / `{n:b}`，selfhost 同步 | 科学计数法、刻度标签已可用 |
@@ -544,13 +544,20 @@ def main():
 **解锁**　`sys.argv`（§2 #24）、`argparse`（#25）、CLI 工具。`pytest`
 的用例发现还需要一个语言内测试运行器（见下文新增的 G 节）。
 
-### D2 没有线程与同步原语
+### D2 没有线程与同步原语 —— **unreleased 已闭合（`stdlib/threading` + `stdlib/futures`）**
 
-**缺什么**　语言层没有 thread / mutex / condition / atomic。
-**但这一点被普遍误解了**——见 §3。
+**unreleased 的实现**　语言层本身（线程、mutex、原子）不新增关键字或类型构造
+以外的东西；线程能力以标准库形式落地：`stdlib/threading.ax` 提供
+`thread_spawn(f: fn(int) -> int, arg)` / `thread_join`（结果经写回，`Thread.result`）、
+`mutex_new/lock/unlock/free`、`thread_sleep_ms`；`stdlib/futures.ax` 提供
+`fut_submit/fut_wait/fut_result` 与 `fut_parallel(f, args: Vec) -> FutResults`
+（最多 `FUT_MAX_THREADS()` 个工作线程，溢出内联执行）。跨平台：Windows 走
+`CreateThread` 系列，Linux 走 `pthread` 系列（extern 声明在各自分支）。测试：
+`tests/threading.rs`（`threading_and_futures`，spawn/join 返回值、互斥、并行结果）。
 
-**代价**：需要 Win32 extern（`CreateThread`、`CreateMutex`、
-`WaitForSingleObject`、`SRWLock`、`Interlocked*`）。
+**原缺口记录（历史）**　语言层没有 thread / mutex / condition / atomic；
+需要 Win32 extern（`CreateThread`、`CreateMutex`、`WaitForSingleObject`、
+`SRWLock`、`Interlocked*`）。
 
 ### D3 除零与溢出都是未定义行为 —— **unreleased 已闭合（除零检查 + `-fwrapv`）**
 
