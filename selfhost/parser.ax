@@ -470,6 +470,12 @@ def parse_program(p: PState) -> PState:
             p = parse_fn(p, 1)
         elif k == TK_STRUCT():
             p = parse_struct(p)
+        elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "enum":
+            # `enum` / `match` / `case` are not keywords in the stage-2 lexer
+            # (unreleased, language-gaps B1): the Rust lexer makes them
+            # keywords. Refuse BY NAME so stage 2 cannot read `enum E:` as an
+            # expression statement about a variable called `enum`.
+            return perr(p, "`enum` declarations are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         else:
             p = perr(p, "expected 'import', 'def' or 'struct' at top level")
             break
@@ -905,6 +911,10 @@ def parse_ty(p: PState) -> PState:
         base = p.res_node
     elif k == TK_IDENT():
         name = tk_sval(p.st, p.idx)
+        # `Any` (unreleased, language-gaps B1) is Rust-compiler-only: the
+        # stage-2 type checker has no runtime-tagged box. Refuse BY NAME.
+        if name == "Any":
+            return perr(p, "the `Any` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         p = pbump(p)
         p = new_node(p, N_TYSTRUCT(), name, 0)
         base = p.res_node
@@ -1103,6 +1113,11 @@ def parse_stmt(p: PState) -> PState:
             # never reads `with e as h:` as an expression statement about a
             # variable called `with`.
             return perr(p, "`with` statements are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        if tk_sval(p.st, p.idx) == "match":
+            # `match` (unreleased, language-gaps B1): the Rust lexer makes it a
+            # keyword; stage 2 refuses BY NAME so `match x:` is never read as
+            # `match` times `x`.
+            return perr(p, "`match` statements are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         if pk2(p) == TK_COLON():
             # annotated binding: x: t = e
             name = tk_sval(p.st, p.idx)

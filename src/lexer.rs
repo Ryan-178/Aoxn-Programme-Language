@@ -39,6 +39,12 @@ pub enum Tok {
     Except,
     /// `with ... as ...:` — deterministic release (unreleased, C6)
     With,
+    /// `enum Name:` — tagged union declaration (unreleased, B1)
+    Enum,
+    /// `match <expr>:` — exhaustive variant dispatch (unreleased, B1)
+    Match,
+    /// `case Variant(a, b):` — one arm of a `match` (unreleased, B1)
+    Case,
     TyInt,
     TyFloat,
     TyBool,
@@ -402,6 +408,11 @@ impl<'c> Lexer<'c> {
             // deterministic release (unreleased, language-gaps C6). A real
             // keyword: no source in the tree uses `with` as a name.
             "with" => Tok::With,
+            // tagged unions (unreleased, language-gaps B1). Real keywords:
+            // no source in the tree uses `enum`, `match` or `case` as a name.
+            "enum" => Tok::Enum,
+            "match" => Tok::Match,
+            "case" => Tok::Case,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,

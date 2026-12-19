@@ -82,6 +82,7 @@ impl Parser {
     fn parse_program(&mut self) -> Result<Program, Diag> {
         let mut imports = Vec::new();
         let mut structs = Vec::new();
+        let mut enums = Vec::new();
         let mut funcs = Vec::new();
         while *self.peek() == Tok::Newline {
             self.bump();
@@ -120,12 +121,18 @@ impl Parser {
                         self.bump();
                     }
                 }
+                Tok::Enum => {
+                    enums.push(self.enum_decl()?);
+                    while *self.peek() == Tok::Newline {
+                        self.bump();
+                    }
+                }
                 // the `from` spelling keeps the original wording so the pinned
                 // substring stays put
                 _ => return Err(self.perr(self.pos().line, self.pos().col, "expected 'import', 'def' or 'struct' at top level (a module import may also start with `from`)")),
             }
         }
-        Ok(Program { imports, structs, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
+        Ok(Program { imports, structs, enums, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
     }
 
     /// A module path: either a quoted specifier (`"stdlib/net/json"`,
@@ -395,6 +402,81 @@ impl Parser {
         Ok(StructDecl { name, fields, pos })
     }
 
+    /// `enum Shape:` — a tagged union (unreleased, language-gaps B1). Each
+    /// indented line declares one variant:
+    ///
+    /// ```Aoxn
+    /// enum Shape:
+    ///     Circle(r: float)
+    ///     Rect(w: float, h: float)
+    ///     Empty
+    /// ```
+    ///
+    /// Variant fields are positional at construction (`Shape.Circle(1.5)`) and
+    /// at a `match` arm's destructuring; the field NAMES are documentation and
+    /// appear in diagnostics. A variant with no fields is spelled bare.
+    fn enum_decl(&mut self) -> Result<EnumDecl, Diag> {
+        let pos = self.pos();
+        self.eat(&Tok::Enum)?;
+        let name = match self.bump() {
+            Tok::Ident(n) => n,
+            _ => return Err(self.unexpected(&Tok::Ident("name".into()))),
+        };
+        self.eat(&Tok::Colon)?;
+        self.eat(&Tok::Newline)?;
+        self.eat(&Tok::Indent)?;
+        let mut variants: Vec<EnumVariant> = Vec::new();
+        while *self.peek() != Tok::Dedent {
+            if *self.peek() == Tok::Eof {
+                return Err(self.perr(self.pos().line, self.pos().col, "unexpected end of file inside enum body"));
+            }
+            let vpos = self.pos();
+            let vname = match self.bump() {
+                Tok::Ident(n) => n,
+                _ => return Err(self.unexpected(&Tok::Ident("variant name".into()))),
+            };
+            let mut fields = Vec::new();
+            if *self.peek() == Tok::LParen {
+                self.bump();
+                if *self.peek() != Tok::RParen {
+                    loop {
+                        let fpos = self.pos();
+                        let fname = match self.bump() {
+                            Tok::Ident(n) => n,
+                            _ => return Err(self.unexpected(&Tok::Ident("field name".into()))),
+                        };
+                        self.eat(&Tok::Colon)?;
+                        let ty = self.ty()?;
+                        if ty == Type::Void {
+                            return Err(self.perr(fpos.line, fpos.col, "a variant field cannot have type void"));
+                        }
+                        fields.push(Param { name: fname, ty, pos: fpos, default: None });
+                        match self.peek() {
+                            Tok::Comma => {
+                                self.bump();
+                                if *self.peek() == Tok::RParen {
+                                    break;
+                                }
+                            }
+                            Tok::RParen => break,
+                            _ => return Err(self.unexpected(&Tok::RParen)),
+                        }
+                    }
+                }
+                self.eat(&Tok::RParen)?;
+            }
+            variants.push(EnumVariant { name: vname, fields, pos: vpos });
+            if *self.peek() == Tok::Newline {
+                self.bump();
+            }
+        }
+        self.bump(); // Dedent
+        if variants.is_empty() {
+            return Err(self.perr(pos.line, pos.col, "an enum needs at least one variant"));
+        }
+        Ok(EnumDecl { name, variants, pos })
+    }
+
     fn fn_decl(&mut self, is_extern: bool) -> Result<FnDecl, Diag> {
         let pos = self.pos();
         if is_extern {
@@ -648,6 +730,12 @@ impl Parser {
             Tok::TyVoid => Type::Void,
             Tok::None => Type::None,
             Tok::Ident(n) => {
+                    // `Any` — the runtime-tagged box (unreleased, B1). A
+                    // capitalised builtin name: `Any` alone (not followed by a
+                    // dot) is the type; `Any.x` stays a dotted struct path.
+                    if n == "Any" && !matches!(self.peek(), Tok::Dot) {
+                        return Ok(Type::Any);
+                    }
                     // `m.Point` — a struct reached through a module (v0.43.0).
                     // The dotted spelling is kept whole here; the loader maps
                     // it to whatever flat name it resolves to.
@@ -810,6 +898,71 @@ impl Parser {
             Tok::Pass => {
                 self.bump();
                 Ok(Stmt::Pass)
+            }
+            Tok::Match => {
+                // `match <expr>:` with `case Variant(a, b):` arms (unreleased,
+                // language-gaps B1). Every arm's pattern is the variant name as
+                // written (`Circle` or a qualified `Shape.Circle`); the checker
+                // resolves it against the scrutinee's enum type. An arm's
+                // bindings are positional (`Shape.Circle(r)` binds `r` to the
+                // variant's single field) and must be fresh local names.
+                self.bump();
+                let scrutinee = self.expr()?;
+                self.eat(&Tok::Colon)?;
+                self.eat(&Tok::Newline)?;
+                self.eat(&Tok::Indent)?;
+                let mut arms: Vec<MatchArm> = Vec::new();
+                while *self.peek() != Tok::Dedent {
+                    if *self.peek() == Tok::Eof {
+                        return Err(self.perr(self.pos().line, self.pos().col, "unexpected end of file inside match"));
+                    }
+                    let apos = self.pos();
+                    self.eat(&Tok::Case)?;
+                    let mut variant = match self.bump() {
+                        Tok::Ident(n) => n,
+                        _ => return Err(self.unexpected(&Tok::Ident("variant name".into()))),
+                    };
+                    while *self.peek() == Tok::Dot {
+                        self.bump();
+                        match self.bump() {
+                            Tok::Ident(part) => {
+                                variant.push('.');
+                                variant.push_str(&part);
+                            }
+                            _ => return Err(self.unexpected(&Tok::Ident("variant name".into()))),
+                        }
+                    }
+                    let mut bindings = Vec::new();
+                    if *self.peek() == Tok::LParen {
+                        self.bump();
+                        if *self.peek() != Tok::RParen {
+                            loop {
+                                match self.bump() {
+                                    Tok::Ident(b) => bindings.push(b),
+                                    _ => return Err(self.unexpected(&Tok::Ident("binding name".into()))),
+                                }
+                                match self.peek() {
+                                    Tok::Comma => {
+                                        self.bump();
+                                        if *self.peek() == Tok::RParen {
+                                            break;
+                                        }
+                                    }
+                                    Tok::RParen => break,
+                                    _ => return Err(self.unexpected(&Tok::RParen)),
+                                }
+                            }
+                        }
+                        self.eat(&Tok::RParen)?;
+                    }
+                    let body = self.block()?;
+                    arms.push(MatchArm { variant, bindings, body, pos: apos });
+                }
+                self.bump(); // Dedent
+                if arms.is_empty() {
+                    return Err(self.perr(pos.line, pos.col, "a match needs at least one `case` arm"));
+                }
+                Ok(Stmt::Match { scrutinee, arms, pos })
             }
             Tok::With => {
                 // `with <expr> as <name>: <block>` (unreleased, language-gaps

@@ -689,6 +689,52 @@ def main() -> int:
   raise from the resource expression itself propagates without running the
   body or the release. The acquired value is captured in a hidden slot, so
   re-assigning `name` in the body does not change what is closed.
+- **Enums + `match` + `Any` (B1)**: see the next block.
+
+### Enums (tagged unions) and `Any` (unreleased, language-gaps B1)
+
+```Aoxn
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Point
+
+def area(s: Shape) -> float:
+    match s:
+        case Shape.Circle(r):       # bare `Circle(r)` works too
+            return 3.0 * r * r
+        case Shape.Rect(w, h):
+            return w * h
+        case Shape.Point:
+            return 0.0
+
+enum Tree:
+    Leaf(v: int)
+    Node(l: Tree, r: Tree)          # recursive: the value is a HANDLE
+
+a: Any = any_wrap(42)               # or 3.5 / True / "hi"
+print(any_tag(a), any_int(a))       # int 42
+```
+
+- **`enum Name:`** — indented `Variant(field: T, ...)` lines, or a bare
+  `Variant` for zero fields. At least one variant; variant names unique;
+  field names unique within a variant; an enum name shares the type-name
+  space with structs. Construct `Shape.Circle(1.5)` (POSITIONAL args, in
+  declaration order); zero-field `Shape.Point()`. A value is a heap handle.
+- **`match <scrutinee>:`** — scrutinee must be an enum; `case Variant(b, ...):`
+  arms bind exactly the variant's field count as fresh local names
+  (positional). Each variant matched at most once and EVERY variant must be
+  covered (no default arm, no fallthrough); missing ones are a named `type`
+  error. All arms leaving = the match leaves (all-paths-return). Enums have
+  no indexing / field access / `==` / `print` — only `match`.
+- **`Any`** — `any_wrap(x)` (int/float/bool/string), `any_tag(a) -> string`
+  (`"int"` / `"float"` / `"bool"` / `"string"`), `any_int` / `any_float` /
+  `any_bool` / `any_str` (wrong tag raises, catchable). Scalars only — an
+  array/dict/struct cannot be wrapped. `Any` is a handle and may sit in
+  arrays, dicts and struct fields.
+- **Stage 2 refuses all of this BY NAME** (`enum`/`match` declarations,
+  `Any` in a type position; `selfhost/parser.ax`, `tests/selfhost_cli.rs`). A
+  program using none of them emits byte-identical C.
 - **Stage 2 refuses all three BY NAME** (`selfhost/parser.ax`): a dotted
   `def`, a `p.name(...)` call, and a statement starting with `with`
   (`tests/selfhost_cli.rs` pins the refusals and that Rust accepts the same
@@ -796,9 +842,8 @@ if target_os() == "windows":
 ### Does NOT exist (do not try it, do not probe for it)
 
 Closures/lambdas; classes/inheritance/traits (struct METHODS landed in the
-unreleased gaps batch — see Methods above; there is no class system); enums,
-tagged unions, `Any` (the only union is `T | None`); storable or returnable
-references (`ref` is
+unreleased gaps batch — see Methods above; there is no class system);
+storable or returnable references (`ref` is
 only ever a parameter type or a local binding) and `ref` on `extern def`;
 tuple PACKING/star-args (`f(*(a, b))`,
 `a, *rest = t`), nested destructuring (`(a, b), c = t`), tuple equality;
@@ -812,6 +857,11 @@ arguments at call sites; top-level statements (everything lives in `def`);
 stdin (no `input()`); `**=` and friends; array slicing. (`inf`/`nan` float
 literals landed in the unreleased gaps batch — see Builtins; `Inf()`/`NaN()`
 still exist in `stdlib/math`.)
+
+Landed in the unreleased gaps batch (NOT in the missing list): `enum`
+tagged unions + `match` (exhaustive; no `is Variant` narrowing, no `default`
+arm, no enum indexing/`==`/`print`), and `Any` (a runtime-tagged SCALAR box —
+arrays/dicts/structs cannot be wrapped). See the Enums/`Any` block above.
 
 ## Environment facts (non-obvious, verified)
 
@@ -1630,6 +1680,8 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   several array length parameters and `where` constraints (unreleased, B5;
   stage 2 refuses a second distinct length parameter and any `where` clause
   BY NAME; `tests/selfhost_cli.rs` pins both),
+  `enum` / `match` and the `Any` type (unreleased, B1; stage 2 refuses
+  `enum`/`match`/`Any` BY NAME; `tests/selfhost_cli.rs` pins all three),
   build-command caching (run only),
   and full doctor parity (no installed-root/examples rows, no arch in
   `platform`, smoke compiles but does not capture child output). Imported

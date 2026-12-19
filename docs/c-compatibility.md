@@ -122,7 +122,10 @@ parser refuses a dotted `def Type.name`, a `p.name(...)` call and a statement
 beginning with `with` **by name**. Multiple array length parameters and
 `where` constraints (unreleased, B5) are likewise Rust-compiler-only: the
 selfhost parser refuses a second distinct length parameter and any `where`
-clause **by name**. Embedded NUL escapes and
+clause **by name**. `enum` tagged unions with `match`, and the `Any` runtime
+box (unreleased, B1) are likewise Rust-compiler-only: the selfhost parser
+refuses `enum` declarations, `match` statements and the `Any` type **by
+name**. Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same
@@ -286,7 +289,7 @@ externs, variadic externs, `sizeof`, taking a struct address, general references
 mirror; storable or returnable references exist nowhere),
 `set[T]` / `dict[V]` / tuple / comprehension selfhost mirrors, struct methods,
 operator overloading, `with`, multiple array length parameters / `where`
-constraints, closures or GC. Porting newer Rust-only language features into selfhost is a
+constraints, `enum`/`match`, `Any`, closures or GC. Porting newer Rust-only language features into selfhost is a
 separate project. Documentation cleanup outside this compatibility boundary and
 changes to the frozen `wiki/` are not part of this work.
 

@@ -5,6 +5,38 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Language-gaps batch 6: `enum` tagged unions with `match`, and `Any` (B1)
+
+- **`enum Name:` declarations** — a tagged union of named variants, each
+  with positional fields (`Circle(r: float)`, `Rect(w: float, h: float)`, or
+  a bare `Point`). The value is a heap handle (`struct ax_enum_Name*`, a tag
+  + per-variant union), so an enum may recurse (`enum Tree: Leaf(v: int),
+  Node(l: Tree, r: Tree)`) without infinite size. Construction is
+  `Shape.Circle(1.5)`; a zero-field variant is `Shape.Point()`. An enum name
+  shares the type-name space with structs.
+- **`match <expr>:` / `case Variant(binding, ...):`** — exhaustive variant
+  dispatch. The scrutinee must be an enum; each arm names its variant bare
+  or qualified, binds exactly as many fresh names as the variant has fields,
+  and each variant may be matched once. A match missing a variant is a named
+  `type` error (`is not exhaustive: missing case(s) for ...`). An arm that
+  always leaves counts toward all-paths-return. Enums support no indexing,
+  field access, `==` or `print` — only `match`.
+- **`Any`** — a runtime-tagged scalar box (`struct ax_any*`): `any_wrap(x)`
+  accepts int/float/bool/string; `any_tag(a)` answers the type name;
+  `any_int` / `any_float` / `any_bool` / `any_str` unbox and raise (catchable)
+  on a wrong tag. `Any` is a handle and can ride arrays, dicts and struct
+  fields (scalars only — not arrays/dicts/structs).
+- Both are Rust-compiler-only: the stage-2 parser refuses `enum`, `match`
+  and `Any` **by name** (`tests/selfhost_cli.rs` pins the refusals and that
+  Rust accepts the same sources). A program using none of them emits
+  byte-identical C.
+- Docs: spec gains `## Enums` and `## Any` sections + Types rows; language-gaps
+  B1 row/section/priority table; c-compatibility; AGENTS.md card; this entry.
+  Tests (`tests/pipeline.rs`): `enums_match_exhaustively_and_carry_payloads`,
+  `enum_can_recurse_because_the_value_is_a_handle`,
+  `enum_and_match_rules_are_named_type_errors`,
+  `any_boxes_and_inspects_runtime_tagged_scalars`.
+
 ### Language-gaps batch 5: multiple array length parameters and `where` constraints (B5)
 
 - **Several array length parameters per generic function**:

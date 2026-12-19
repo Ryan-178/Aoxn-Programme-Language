@@ -723,6 +723,45 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         status(&out, 0, &format!("rust check {file}"));
     }
 
+    // B1 (unreleased): `enum` declarations, `match` statements and the `Any`
+    // type are Rust-compiler-only; stage 2 refuses all three BY NAME.
+    for (file, src, needle) in [
+        (
+            "enum_decl.ax",
+            "enum Shape:\n    Circle(r: float)\n    Point\n\ndef main() -> int:\n    return 0\n",
+            "`enum` declarations are not supported by the self-hosted compiler",
+        ),
+        (
+            // the `match` is reached FIRST by both parsers: `s` is a parameter
+            // (no `S.A()` call to trip the method-call refusal), and the enum
+            // is declared after `main`. The Rust compiler accepts it — the
+            // enum exists, the match is exhaustive.
+            "match_stmt.ax",
+            "def f(s: S) -> int:\n    match s:\n        case A:\n            print(1)\n    return 0\n\nenum S:\n    A\n\ndef main() -> int:\n    return 0\n",
+            "`match` statements are not supported by the self-hosted compiler",
+        ),
+        (
+            "any_ty.ax",
+            "def main() -> int:\n    a: Any = any_wrap(1)\n    print(any_tag(a))\n    return 0\n",
+            "the `Any` type is not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+    }
+    // ... and the Rust compiler accepts all three
+    for file in ["enum_decl.ax", "match_stmt.ax", "any_ty.ax"] {
+        let out = ctx.invoke(&rust_cli, &["check", file]);
+        status(&out, 0, &format!("rust check {file}"));
+    }
+
     // The socket stdlib module must be buildable by the selfhost CLI with the
     // same link contract as the Rust compiler.
     let sock_exe = format!("sock{}", exe_suffix());

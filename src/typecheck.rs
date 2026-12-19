@@ -34,6 +34,25 @@ impl StructInfo {
 
 pub type StructTable = HashMap<String, StructInfo, FastBuild>;
 
+/// one `enum` declaration's resolved shape (unreleased, language-gaps B1):
+/// the variant names in declaration order, each with its positional fields.
+/// An enum's TYPE is `Type::Struct(name)`, and this table is what tells the
+/// checker that a `Type::Struct` name is a tagged union rather than a plain
+/// struct (so `Shape.Circle(1.5)` constructs a variant and `match` can
+/// exhaust over the variants).
+#[derive(Debug, Clone)]
+pub struct EnumInfo {
+    pub variants: Vec<(String, Vec<(String, Type)>)>,
+}
+
+impl EnumInfo {
+    pub fn variant(&self, name: &str) -> Option<&(String, Vec<(String, Type)>)> {
+        self.variants.iter().find(|(n, _)| n == name)
+    }
+}
+
+pub type EnumTable = HashMap<String, EnumInfo, FastBuild>;
+
 /// internal maps keyed by short identifiers use the fast hasher
 /// (see hashing.rs); their iteration order is never observable
 type SigMap = HashMap<String, FnSig, FastBuild>;
@@ -54,6 +73,9 @@ pub struct FnSig {
 pub struct Tc<'a> {
     pub sigs: SigMap,
     pub structs: &'a StructTable,
+    /// `enum` declarations (unreleased, language-gaps B1): name -> variants.
+    /// An enum's type is `Type::Struct(name)`; this table distinguishes it.
+    pub enums: &'a EnumTable,
     pub generics: &'a GenMap,
     /// file whose function body is currently being checked
     pub cur_file: u32,
@@ -92,6 +114,7 @@ pub struct Tc<'a> {
 
 pub struct CheckOutput {
     pub structs: StructTable,
+    pub enums: EnumTable,
     pub sigs: SigMap,
     pub instances: Vec<FnDecl>,
     pub call_map: HashMap<usize, String>,
@@ -101,7 +124,8 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     // a fresh compile owns the warning channel (warnings cannot ride the
     // `Result`, so they are collected thread-locally and drained by the caller)
     crate::clear_warnings();
-    let structs = collect_structs(&program.structs)?;
+    let structs = collect_structs_with_enums(&program.structs, &program.enums)?;
+    let enums = collect_enums(&program.enums, &structs)?;
     let mut sigs: SigMap = HashMap::default();
     let mut generics: GenMap = HashMap::default();
 
@@ -311,6 +335,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     let mut tc = Tc {
         sigs,
         structs: &structs,
+        enums: &enums,
         generics: &generics,
         cur_file: 0,
         call_map: HashMap::new(),
@@ -346,6 +371,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
 
     Ok(CheckOutput {
         structs,
+        enums,
         sigs,
         instances,
         call_map,
@@ -917,6 +943,107 @@ impl<'a> Tc<'a> {
                 r?;
                 Ok(())
             }
+            Stmt::Match { scrutinee, arms, pos } => {
+                // `match <scrutinee>:` with `case Variant(b):` arms
+                // (unreleased, language-gaps B1). The scrutinee must be an
+                // `enum` value; each arm names one of its variants with
+                // exactly as many bindings as the variant has fields, and
+                // every variant must be covered (EXHAUSTIVE) — the value
+                // model has no fallthrough or default arm.
+                let st = self.check_expr(scrutinee, scopes)?;
+                let Type::Struct(ename) = st.clone() else {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "a `match` scrutinee must be an enum value, found {st}"
+                    )));
+                };
+                let einfo = match self.enums.get(&ename) {
+                    Some(e) => e.clone(),
+                    None => {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "a `match` scrutinee must be an enum value, found struct {ename}"
+                        )))
+                    }
+                };
+                let bound_before = self.ref_bound.clone();
+                let mut seen: Vec<String> = Vec::new();
+                let mut all_exit = true;
+                for arm in arms {
+                    // the arm may name the variant bare (`Circle`) or
+                    // qualified (`Shape.Circle`); the last segment is the name
+                    let vname = arm.variant.rsplit('.').next().unwrap_or(&arm.variant).to_string();
+                    if let Some(prefix) = arm.variant.rsplit_once('.').map(|(p, _)| p) {
+                        if prefix != ename {
+                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                                "case '{}' names type '{prefix}', but the scrutinee is enum '{ename}'",
+                                arm.variant
+                            )));
+                        }
+                    }
+                    let Some((_, fields)) = einfo.variant(&vname).cloned() else {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            "enum '{ename}' has no variant '{vname}'"
+                        )));
+                    };
+                    if seen.contains(&vname) {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            "variant '{vname}' is already matched by an earlier case"
+                        )));
+                    }
+                    if arm.bindings.len() != fields.len() {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            "variant '{vname}' has {} field(s), but this case binds {} name(s)",
+                            fields.len(),
+                            arm.bindings.len()
+                        )));
+                    }
+                    seen.push(vname.clone());
+                    // each arm sees its own bindings; a binding is a fresh
+                    // local of the variant field's type
+                    let mut arm_scope = scopes.clone();
+                    for (i, b) in arm.bindings.iter().enumerate() {
+                        if arm_scope.contains_key(b) && !scopes.contains_key(b) {
+                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                                "duplicate binding '{b}' in this case"
+                            )));
+                        }
+                        if scopes.contains_key(b) {
+                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                                "the `match` binding '{b}' is already declared: a case binding must be a fresh name"
+                            )));
+                        }
+                        arm_scope.insert(b.clone(), fields[i].1.clone());
+                        self.local_decls.push((b.clone(), arm.pos.line, arm.pos.col));
+                    }
+                    let r = self.check_block(&arm.body, f, &mut arm_scope, loop_depth, try_depth);
+                    // merge the arm's bindings into the function scope (Aoxn
+                    // bindings are function-scoped) so a later statement sees
+                    // them the way the emitter's flat slots do
+                    for (i, b) in arm.bindings.iter().enumerate() {
+                        scopes.insert(b.clone(), fields[i].1.clone());
+                    }
+                    r?;
+                    if !block_returns_all(&arm.body) {
+                        all_exit = false;
+                    }
+                }
+                // exhaustiveness: every variant of the enum must be covered
+                let missing: Vec<String> = einfo
+                    .variants
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .filter(|n| !seen.contains(n))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "match on enum '{ename}' is not exhaustive: missing case(s) for {}",
+                        missing.join(", ")
+                    )));
+                }
+                // a reference bound inside an arm does not survive the match
+                self.ref_bound = bound_before;
+                let _ = all_exit;
+                Ok(())
+            }
             Stmt::Pass => Ok(()),
             Stmt::ExprStmt { expr } => {
                 self.check_expr(expr, scopes)?;
@@ -1475,6 +1602,38 @@ impl<'a> Tc<'a> {
             // receiver is refused by name (see the `ref` check in pass 1):
             // `f(ref x)` spells the word at the call, and `p.m()` does not.
             Expr::MethodCall { recv, name, args, pos, .. } => {
+                // enum variant construction (unreleased, language-gaps B1):
+                // `Shape.Circle(1.5)` parses as a method call on the bare name
+                // `Shape` — when that names an enum in scope (not a local
+                // variable), it is a VARIANT construction, not a method call.
+                if let Expr::Var { name: rname, .. } = recv.as_ref() {
+                    if !scopes.contains_key(rname) {
+                        if let Some(einfo) = self.enums.get(rname).cloned() {
+                            let Some((_, fields)) = einfo.variant(name) else {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "enum '{rname}' has no variant '{name}'"
+                                )));
+                            };
+                            if args.iter().any(|a| a.name.is_some()) {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "enum variant '{rname}.{name}' takes positional arguments only"
+                                )));
+                            }
+                            if args.len() != fields.len() {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "variant '{rname}.{name}' expects {} argument(s), found {}",
+                                    fields.len(),
+                                    args.len()
+                                )));
+                            }
+                            for (i, a) in args.iter().enumerate() {
+                                let want = fields[i].1.clone();
+                                self.check_arg_against(&a.value, &want, i, &format!("{rname}.{name}"), scopes)?;
+                            }
+                            return Ok(Type::Struct(rname.clone()));
+                        }
+                    }
+                }
                 let rt = self.check_expr(recv, scopes)?;
                 let mname = match &rt {
                     Type::Struct(s) => format!("{s}.{name}"),
@@ -1492,6 +1651,80 @@ impl<'a> Tc<'a> {
                 Ok(ret)
             }
             Expr::Call { name, args, pos, .. } => {
+                // enum variant construction (unreleased, language-gaps B1):
+                // `Shape.Circle(1.5)` — a dotted name `Enum.Variant` whose
+                // first segment is an enum in the table. Variant fields are
+                // POSITIONAL at construction.
+                if let Some((ename, vname)) = name.split_once('.') {
+                    if let Some(einfo) = self.enums.get(ename).cloned() {
+                        let Some((_, fields)) = einfo.variant(vname) else {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "enum '{ename}' has no variant '{vname}'"
+                            )));
+                        };
+                        if args.iter().any(|a| a.name.is_some()) {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "enum variant '{ename}.{vname}' takes positional arguments only"
+                            )));
+                        }
+                        if args.len() != fields.len() {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "variant '{ename}.{vname}' expects {} argument(s), found {}",
+                                fields.len(),
+                                args.len()
+                            )));
+                        }
+                        for (i, a) in args.iter().enumerate() {
+                            let want = fields[i].1.clone();
+                            self.check_arg_against(&a.value, &want, i, name, scopes)?;
+                        }
+                        return Ok(Type::Struct(ename.to_string()));
+                    }
+                }
+                // `Any` builtins (unreleased, language-gaps B1): a boxed
+                // runtime-tagged scalar.
+                if name == "any_wrap" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, "any_wrap expects exactly 1 positional argument (a scalar value)"));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if !t.is_printable() {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "any_wrap takes an int, float, bool or string, found {t}"
+                        )));
+                    }
+                    return Ok(Type::Any);
+                }
+                if name == "any_tag" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, "any_tag expects exactly 1 positional argument (an Any)"));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if t != Type::Any {
+                        return Err(self.err(pos.line, pos.col, format!("any_tag expects Any, found {t}")));
+                    }
+                    // "int" / "float" / "bool" / "string"
+                    return Ok(Type::Str);
+                }
+                if name == "any_int" || name == "any_float" || name == "any_bool" || name == "any_str" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (an Any)")));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if t != Type::Any {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects Any, found {t}")));
+                    }
+                    let ret = if name == "any_int" {
+                        Type::Int
+                    } else if name == "any_float" {
+                        Type::Float
+                    } else if name == "any_bool" {
+                        Type::Bool
+                    } else {
+                        Type::Str
+                    };
+                    return Ok(ret);
+                }
                 // builtins first (they are not in the function table)
                 // assert / exit / command-line arguments (v0.42.0)
                 if name == "assert" {
@@ -3040,6 +3273,8 @@ fn type_slug(t: &Type) -> String {
         Type::Ref(inner) => format!("r{}", type_slug(inner)),
         Type::Array { elem, len } => format!("a{}x{}", type_slug(elem), len),
         Type::Struct(n) => format!("s_{n}"),
+        // `Any` has one runtime representation for every element type
+        Type::Any => "y".into(),
         // two structurally equal tuples ARE the same type, so the slug has to
         // be built from the element slugs
         Type::Tuple(elems) => {
@@ -3066,6 +3301,46 @@ fn type_slug(t: &Type) -> String {
 
 // ---- struct table construction ----
 
+/// Collect the `enum` declarations into an `EnumTable` (unreleased,
+/// language-gaps B1). A variant's fields are positional; their declared
+/// names are kept for diagnostics. An enum may refer to itself or to sibling
+/// enums: the value is a HEAP HANDLE, so recursion has no size penalty and is
+/// allowed (unlike a struct's by-value fields).
+fn collect_enums(decls: &[EnumDecl], structs: &StructTable) -> Result<EnumTable, Diag> {
+    let mut table: EnumTable = HashMap::default();
+    for e in decls {
+        if table.contains_key(&e.name) {
+            return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("enum '{}' is defined more than once", e.name)));
+        }
+        let mut variants: Vec<(String, Vec<(String, Type)>)> = Vec::new();
+        for v in &e.variants {
+            if variants.iter().any(|(n, _)| n == &v.name) {
+                return Err(Diag::at("type", v.pos.file, v.pos.line, v.pos.col, format!("duplicate variant '{}' in enum '{}'", v.name, e.name)));
+            }
+            let mut fields: Vec<(String, Type)> = Vec::new();
+            for (i, f) in v.fields.iter().enumerate() {
+                if v.fields[..i].iter().any(|q| q.name == f.name) {
+                    return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("duplicate field '{}' in variant '{}'", f.name, v.name)));
+                }
+                resolve_ty(&f.ty, structs).map_err(|m| Diag::at("type", f.pos.file, f.pos.line, f.pos.col, m))?;
+                if contains_ref(&f.ty) {
+                    return Err(Diag::at(
+                        "type",
+                        f.pos.file,
+                        f.pos.line,
+                        f.pos.col,
+                        format!("variant field '{}' cannot hold a reference: {REF_NOT_STORED}", f.name),
+                    ));
+                }
+                fields.push((f.name.clone(), f.ty.clone()));
+            }
+            variants.push((v.name.clone(), fields));
+        }
+        table.insert(e.name.clone(), EnumInfo { variants });
+    }
+    Ok(table)
+}
+
 // Test-only observation of actual DFS expansion, isolated per test thread.
 // Both the counter and its increment compile out of non-test builds.
 #[cfg(test)]
@@ -3073,15 +3348,24 @@ std::thread_local! {
     static STRUCT_CYCLE_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
+fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl]) -> Result<StructTable, Diag> {
     let mut table: StructTable = HashMap::default();
 
-    // pass 1: reserve all names (allows forward references between structs)
+    // pass 1: reserve all names (allows forward references between structs).
+    // An enum name shares the type-name space: it is reserved here too as an
+    // EMPTY entry (an enum value is a heap handle, so it never appears as a
+    // by-value struct field and the cycle pass leaves it alone).
     for s in decls {
         if table.contains_key(&s.name) {
             return Err(Diag::at("type", s.pos.file, s.pos.line, s.pos.col, format!("struct '{}' is defined more than once", s.name)));
         }
         table.insert(s.name.clone(), StructInfo::new(Vec::new()));
+    }
+    for e in enum_decls {
+        if table.contains_key(&e.name) {
+            return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("'{}' is already defined as a struct or enum", e.name)));
+        }
+        table.insert(e.name.clone(), StructInfo::new(Vec::new()));
     }
 
     // pass 2: resolve field types
@@ -3162,6 +3446,11 @@ fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
 #[cfg(test)]
 mod struct_cycle_tests {
     use super::*;
+
+    /// the cycle tests predate `enum` declarations and only build structs
+    fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
+        collect_structs_with_enums(decls, &[])
+    }
 
     fn declarations(edges: &[Vec<usize>], order: &[usize]) -> Vec<StructDecl> {
         let mut source = String::new();
@@ -3298,7 +3587,9 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
             }
             resolve_ty_at(inner, structs, false)
         }
-        Type::Int | Type::Float | Type::Bool | Type::Str | Type::Void | Type::None => Ok(()),
+        Type::Int | Type::Float | Type::Bool | Type::Str | Type::Void | Type::None | Type::Any => Ok(()),
+        // an enum name shares the struct table (it is reserved there empty),
+        // so a `Type::Struct(enum_name)` resolves the same way
         Type::Array { elem, .. } => resolve_ty_at(elem, structs, false),
         Type::Tuple(elems) => {
             for e in elems {
@@ -3371,6 +3662,9 @@ fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
         // a `with` body always runs, and its release runs before the `with`
         // completes; so the `with` leaves exactly when its body does
         Stmt::With { body, .. } => block_returns_all(body),
+        // a `match` is exhaustive (the checker proved it), so every value
+        // takes one arm — the statement leaves iff every arm leaves
+        Stmt::Match { arms, .. } => arms.iter().all(|a| block_returns_all(&a.body)),
         _ => false,
     }
 }
@@ -3403,6 +3697,7 @@ fn stmt_ends_in_exit(stmt: &Stmt) -> bool {
         }
         Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_ends_in_exit(handler),
         Stmt::With { body, .. } => block_ends_in_exit(body),
+        Stmt::Match { arms, .. } => arms.iter().all(|a| block_ends_in_exit(&a.body)),
         _ => false,
     }
 }
@@ -3420,6 +3715,7 @@ pub(crate) fn stmt_pos(s: &Stmt) -> Pos {
         | Stmt::Raise { pos, .. }
         | Stmt::Try { pos, .. }
         | Stmt::With { pos, .. }
+        | Stmt::Match { pos, .. }
         | Stmt::Return { pos, .. } => *pos,
         Stmt::Pass => Pos { line: 0, col: 0, file: u32::MAX },
         Stmt::ExprStmt { expr } => expr.pos(),

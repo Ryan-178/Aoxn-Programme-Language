@@ -128,7 +128,7 @@ pub fn parse(file: u32, src: &str) -> Result<Program, Diag> {
     for f in funcs.iter_mut() {
         fill_block(&mut f.body, &p.fn_opts, &p.fn_params);
     }
-    Ok(Program { imports, structs, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
+    Ok(Program { imports, structs, enums: Vec::new(), funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
 }
 
 impl Parser {
@@ -1747,6 +1747,13 @@ fn fill_stmt(st: &mut Stmt, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: 
         Stmt::With { expr, body, .. } => {
             fill_expr(expr, opts, totals);
             fill_block(body, opts, totals);
+        }
+        // `match` is an Aoxn-only statement (unreleased, B1); walk the parts
+        Stmt::Match { scrutinee, arms, .. } => {
+            fill_expr(scrutinee, opts, totals);
+            for arm in arms.iter_mut() {
+                fill_block(&mut arm.body, opts, totals);
+            }
         }
         Stmt::Return { expr: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Raise { .. } | Stmt::Try { .. } => {}
         Stmt::ExprStmt { expr } => fill_expr(expr, opts, totals),

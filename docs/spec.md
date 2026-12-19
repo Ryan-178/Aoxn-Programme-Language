@@ -38,7 +38,9 @@ the deviation is called out explicitly below.
 | `T \| None` | nullable T; the only union form (v0.40.0) | carrier struct (value + tag) |
 | `fn(A, ...) -> R` | function pointer (v0.40.0) | raw address |
 | `ref T` | non-escaping reference to one live `T` (unreleased) | C `T*` — a parameter or a local binding only |
+| `Any` | runtime-tagged scalar box: int/float/bool/string (unreleased) | heap handle (`struct ax_any*`) |
 | `Name`   | struct (see below)       | generated C struct |
+| `enum Name` | tagged union of variants (unreleased; declared with `enum`) | heap handle (`struct ax_enum_Name*`) |
 
 No implicit conversions. `int` and `float` never mix silently; `%` is
 int-only, and so are the bitwise/shift operators (`&`, `|`, `^`, `~`, `<<`,
@@ -1041,6 +1043,79 @@ for k in d:                 # walks KEYS, in insertion order
   probing) over the ordered key/value arrays; insertion order is still the
   iteration order, growth doubles, and `dict_del` keeps its shift (so a
   re-inserted key lands at the end and a delete reindexes the table).
+
+## Enums: tagged unions and `match` (unreleased)
+
+An `enum` is a tagged union: one of several named **variants**, each
+carrying its own positional **fields**. The value is a heap handle, so an
+enum may contain itself (directly or through another variant) without
+infinite size.
+
+```Aoxn
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Point
+
+def area(s: Shape) -> float:
+    match s:
+        case Shape.Circle(r):
+            return 3.0 * r * r
+        case Shape.Rect(w, h):
+            return w * h
+        case Shape.Point:
+            return 0.0
+```
+
+- **Declaration**: `enum Name:` followed by an indented block of variants,
+  one per line: `Variant(field: T, ...)` or a bare `Variant` for a
+  zero-field variant. At least one variant. Variant names are unique within
+  the enum; field names are unique within a variant. An enum name shares the
+  type-name space with structs (a struct and an enum cannot share a name).
+- **Values**: `Shape.Circle(1.5)` (positional, exactly as many arguments as
+  the variant's fields). A zero-field variant is `Shape.Point()`.
+  A value is a HANDLE: assignment/parameter/return copies the handle, and
+  the tagged payload is shared.
+- **`match <scrutinee>:`** with `case Variant(binding, ...):` arms. The
+  scrutinee must be an enum. An arm names its variant bare (`Circle`) or
+  qualified (`Shape.Circle`), binds exactly as many fresh names as the
+  variant has fields (positionally, in declaration order), and has an
+  indented body. Each variant is matched by at most one arm, and **every
+  variant must be covered** (EXHAUSTIVE) — there is no default arm, no
+  fallthrough, and an incomplete match is a `type` error naming the missing
+  variants. An arm that always leaves (returns / raises) contributes to the
+  enclosing function's all-paths-return.
+- **Not allowed**: indexing an enum, field access on it (`s.x`), comparing
+  two enums with `==` (no structural equality), printing it. Inspect a value
+  only through `match`.
+- Representation: `struct ax_enum_<Name>*` with a tag word and a union of
+  per-variant payload structs; one generated factory `ax_enum_<Name>_<Var>`
+  per variant. The tags are the declaration-order indices.
+- Stage 2 has no `enum`/`match`/`case` keywords and refuses all three
+  **by name** (`tests/selfhost_cli.rs`). A program without enums emits
+  byte-identical C.
+
+## `Any`: a runtime-tagged box (unreleased)
+
+`Any` is a heap handle holding ONE scalar — `int`, `float`, `bool` or
+`string` — with a runtime tag saying which.
+
+```Aoxn
+a: Any = any_wrap(42)        # or any_wrap(3.5) / any_wrap(True) / any_wrap("hi")
+print(any_tag(a))            # "int" | "float" | "bool" | "string"
+print(any_int(a))            # unboxes; a wrong tag raises (catchable)
+```
+
+- `any_wrap(x) -> Any` accepts an `int` / `float` / `bool` / `string`.
+- `any_tag(a) -> string` answers the tag NAME; `any_int` / `any_float` /
+  `any_bool` / `any_str` unbox, and reading the wrong tag raises through
+  the ordinary error machinery (catchable with `try`/`except`).
+- Array/dict/struct values are NOT `Any`: the box carries a scalar only.
+  Pass an `Any` around in an array (`[Any; N]`), a dict (`dict[Any]`), or a
+  struct field; it is a handle like every other heap value.
+- Representation: `struct ax_any*` (tag + union payload); the helpers are
+  emitted only when an `Any` appears, so a program without `Any` emits
+  byte-identical C. Stage 2 refuses the `Any` type **by name**.
 
 ## Sets (unreleased)
 

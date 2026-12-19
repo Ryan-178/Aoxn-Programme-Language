@@ -7495,3 +7495,170 @@ fn where_constraints_check_capabilities() {
         assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
     }
 }
+
+// ---- B1: enums (tagged unions), match, Any ----
+
+/// An `enum` is a tagged union of named variants, each with positional
+/// fields; the value is a heap handle (so an enum may recurse). Construction
+/// is `Enum.Variant(args)` and `match` dispatches exhaustively.
+#[test]
+fn enums_match_exhaustively_and_carry_payloads() {
+    let out = build_and_run(
+        r#"
+        enum Shape:
+            Circle(r: float)
+            Rect(w: float, h: float)
+            Point
+
+        def area(s: Shape) -> float:
+            match s:
+                case Shape.Circle(r):
+                    return 3.0 * r * r
+                case Shape.Rect(w, h):
+                    return w * h
+                case Shape.Point:
+                    return 0.0
+
+        def describe(s: Shape) -> int:
+            match s:
+                case Circle(r):
+                    print("circle", r)
+                case Rect(w, h):
+                    print("rect", w, h)
+                case Point:
+                    print("point")
+            return 0
+
+        def main() -> int:
+            c = Shape.Circle(2.0)
+            r = Shape.Rect(3.0, 4.0)
+            p = Shape.Point()
+            print(area(c), area(r), area(p))
+            describe(c)
+            describe(r)
+            describe(p)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "12.000000 12.000000 0.000000\ncircle 2.000000\nrect 3.000000 4.000000\npoint\n"
+    );
+}
+
+/// A recursive enum (a tree) works because the value is a handle, so an
+/// enum may contain itself without infinite size; `match` destructures it.
+#[test]
+fn enum_can_recurse_because_the_value_is_a_handle() {
+    let out = build_and_run(
+        r#"
+        enum Tree:
+            Leaf(v: int)
+            Node(left: Tree, right: Tree)
+
+        def sum(t: Tree) -> int:
+            match t:
+                case Leaf(v):
+                    return v
+                case Node(l, r):
+                    return sum(l) + sum(r)
+
+        def main() -> int:
+            t = Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(3)))
+            print(sum(t))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "6\n");
+}
+
+/// The match/enum rules, each a named type error: a non-exhaustive match, an
+/// unknown variant, a wrong binding arity, a non-enum scrutinee, a duplicate
+/// case, and an enum cannot be used where a plain struct value is expected.
+#[test]
+fn enum_and_match_rules_are_named_type_errors() {
+    let cases = [
+        (
+            "enum S:\n    A(x: int)\n    B(y: int)\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case A(a):\n            print(a)\n    return 0\n",
+            "is not exhaustive: missing case(s) for B",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.Nope(1)\n    return 0\n",
+            "enum 'S' has no variant 'Nope'",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.A(1, 2)\n    return 0\n",
+            "variant 'S.A' expects 1 argument(s), found 2",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case A(a, b):\n            print(a)\n        case Other:\n            print(0)\n    return 0\n",
+            "has 1 field(s), but this case binds 2 name(s)",
+        ),
+        (
+            "def main() -> int:\n    x = 5\n    match x:\n        case A:\n            print(1)\n    return 0\n",
+            "a `match` scrutinee must be an enum value, found int",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case A(a):\n            print(a)\n        case A(b):\n            print(b)\n    return 0\n",
+            "variant 'A' is already matched by an earlier case",
+        ),
+        (
+            "enum S:\n    A(x: int)\n    B\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case X(a):\n            print(a)\n        case B:\n            print(0)\n    return 0\n",
+            "enum 'S' has no variant 'X'",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.A(1)\n    s.x = 2\n    return 0\n",
+            "no field 'x'",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+    // an enum name and a struct name share the type-name space
+    let msg = expect_compile_error("enum S:\n    A(x: int)\n\nstruct S:\n    y: int\n\ndef main() -> int:\n    return 0\n");
+    assert!(msg.contains("already defined as a struct or enum"), "{msg}");
+}
+
+/// `Any`: a boxed runtime-tagged scalar, built with `any_wrap` and inspected
+/// with `any_tag` / `any_int` / `any_float` / `any_bool` / `any_str`.
+#[test]
+fn any_boxes_and_inspects_runtime_tagged_scalars() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            a: Any = any_wrap(42)
+            b: Any = any_wrap(3.5)
+            c: Any = any_wrap(True)
+            d: Any = any_wrap("hi")
+            print(any_tag(a), any_tag(b), any_tag(c), any_tag(d))
+            print(any_int(a), any_float(b), any_bool(c), any_str(d))
+            arr: [Any; 3] = [any_wrap(1), any_wrap("x"), any_wrap(2.5)]
+            i = 0
+            while i < 3:
+                print(any_tag(arr[i]))
+                i = i + 1
+            return 0
+        "#,
+    );
+    assert_eq!(out, "int float bool string\n42 3.500000 1 hi\nint\nstring\nfloat\n");
+
+    let cases = [
+        (
+            "def main() -> int:\n    a = any_wrap([1, 2])\n    return 0\n",
+            "any_wrap takes an int, float, bool or string",
+        ),
+        (
+            "def main() -> int:\n    print(any_int(5))\n    return 0\n",
+            "any_int expects Any, found int",
+        ),
+        (
+            "def main() -> int:\n    a: Any = 5\n    return 0\n",
+            "cannot initialize 'a: Any' with an expression of type int",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}

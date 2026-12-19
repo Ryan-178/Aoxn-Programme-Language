@@ -41,6 +41,14 @@ pub enum Type {
     /// reference itself is only visible where `ref e` is spelled. The C
     /// representation is `T*`.
     Ref(Box<Type>),
+    /// `Any` (unreleased, language-gaps B1) — a boxed runtime-tagged scalar:
+    /// int / float / bool / string. A heap handle (`struct ax_any*`), built
+    /// with `any_wrap(x)` and inspected with `any_tag(a)` / `any_int(a)` /
+    /// `any_float(a)` / `any_bool(a)` / `any_str(a)`. An `enum` declaration
+    /// is represented as `Type::Struct(name)` — the checker keeps a separate
+    /// enum table so the two share the type-name space without a new type
+    /// node.
+    Any,
 }
 
 impl std::fmt::Display for Type {
@@ -88,6 +96,7 @@ impl std::fmt::Display for Type {
                 write!(f, ") -> {ret}")
             }
             Type::Ref(inner) => write!(f, "ref {inner}"),
+            Type::Any => write!(f, "Any"),
         }
     }
 }
@@ -99,7 +108,7 @@ impl Type {
     }
 
     pub fn is_compound(&self) -> bool {
-        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_))
+        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_) | Type::Any)
     }
 }
 
@@ -115,6 +124,8 @@ pub struct Pos {
 pub struct Program {
     pub imports: Vec<ImportDecl>,
     pub structs: Vec<StructDecl>,
+    /// `enum` declarations (unreleased, language-gaps B1): tagged unions.
+    pub enums: Vec<EnumDecl>,
     pub funcs: Vec<FnDecl>,
     /// CSS assets reached through `import`, bundled at load time and injected
     /// into `funcs` as the `styles()` accessors (see `crate::assets`).
@@ -125,6 +136,38 @@ pub struct Program {
     /// `funcs` as externs; this list is what the BUILD step hands to rustc
     /// (see `crate::rust`). Check/c/symbols never need rustc.
     pub rust_sources: Vec<std::path::PathBuf>,
+}
+
+/// `enum Shape:` — a tagged union (unreleased, language-gaps B1). Every
+/// variant has a name and zero or more fields (declared like struct fields);
+/// the value is a HEAP HANDLE whose tag says which variant it holds, so an
+/// enum may contain itself (directly or through another variant) without
+/// infinite size.
+#[derive(Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<Param>,
+    pub pos: Pos,
+}
+
+/// One arm of a `match` (unreleased, language-gaps B1): `case Variant(a, b):`
+/// destructures the scrutinee into fresh local names `a` and `b` (positional,
+/// matching the variant's fields in declaration order).
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    /// the variant this arm matches
+    pub variant: String,
+    /// the names to bind (empty when the variant has no fields)
+    pub bindings: Vec<String>,
+    pub body: Block,
+    pub pos: Pos,
 }
 
 #[derive(Debug)]
@@ -353,6 +396,17 @@ pub enum Stmt {
         expr: Expr,
         name: String,
         body: Block,
+        pos: Pos,
+    },
+    /// `match <scrutinee>:` with `case Variant(binding, ...):` arms
+    /// (unreleased, language-gaps B1). The scrutinee must have an `enum`
+    /// type; each arm must name one of its variants with exactly as many
+    /// bindings as the variant has fields. Arms are checked in order; the
+    /// `match` must be EXHAUSTIVE (every variant covered) or the checker
+    /// rejects it — which is what makes the value-model total.
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
         pos: Pos,
     },
 }

@@ -20,7 +20,7 @@
 | **A2** ~~没有 `sizeof`、不能取结构体地址~~ —— **unreleased 已落地**（`sizeof(T)` + `addr_of(x)` + `stdlib/tvec` 的 `TVec`） | 容器只能装 8 字节槽 | 所有非槽位类型的容器（结构体 / 元组 / 嵌套列表） |
 | **A3** 没有 GC，拼接与 dict 泄漏 | 只增不减 | 长驻进程（web 框架） |
 | **A4** 没有反射 | 无法在运行期问「这是什么」 | pickle、ORM、fixture 注入 |
-| **B1** 没有 `enum` / 可标记联合 / `Any` | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
+| **B1** ~~没有 `enum` / 可标记联合 / `Any`~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
 | **B2** ~~`dict[V]` 单值类型 + **O(n) 查找**~~ —— **unreleased 已落地**（每类型开放寻址索引；单值类型不变） | 「一个设置表，不是一个数据库」 | 大规模映射（会话、路由表、词表） |
 | **B3** ~~没有元组 / 多返回值~~ —— **unreleased 已落地**（Rust 编译器；`(A, B)` 类型、`a, b = f()` 解构） | `def f() -> int` 只能返回一个 | 大量自然的 API 形态 |
 | **B4** 没有命名空间，`import` 全部合并 | 重名是**硬错误** | 46 个模块的规模化（**v0.43.0 已解决**） |
@@ -280,10 +280,37 @@ pytest 的 fixture 按参数名注入、任何「把对象转成 JSON」或
 
 ## B. 类型系统
 
-### B1 没有 `enum`、没有可运行时标记的联合、没有 `Any`
+### B1 没有 `enum`、没有可运行时标记的联合、没有 `Any` —— **unreleased 已落地（`enum` + `match` + `Any`）**
 
-**缺什么**　v0.40.0 的唯一联合形式是 `T | None`（`docs/spec.md:36`），
-且 `dict[V]` 的**值类型只有一个**（`docs/spec.md:637`）。
+**unreleased 的实现**　三件事都已落地（Rust 编译器）：
+
+- **`enum` 可标记联合**。`enum Shape:` 下每个缩进行是一个 VARIANT
+  （`Circle(r: float)` / `Rect(w: float, h: float)` / 无字段的 `Point`）。
+  值用**堆句柄** `struct ax_enum_<Name>*`（首字是声明序的 tag，后接各变体的
+  union）表示，因此**可以递归**（`enum Tree: Leaf(v: int), Node(l: Tree,
+  r: Tree)`）而不需要无限大小。构造是 `Shape.Circle(1.5)`（位置参数，按字段
+  声明序）；零字段变体是 `Shape.Point()`。变体字段的**名字**只出现在诊断，
+  构造与解构都是位置式的。
+- **`match <scrutinee>:`**，`case Variant(a, b):` 臂。scrutinee 必须是 enum；
+  臂可写裸名（`Circle`）或带类型前缀（`Shape.Circle`），绑定数必须正好等于
+  变体字段数，绑定的名字都是新局部名。**穷尽性检查**：每个变体必须被某个臂
+  覆盖（没有 default 臂、没有 fallthrough），漏掉就报 `type` 错误并点名缺失
+  的变体；同一变体不能匹配两次。全退出（return/raise）的 `match` 计入所在
+  函数的全路径返回。`enum` 值不支持索引、字段访问、`==`、`print`——只能用
+  `match` 看。
+- **`Any` 运行时标记的标量盒**。`any_wrap(x)` 打包 `int`/`float`/`bool`/
+  `string` 之一为 `struct ax_any*`（tag + union）；`any_tag(a)` 返回类型名
+  字符串（`"int"` 等），`any_int`/`any_float`/`any_bool`/`any_str` 拆箱，
+  标签不匹配时通过普通错误槽 raise（可 `try/except` 捕获）。`Any` 是句柄，
+  可以放进数组 `[Any; N]`、字典 `dict[Any]`、结构体字段。数组/字典/结构体
+  值本身不能装进 `Any`（只装标量）。
+- **自举边界**：stage-2 的词法器没有 `enum`/`match`/`case` 关键字（它们作为
+  标识符保留给旧程序），解析器在出现这三个词时**按名拒绝**；`Any` 同样按名
+  拒绝（`selfhost/parser.ax`，`tests/selfhost_cli.rs` 钉住三处拒绝且 Rust 接受
+  同一源码）。不用这些的程序 C 逐字节不变。
+
+**原缺口记录（历史）**　v0.40.0 的唯一联合形式是 `T | None`，且 `dict[V]` 的
+**值类型只有一个**。
 
 **挡住了什么**　**异构记录在语言层面无法表达**：
 
@@ -294,14 +321,15 @@ pytest 的 fixture 按参数名注入、任何「把对象转成 JSON」或
 
 **现成的正确范式就在仓库里**：`stdlib/json.ax` 用一个
 **带 tag 的 slab**（kind / i64 / f64 / ptrA / ptrB）表达「JSON 值可以是
-任意类型」。它绕开了这个问题，代价是访问要走 accessor、类型检查从静态
-掉到运行期。**要动态值的库都该抄这个设计**——包括 pandas 的降级版。
+任意类型」。落地后的 `Any` 正是这个 slab 的语言级形态（单标量 + tag），而
+`enum` 是静态、可穷尽检查的带 tag 联合。
 
 **要动哪里**　`src/ast.rs`（新的类型节点）、`src/typecheck.rs`（tag 分支
 收窄，与 `is None` 收窄同机制）、`src/codegen_c.rs`（tag 发射）、
-自举镜像三件套、`docs/spec.md`。
-
-**代价　大**　但它是 pandas 与 ORM 的**唯一出路**。
+自举镜像三件套、`docs/spec.md`。—— 实际改动：`EnumDecl`/`EnumVariant`/
+`Stmt::Match`/`Type::Any` 加进 AST，enum 表在 checker 和 emitter 各一份，
+`match` 的穷尽性在检查器里；**没有**做「tag 分支收窄」——`enum` 的检查走
+穷尽 match 而不是 `is Variant` 窄化。自举镜像没有做（按名拒绝）。
 
 ### B2 `dict[V]` 是单值类型，且查找是**线性扫描** —— **unreleased 已落地（哈希索引）**
 
@@ -833,16 +861,16 @@ docs/spec.md  tests/pipeline.rs
 | ~~**6**~~ | ~~**E6 推导式**~~ —— **unreleased 已落地**（Rust 编译器；selfhost 干净拒绝） | ~~小~~ | 列表/字典推导式；结果类型由源决定（列表保持长度、字典保持键序） |
 | ~~**7**~~ | ~~`dict` 换哈希/排序数组（B2）~~ —— **unreleased 已落地**（每类型开放寻址索引，插入序与删除语义不变） | ~~中~~ | 会话、路由表、词表的规模；5000 键 20 万次读取约 10× |
 | — | ~~**显式引用 `ref T`（A1）**~~ —— **unreleased 已落地**（Rust 编译器；stage-2 点名拒绝） | ~~中~~ | 「同一对象多处可见」的非句柄形态；push 后递归的 `Vec` 助手；`swap` / out 参数。值语义仍是默认 |
-| **8** | **`enum` / 可标记联合**（B1） | 大 | pandas、ORM —— 唯一出路 |
+| ~~**8**~~ | ~~**`enum` / 可标记联合**（B1）~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | ~~大~~ | pandas、ORM —— 唯一出路 |
 | ~~**9**~~ | ~~运算符重载（C5）~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | ~~中~~ | numpy 语法、BigInt |
 | **10** | 闭包（C2）/ 生成器（C3）/ 类（C4）—— C4 的**方法**部分已落地（`def T.name(self: T, ...)` + `p.name(...)`）；类/继承/trait 未做 | 大 | 回调生态、fixture、多态 |
 
 **第 1–7 项都已落地**：前六项是「小到中」的功能改动且互相独立，第 7 项是
 字典查找性能；A1 的显式 `ref` 随后落地（它不在这张表里，因为本节当初的建议
 是「保持现状」——落地的是其中的显式形式，不是默认引用语义）。随后 C4 的
-struct 方法、C5 的运算符重载、C6 的 `with` 也都落地（见上文各节）。
-剩余大项是第 8 项（enum / 可标记联合）与第 10 项里的闭包 / 生成器 / 类。
-第 8、10 项每一个都是「改变语言性格」级别的设计。
+struct 方法、C5 的运算符重载、C6 的 `with`、B5 的多长度参数 + `where` 约束
+也都落地（见上文各节）；第 8 项（enum / 可标记联合 + `Any`）也已落地。
+剩余大项是第 10 项里的闭包 / 生成器 / 类 / trait 接口部分。
 
 ---
 
