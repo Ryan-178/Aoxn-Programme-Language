@@ -1605,10 +1605,21 @@ impl<'a> Tc<'a> {
                 }
                 if name == "addr_of" {
                     // addr_of(x) (unreleased): the address of an LVALUE as a
-                    // plain int — the struct/array counterpart of as_ptr.
-                    // Like the load/store family this is an unchecked escape
-                    // hatch; the address is live (writes through it are seen
-                    // by the owner) and only valid while the owner lives.
+                    // plain int. Like the load/store family this is an
+                    // unchecked escape hatch; the address is live (writes
+                    // through it are seen by the owner) and only valid while
+                    // the owner lives.
+                    //
+                    // EVERY lvalue has one (unreleased, language-gaps A2). The
+                    // first spelling accepted int/float/bool/struct/array only,
+                    // which left a generic container unable to copy an element
+                    // of any other type — and `string` is the most common
+                    // element type there is. What the address IS follows from
+                    // the type, and the caller has to know it: for a string, a
+                    // dict or a function pointer it is the 8-byte slot that
+                    // HOLDS the value (not `as_ptr`, not `to_int`); for a
+                    // `T | None` it is the tagged carrier, `sizeof(T | None)`
+                    // bytes a container copies wholesale.
                     if args.len() != 1 || args[0].name.is_some() {
                         return Err(self.err(pos.line, pos.col, "addr_of expects exactly 1 positional argument (an lvalue: variable, field, or array element)"));
                     }
@@ -1616,23 +1627,30 @@ impl<'a> Tc<'a> {
                     if !target.is_lvalue() {
                         return Err(self.err(target.pos().line, target.pos().col, "addr_of requires an lvalue (a variable, field, or array element); a temporary has no address"));
                     }
-                    // a `ref` variable already IS an address (unreleased, A1):
-                    // taking one would hand out the address of the POINTER
-                    // slot (a `T**` read back as the object's type). Forward
-                    // the reference instead; a path through it (`p.x`) is an
-                    // ordinary lvalue and goes on to the rule below.
-                    if let Expr::Var { name, .. } = target {
+                    // A reference variable NAMES an object, so its address is
+                    // that object's — the pointer the variable holds, never
+                    // the pointer's own slot (a `T**` read back as a `T`).
+                    // This is how a callee writes through to the caller's
+                    // storage with something other than a plain assignment
+                    // (`memcpy(addr_of(out), src, sizeof(T))`), which is what
+                    // a generic container's read has to do. A path THROUGH it
+                    // (`p.x`) is an ordinary lvalue and goes on to the rule
+                    // below.
+                    if let Expr::Var { name, pos: vpos } = target {
                         if matches!(scopes.get(name), Some(Type::Ref(_))) {
-                            return Err(self.err(target.pos().line, target.pos().col, format!(
-                                "'{name}' is already a reference: pass it on with `ref {name}` (or bind it with `r = ref {name}`) instead of taking its address"
-                            )));
+                            self.require_bound(name, *vpos)?;
+                            self.local_reads.insert(name.clone());
+                            return Ok(Type::Int);
                         }
                     }
-                    let t = self.check_expr(target, scopes)?;
-                    // a nullable local is an ax_opt wrapper in C, not the
-                    // inner value — even inside a narrowed branch. Handing
-                    // out its address (or a field/element of it) would
-                    // type-confuse every reader.
+                    let _ = self.check_expr(target, scopes)?;
+                    // The one lvalue that has no single address here: a
+                    // nullable local INSIDE a narrowing branch. Un-narrowed it
+                    // is the `ax_opt` carrier and `&x` is that carrier. But a
+                    // narrowed read means `.value` and a narrowed write sets
+                    // the tag too, so "the address of x" there would be a
+                    // guess — hand out the carrier's address and a reader
+                    // expecting the payload finds the tag, or the reverse.
                     let mut root = target;
                     loop {
                         match root {
@@ -1641,29 +1659,18 @@ impl<'a> Tc<'a> {
                             _ => break,
                         }
                     }
-                    let declared_opt = match root {
-                        Expr::Var { name, .. } => {
-                            // narrowing rewrites `scopes` in place; the
-                            // declared Opt type rides `self.narrowed` while
-                            // the branch is being checked
-                            matches!(scopes.get(name), Some(Type::Opt(_)))
-                                || matches!(self.narrowed.get(name), Some(Type::Opt(_)))
+                    if let Expr::Var { name, .. } = root {
+                        // narrowing rewrites `scopes` in place; the declared
+                        // Opt type rides `self.narrowed`. Narrowed NOW means
+                        // "declared Opt, and the scope shows something else".
+                        let declared_opt = matches!(self.narrowed.get(name), Some(Type::Opt(_)));
+                        let shown = scopes.get(name).cloned();
+                        if declared_opt && !matches!(shown, Some(Type::Opt(_))) {
+                            return Err(self.err(target.pos().line, target.pos().col, format!(
+                                "cannot take the address of '{name}' here: it is narrowed to {} in this branch, and a narrowed nullable has no single address (a read is its payload, a write also sets the tag). Take the address outside the branch, or copy the value to a plain variable first",
+                                shown.unwrap_or(Type::Void)
+                            )));
                         }
-                        _ => false,
-                    };
-                    if declared_opt || !matches!(t, Type::Int | Type::Float | Type::Bool | Type::Struct(_) | Type::Array { .. }) {
-                        let shown = if declared_opt {
-                            let name = match root {
-                                Expr::Var { name, .. } => name.clone(),
-                                _ => unreachable!(),
-                            };
-                            self.narrowed.get(&name).cloned().unwrap_or_else(|| scopes.get(&name).cloned().unwrap_or(t.clone()))
-                        } else {
-                            t.clone()
-                        };
-                        return Err(self.err(target.pos().line, target.pos().col, format!(
-                            "addr_of requires an int, float, bool, struct, or array lvalue, found {shown} (strings use as_ptr, function pointers use to_int, dict is already a handle; a nullable has no single address)"
-                        )));
                     }
                     return Ok(Type::Int);
                 }

@@ -1,4 +1,17 @@
+import os
 import re
+from pathlib import Path
+
+ROOT = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+
+
+def repo_path(rel):
+    """Resolve `rel` inside the repository root; refuse anything that escapes."""
+    full = os.path.realpath(os.path.join(ROOT, rel))
+    if os.path.commonpath([ROOT, full]) != ROOT:
+        raise ValueError("refusing a path outside the repository: %s" % rel)
+    return Path(full)
+
 
 def scan_block(s, start):
     """start = index of '{' after 'Diag '. Return end index (inclusive) of matching '}'."""
@@ -26,7 +39,8 @@ def scan_block(s, start):
     raise ValueError("unbalanced")
 
 def convert(path, stage, self_file_expr, self_helper):
-    s = open(path, encoding='utf-8').read()
+    target = repo_path(path)
+    s = target.read_text(encoding='utf-8')
     out = []
     pos = 0
     count_self = count_at = 0
@@ -59,7 +73,8 @@ def convert(path, stage, self_file_expr, self_helper):
             count_at += 1
         out.append(head + repl)
         pos = end + 1
-    open(path, 'w', encoding='utf-8', newline='\n').write(''.join(out))
+    with target.open('w', encoding='utf-8', newline='\n') as fh:
+        fh.write(''.join(out))
     print(f'{path}: {count_self} -> {self_helper}, {count_at} -> Diag::at')
 
 convert('src/typecheck.rs', 'type', 'self.cur_file', 'self.err')

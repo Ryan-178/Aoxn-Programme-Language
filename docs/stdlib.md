@@ -59,9 +59,10 @@ link. That is the shape of the bug v0.50.1 fixed.
 | `json` | `stdlib/json.ax` | the JSON DOM (promoted from `net/`) + file I/O |
 | `bisect` | `stdlib/bisect.ax` | binary search + sorted insertion on `Vec` |
 | `heapq` | `stdlib/heapq.ax` | min-heap over `Vec` |
+| `tvec` | `stdlib/tvec.ax` | `TVec`: a growable array of ANY one type (structs, tuples, nested); Rust-compiler-only |
 
-Demos: `examples/{math,time,pathlib,hashlib,os,json,bisect}_demo.ax`.
-Tests: `tests/{math,pathlib,datetime,hashlib,osglob,containers,json_fileio}.rs`
+Demos: `examples/{math,time,pathlib,hashlib,os,json,bisect,tvec}_demo.ax`.
+Tests: `tests/{math,pathlib,datetime,hashlib,osglob,containers,json_fileio,tvec}.rs`
 (each embeds a driver that prints `PASS` markers; the Rust side asserts the
 marker list and `DONE fails=0`).
 
@@ -423,15 +424,85 @@ and the comment in each rewrite says which case it is.
 
 ## Vec[T] status (stdlib-todo §0.3)
 
-The "generic heap container" that `collections`/`itertools` were waiting
-for is resolved in v0.44.0 as a SLOT-VIEW discipline rather than a new
-type: a `Vec` slot is 8 bytes — int/bool store natively, f64 through the
-`store_f64`/`load_f64` views (bisect/heapq/bisect's `_f` family are the
-worked examples), strings through `as_ptr` (`vec_push_str`/`vec_get_str`
-already existed). Generic STRUCT containers remain impossible (no
-address-of-struct, no `sizeof`), so heterogeneous records still go through
-the tagged-slab pattern (`stdlib/json.ax`); `collections`/`itertools` (P2)
-can now build on the slot views.
+The "generic heap container" that `collections`/`itertools` were waiting for
+has two answers now.
+
+- **`Vec` is the slot container** (the v0.44.0 slot-view discipline): a slot
+  is 8 bytes — int/bool store natively, f64 through the `store_f64`/
+  `load_f64` views (bisect/heapq's `_f` family are the worked examples),
+  strings through `as_ptr`. `bisect`, `heapq`, `collections` and `itertools`
+  are built on it, and the self-hosted compiler can compile it.
+- **`TVec` is the any-type container** (unreleased, language-gaps A2): whole
+  elements of ONE type, however wide — structs, tuples, strings, nested
+  `TVec`s. See the next section.
+
+Heterogeneous records still go through the tagged-slab pattern
+(`stdlib/json.ax`); that needs an enum type (language-gaps B1), not a
+container.
+
+## tvec
+
+`import * from "stdlib/tvec"` — `TVec`, a growable array of ANY one type.
+`Vec` moves 8-byte slots; `TVec` moves whole elements. Each occupies
+`sizeof(T)` bytes of one contiguous heap buffer and is copied with `memcpy`,
+which is all an Aoxn value needs (assignment is a copy). Rust-compiler-only:
+the module is written with `sizeof`, `addr_of` on any lvalue, and `ref`
+parameters.
+
+| | |
+|---|---|
+| `tvec_new() -> TVec` | empty vector |
+| `tvec_with_capacity(sample, n) -> TVec` | empty, room for `n` elements the size of `sample` |
+| `tvec_push(tv, x)` | append — **`ref tv`** |
+| `tvec_push_all(tv, arr)` | append a whole fixed array |
+| `tvec_insert(tv, i, x)` | insert at `i` |
+| `tvec_pop(tv, out)` | remove the last element into `out` (`ref tv`, `ref out`) |
+| `tvec_remove(tv, i, seed) -> T` | remove element `i`, answer it |
+| `tvec_delete(tv, i)` | remove element `i`, discard it |
+| `tvec_get(tv, i, seed) -> T` | read element `i` |
+| `tvec_read(tv, i, out)` | read element `i` INTO the caller's variable (`ref out`) |
+| `tvec_set(tv, i, x)` | overwrite element `i` |
+| `tvec_last(tv, seed) -> T` | the last element |
+| `tvec_len(tv)` / `tvec_cap(tv)` / `tvec_stride(tv)` | count / capacity / bytes per element |
+| `tvec_addr(tv, i) -> int` | the element's address, valid until the next growth |
+| `tvec_swap(tv, i, j)` / `tvec_reverse(tv)` | in place |
+| `tvec_clear(tv)` / `tvec_truncate(tv, n)` / `tvec_free(tv)` | `free` leaves an empty vector |
+| `tvec_from_array(arr) -> TVec` | copy a fixed array in |
+| `tvec_to_array(tv, arr)` | copy exactly N elements out (`ref arr`) |
+| `tvec_sort(tv, seed)` | stable; needs `<` on the element type |
+| `tvec_sort_keyed(tv, keys)` | stable; ANY element type, by one int key per element in a parallel `Vec` |
+
+Three rules, and the reasons:
+
+- **Mutators take `ref tv`.** There is no `v = vec_push(v, x)` to forget; the
+  `Vec` write-back rule does not apply. The call site spells the `ref`.
+- **A function that answers an element takes a SEED.** Aoxn has no
+  uninitialized locals and no default value for a struct, so
+  `tvec_get(tv, i, seed)` copies `seed` into its result and overwrites it —
+  pass any value of the element type. `tvec_read(tv, i, ref x)` skips that
+  copy. A bare `None` cannot be pushed (the literal's type has no size):
+  declare the element `T | None` and push that variable.
+- **Sorting records goes through keys.** Structs have no `<`, and a
+  `fn(T, T) -> bool` parameter cannot be instantiated, so `tvec_sort` covers
+  int / float / string vectors and `tvec_sort_keyed(ref tv, ref keys)` covers
+  everything: build one int key per element in a `Vec`, sort both together
+  (`keys` comes back sorted too).
+
+```Aoxn
+zero = City(name="", pop=0)              # the seed
+cities = tvec_new()
+tvec_push(ref cities, City(name="Oslo", pop=700))
+c = tvec_get(cities, 0, zero)
+tvec_read(cities, 0, ref c)              # or straight into `c`
+c.pop = c.pop + 12
+tvec_set(cities, 0, c)
+```
+
+Indexing is unchecked, exactly like `Vec`. A `TVec` value is a handle —
+`w = tv` shares the buffer — so an inner vector read out of an outer one is a
+copy of its handle: push through it, then `tvec_set` the handle back.
+
+Demo: `examples/tvec_demo.ax`. Tests: `tests/tvec.rs`.
 
 ## csv
 

@@ -119,7 +119,9 @@ def main() -> int:
     ca = an_client_new("")
     ca.auth_token = "tok-9"
     ht = an_headers_build(ca, "", "application/json")
-    print("PASS hdr-auth " + str(find_str(ht, "Authorization: Bearer tok-9") >= 0) + str(find_str(ht, "x-api-key:") == -1) + str(find_str(ht, "Content-Type:") == -1))
+    key_h = "x-api-key:"
+    ct_h = "Content-Type:"
+    print("PASS hdr-auth " + str(find_str(ht, "Authorization: Bearer tok-9") >= 0) + str(find_str(ht, key_h) == -1) + str(find_str(ht, ct_h) == -1))
     print("PASS client-ok " + str(an_client_ok(c)) + str(an_client_ok(ca)) + str(an_client_ok(an_client_new(""))))
     print("PASS base-url " + an_client_new("k").base_url)
     # betas: comma-joined, no duplicates

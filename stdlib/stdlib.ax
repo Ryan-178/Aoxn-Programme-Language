@@ -699,14 +699,13 @@ def out_get_s(p: int) -> string:
 # `[T; N]` is fixed at compile time, so a program that must hold "however many"
 # items needs the heap. `Vec` is that: a growable array of 8-byte slots.
 #
-# The hard constraint worth stating once: Aoxn cannot take the address of a
-# struct value (`as_ptr` works on strings only) and there is no `sizeof`. So a
-# container can never copy a struct in wholesale — it moves 8-byte slots.
-# Anything wider has to be described as a number of slots, which is what
-# `VecVec` does: an inner `Vec` is exactly three slots.
-#
-# That is also why strings work as elements for free (a string IS a pointer),
-# and why "a list of structs" has to be a list of slot-tuples.
+# `Vec` moves 8-byte slots only: anything wider has to be described as a
+# number of slots, which is what `VecVec` does (an inner `Vec` is exactly
+# three slots), and strings work as elements for free (a string IS a pointer).
+# A list of STRUCTS is `stdlib/tvec.ax`'s `TVec` (unreleased, language-gaps
+# A2): it holds whole elements of any one type, sizeof(T) bytes each, and is
+# Rust-compiler-only (it needs sizeof / addr_of / ref). This file stays in
+# the plain subset so the self-hosted compiler can compile it.
 
 def vec_len(v: Vec) -> int:
     return v.len
