@@ -55,7 +55,16 @@ impl std::fmt::Display for Type {
             Type::Opt(inner) => write!(f, "{inner} | None"),
             Type::Dict(inner) => write!(f, "dict[{inner}]"),
             Type::Set(inner) => write!(f, "set[{inner}]"),
-            Type::Array { elem, len } if *len == GENERIC_LEN => write!(f, "[{elem}; N]"),
+            Type::Array { elem, len } if is_generic_len(*len) => {
+                // the compiler does not know the user's spelling here; index
+                // 0 keeps the historical `N` so existing diagnostics are
+                // byte-identical
+                match generic_len_index(*len).unwrap_or(0) {
+                    0 => write!(f, "[{elem}; N]"),
+                    1 => write!(f, "[{elem}; M]"),
+                    i => write!(f, "[{elem}; N{i}]"),
+                }
+            }
             Type::Array { elem, len } => write!(f, "[{elem}; {len}]"),
             Type::Struct(name) => write!(f, "{name}"),
             Type::Tuple(elems) => {
@@ -173,8 +182,37 @@ impl ImportedName {
 }
 
 /// sentinel array length inside a generic declaration: `[T; N]` parses to
-/// this; the monomorphizer substitutes the concrete length per instance.
+/// `GENERIC_LEN - idx`, where `idx` is the 0-based position of the length
+/// parameter in the function's `len_params` (so the FIRST length parameter is
+/// exactly `GENERIC_LEN`, the historical single-parameter value, and every
+/// single-length generic keeps its existing sentinel, mangled instance name
+/// and emitted C). The monomorphizer substitutes the concrete length per
+/// instance.
 pub const GENERIC_LEN: usize = usize::MAX;
+
+/// how many array length parameters one generic function may declare
+/// (unreleased, language-gaps B5). Bounded so the sentinel range below can
+/// never collide with a real array length.
+pub const MAX_LEN_PARAMS: usize = 16;
+
+/// the sentinel for the `idx`-th length parameter (`idx` < MAX_LEN_PARAMS)
+pub fn generic_len(idx: usize) -> usize {
+    GENERIC_LEN - idx
+}
+
+/// is this `Array.len` a generic length parameter sentinel?
+pub fn is_generic_len(len: usize) -> bool {
+    len > GENERIC_LEN - MAX_LEN_PARAMS
+}
+
+/// the 0-based length-parameter index a generic sentinel stands for
+pub fn generic_len_index(len: usize) -> Option<usize> {
+    if is_generic_len(len) {
+        Some(GENERIC_LEN - len)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug)]
 pub struct StructDecl {
@@ -189,8 +227,16 @@ pub struct FnDecl {
     /// type/length parameters: `def sort[T, N](arr: [T; N]) -> [T; N]`
     /// (empty for concrete functions; monomorphized at call sites)
     pub type_params: Vec<String>,
-    /// which type param is the array length (usable as an int constant), if any
-    pub len_param: Option<String>,
+    /// array length parameters, in order of first appearance in the
+    /// signature (`def zip[T, N, M](a: [T; N], b: [T; M])`). Each is usable
+    /// as a compile-time `int` constant in the body; empty for concrete
+    /// functions (unreleased, language-gaps B5: more than one is allowed).
+    pub len_params: Vec<String>,
+    /// `where T: Ord, U: Eq` (unreleased, language-gaps B5): operator
+    /// capabilities a type parameter must have. Checked against the concrete
+    /// type at every instantiation; names are `Eq` `Ord` `Add` `Sub` `Mul`
+    /// `Div` `Mod` `Neg` `Print`.
+    pub constraints: Vec<(String, String)>,
     pub params: Vec<Param>,
     pub ret: Type,
     pub body: Block,

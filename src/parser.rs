@@ -14,7 +14,10 @@ struct Parser {
     next_lit_id: usize,
     /// type/length parameters of the fn currently being parsed
     cur_type_params: Vec<String>,
-    /// length parameter names actually used in the current fn (v0.7: max 1)
+    /// length parameter names actually used in the current fn, in order of
+    /// first appearance; index 0 gets `GENERIC_LEN`, index i gets
+    /// `generic_len(i)` — so two different length parameters are distinct
+    /// sentinels (unreleased, language-gaps B5: more than one is allowed)
     cur_len_params: Vec<String>,
     /// `with <expr> as <name>:` (unreleased, C6): while parsing the resource
     /// expression, `as` ends the expression rather than starting a cast.
@@ -482,6 +485,44 @@ impl Parser {
         } else {
             Type::Void
         };
+        // optional `where` clause (unreleased, language-gaps B5):
+        // `def f[T](x: T) -> T where T: Eq, T: Ord` — operator capabilities a
+        // type parameter must have. `where` stays identifier-led: it is only
+        // a clause when `Ident("where")` follows the return type with a type
+        // parameter name + `:` after it; a variable called `where` keeps
+        // working (`where = 1`), and `where` at the start of a line is a
+        // variable, because the clause is parsed inline after the signature.
+        let mut constraints: Vec<(String, String)> = Vec::new();
+        if matches!(self.peek(), Tok::Ident(n) if n == "where") {
+            self.bump();
+            loop {
+                let pname = match self.bump() {
+                    Tok::Ident(n) => n,
+                    _ => return Err(self.unexpected(&Tok::Ident("type parameter name".into()))),
+                };
+                if !type_params.contains(&pname) {
+                    return Err(self.perr(pos.line, pos.col, format!(
+                        "the `where` constraint names '{pname}', which is not a type parameter of this function"
+                    )));
+                }
+                self.eat(&Tok::Colon)?;
+                let cap = match self.bump() {
+                    Tok::Ident(n) => n,
+                    _ => return Err(self.unexpected(&Tok::Ident("capability name (Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print)".into()))),
+                };
+                if !matches!(cap.as_str(), "Eq" | "Ord" | "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Neg" | "Print") {
+                    return Err(self.perr(pos.line, pos.col, format!(
+                        "unknown constraint '{cap}' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print)"
+                    )));
+                }
+                constraints.push((pname, cap));
+                if *self.peek() == Tok::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
         let body = if is_extern {
             // extern declarations have no body; the statement ends at the newline
             Block { stmts: vec![] }
@@ -489,13 +530,13 @@ impl Parser {
             self.block()?
         };
         self.cur_type_params = Vec::new();
-        let len_param = self.cur_len_params.first().cloned();
-        if self.cur_len_params.len() > 1 {
-            let n = self.cur_len_params[1].clone();
-            return Err(self.perr(pos.line, pos.col, format!("only one length parameter is supported (found '{n}' as well)")));
+        let len_params = std::mem::take(&mut self.cur_len_params);
+        if len_params.len() > MAX_LEN_PARAMS {
+            return Err(self.perr(pos.line, pos.col, format!(
+                "at most {MAX_LEN_PARAMS} array length parameters per function (found {})", len_params.len()
+            )));
         }
-        self.cur_len_params = Vec::new();
-        Ok(FnDecl { name, type_params, len_param, params, ret, body, is_extern, pos })
+        Ok(FnDecl { name, type_params, len_params, constraints, params, ret, body, is_extern, pos })
     }
 
     fn ty(&mut self) -> Result<Type, Diag> {
@@ -637,12 +678,20 @@ impl Parser {
                     Tok::Int(_) => {
                         return Err(self.perr(self.pos().line, self.pos().col, "array length must be a positive integer"))
                     }
-                    // `[T; N]` inside a generic declaration: length parameter
+                    // `[T; N]` inside a generic declaration: length parameter.
+                    // Its sentinel encodes its INDEX among the function's
+                    // length parameters, so `[T; N]` and `[U; M]` are
+                    // different lengths (unreleased, language-gaps B5) while
+                    // the first one keeps the historical `GENERIC_LEN`.
                     Tok::Ident(n) if self.cur_type_params.contains(&n) => {
-                        if !self.cur_len_params.contains(&n) {
-                            self.cur_len_params.push(n);
-                        }
-                        crate::ast::GENERIC_LEN
+                        let idx = match self.cur_len_params.iter().position(|x| *x == n) {
+                            Some(i) => i,
+                            None => {
+                                self.cur_len_params.push(n);
+                                self.cur_len_params.len() - 1
+                            }
+                        };
+                        crate::ast::generic_len(idx)
                     }
                     Tok::Ident(n) => {
                         return Err(self.perr(self.pos().line, self.pos().col, format!(

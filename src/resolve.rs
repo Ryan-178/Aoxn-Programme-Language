@@ -128,7 +128,8 @@ impl Flattened {
             .map(|f| FnDecl {
                 name: self.source_name(&f.name),
                 type_params: f.type_params.clone(),
-                len_param: f.len_param.clone(),
+                len_params: f.len_params.clone(),
+                constraints: f.constraints.clone(),
                 params: f
                     .params
                     .iter()

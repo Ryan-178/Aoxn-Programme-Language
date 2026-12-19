@@ -329,8 +329,14 @@ def main() -> int:            # FIXED shape: no parameters, -> int or -> void
 - Functions: parameters annotated, return annotation optional (void):
   `def fib(n: int) -> int:`. Default values are TRAILING only
   (`def f(a: int, b: int = 3)`); none on `extern def`/generics. Generics:
-  `def sort[T, N](arr: [T; N]) -> [T; N]` -- at most ONE length param `N`
-  (compile-time `int` inside), monomorphized per call site. `extern def
+  `def sort[T, N](arr: [T; N]) -> [T; N]` -- each `[T; N]` names its own
+  length (unreleased B5: more than one length parameter is allowed,
+  `def zip_sum[T, N, M](a: [T; N], b: [T; M])`, up to 16; each is a
+  compile-time `int` inside), monomorphized per call site. **`where`**
+  constraints (unreleased B5): `def comb[T](a: T) -> int where T: Ord,
+  T: Print` -- capabilities checked at every instantiation: `Eq` `Ord` `Add`
+  `Sub` `Mul` `Div` `Mod` `Neg` `Print` (builtins; a struct satisfies an
+  operator capability through its C5 `op_*` protocol method). `extern def
   sqrt(x: float) -> float` is C FFI: scalar types only, no body. Recursion
   and mutual recursion are fine; definition order does not matter.
 
@@ -1432,10 +1438,11 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
 - Strings are immutable byte sequences: `+` concatenates, all six comparisons
   work byte-wise, `len()` is bytes. They live in struct fields/arrays by
   shared pointer (safe: immutability); concat results leak by design.
-- **One array length parameter per function** (`def f[N](a: [T; N], ...)`;
-  multiple differently-sized arrays in one signature are still unsupported 鈥?
-  this shapes API design, e.g. the UI toolkit's table/tree take heap-backed
-  model objects instead of parallel arrays).
+- **Several array length parameters per function** (unreleased, B5):
+  `def f[T, N, M](a: [T; N], b: [T; M])` — inferred independently (sentinel
+  = `GENERIC_LEN - index`, so single-length generics keep their exact C);
+  `where` constraints are checked at instantiation. Both are Rust-compiler-only
+  (stage 2 refuses a second length and `where` by name).
 - When grammar/semantics change: update `docs/spec.md`, parser, typecheck,
   codegen, and add a test in `tests/pipeline.rs` in the same change.
 
@@ -1620,6 +1627,9 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   parser refuses dotted `def Type.name`, `p.name(...)` calls and statements
   beginning with `with` BY NAME; `tests/selfhost_cli.rs` pins the three
   refusals),
+  several array length parameters and `where` constraints (unreleased, B5;
+  stage 2 refuses a second distinct length parameter and any `where` clause
+  BY NAME; `tests/selfhost_cli.rs` pins both),
   build-command caching (run only),
   and full doctor parity (no installed-root/examples rows, no arch in
   `platform`, smoke compiles but does not capture child output). Imported

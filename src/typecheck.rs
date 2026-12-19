@@ -2413,7 +2413,9 @@ impl<'a> Tc<'a> {
             arg_types.push(t);
         }
         let mut subst_t: HashMap<String, Type> = HashMap::new();
-        let mut n: Option<usize> = None;
+        // length-parameter sentinel index -> concrete length, one entry per
+        // `[T; N]`-style parameter actually inferred at the call site
+        let mut len_subst: HashMap<usize, usize> = HashMap::new();
         for (i, at) in arg_types.iter().enumerate() {
             let g = &self.generics[name];
             // `ref x` handed to a VALUE parameter (unreleased, A1): the word
@@ -2425,7 +2427,7 @@ impl<'a> Tc<'a> {
                     name
                 )));
             }
-            if !unify(&g.params[i].ty, at, &g.type_params, &mut subst_t, &mut n) {
+            if !unify(&g.params[i].ty, at, &g.type_params, &mut subst_t, &mut len_subst) {
                 // the one mismatch worth naming: a value handed to a `ref`
                 // parameter is missing the word, not the type
                 if matches!(g.params[i].ty, Type::Ref(_)) && !matches!(at, Type::Ref(_)) {
@@ -2445,16 +2447,26 @@ impl<'a> Tc<'a> {
                 )));
             }
         }
-        let ret = subst_type(&self.generics[name].ret, &subst_t, n).map_err(|m| self.err(pos.line, pos.col, m))?;
-        let key = mangle(name, &self.generics[name].type_params, &subst_t, n);
+        let ret = subst_type(&self.generics[name].ret, &subst_t, &len_subst).map_err(|m| self.err(pos.line, pos.col, m))?;
+        let key = mangle(name, &self.generics[name].type_params, &subst_t, &len_subst, &self.generics[name].len_params);
         self.call_map.insert(call_expr as *const Expr as usize, key.clone());
         if !self.done.contains(&key) {
+            // `where` constraints (unreleased, language-gaps B5): check the
+            // concrete type bound to each constrained parameter
+            for (tp, cap) in &self.generics[name].constraints {
+                if let Some(actual) = subst_t.get(tp) {
+                    check_constraint(actual, cap, &self.sigs, self.structs).map_err(|m| self.err(pos.line, pos.col, format!(
+                        "constraint `{tp}: {cap}` of '{name}' is not satisfied by {actual}: {m}"
+                    )))?;
+                }
+            }
             self.done.insert(key.clone());
             let mut inst = self.generics[name].clone();
             inst.name = key;
             inst.type_params = Vec::new();
+            inst.constraints = Vec::new();
             for p in &mut inst.params {
-                p.ty = subst_type(&p.ty, &subst_t, n).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
+                p.ty = subst_type(&p.ty, &subst_t, &len_subst).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
                 // `ref T` is legal as a declaration; the instantiated type
                 // still has to be one a reference can name (`ref int | None`,
                 // `ref dict[int]` and `ref fn(..)` are not)
@@ -2463,8 +2475,8 @@ impl<'a> Tc<'a> {
                 }
             }
             inst.ret = ret.clone();
-            let lp = self.generics[name].len_param.clone();
-            subst_block_types(&mut inst.body, &subst_t, n, lp.as_deref()).map_err(|m| self.err(pos.line, pos.col, m))?;
+            let lps = self.generics[name].len_params.clone();
+            subst_block_types(&mut inst.body, &subst_t, &len_subst, &lps).map_err(|m| self.err(pos.line, pos.col, m))?;
             // checked in pass 4 as the same object codegen will emit
             self.queue.push_back(inst);
         }
@@ -2528,19 +2540,21 @@ impl<'a> Tc<'a> {
 // ---- generic helpers ----
 
 /// unify a declared (possibly generic) type against a concrete type;
-/// T-params fill subst_t, the length param fills n. Returns false on mismatch.
+/// T-params fill subst_t, each length-parameter sentinel fills its own
+/// entry in `len_subst` (keyed by the parameter's index — unreleased,
+/// language-gaps B5). Returns false on mismatch.
 fn unify(
     declared: &Type,
     actual: &Type,
     params: &[String],
     subst_t: &mut HashMap<String, Type>,
-    n: &mut Option<usize>,
+    len_subst: &mut HashMap<usize, usize>,
 ) -> bool {
     match declared {
         // a `ref` unifies with a `ref` only, element-wise (unreleased, A1):
         // `def swap[T](a: ref T, b: ref T)` binds T to the object type
         Type::Ref(de) => match actual {
-            Type::Ref(ae) => unify(de, ae, params, subst_t, n),
+            Type::Ref(ae) => unify(de, ae, params, subst_t, len_subst),
             _ => false,
         },
         // a type parameter binds to a VALUE type: `def f[T](x: T)` is never
@@ -2554,21 +2568,25 @@ fn unify(
                 true
             }
         },
-        Type::Array { elem: de, len: GENERIC_LEN } => match actual {
+        Type::Array { elem: de, len: dl } if is_generic_len(*dl) => match actual {
             Type::Array { elem: ae, len: al } => {
-                if let Some(prev) = *n {
-                    if prev != *al {
-                        return false;
+                let idx = generic_len_index(*dl).unwrap_or(0);
+                match len_subst.get(&idx) {
+                    Some(&prev) => {
+                        if prev != *al {
+                            return false;
+                        }
                     }
-                } else {
-                    *n = Some(*al);
+                    None => {
+                        len_subst.insert(idx, *al);
+                    }
                 }
-                unify(de, ae, params, subst_t, n)
+                unify(de, ae, params, subst_t, len_subst)
             }
             _ => false,
         },
         Type::Array { elem: de, len: dl } => match actual {
-            Type::Array { elem: ae, len: al } if dl == al => unify(de, ae, params, subst_t, n),
+            Type::Array { elem: ae, len: al } if dl == al => unify(de, ae, params, subst_t, len_subst),
             _ => false,
         },
         // a generic parameter may sit inside a tuple: `def f[T](p: (T, int))`
@@ -2576,29 +2594,37 @@ fn unify(
             Type::Tuple(aelems) if delems.len() == aelems.len() => delems
                 .iter()
                 .zip(aelems)
-                .all(|(d, a)| unify(d, a, params, subst_t, n)),
+                .all(|(d, a)| unify(d, a, params, subst_t, len_subst)),
             _ => false,
         },
         // `def f[T](s: set[T])` binds T to the ELEMENT type (unreleased, E7)
         Type::Set(de) => match actual {
-            Type::Set(ae) => unify(de, ae, params, subst_t, n),
+            Type::Set(ae) => unify(de, ae, params, subst_t, len_subst),
             _ => false,
         },
         _ => declared == actual,
     }
 }
 
-/// substitute type params (T) and the length param (GENERIC_LEN sentinel)
-fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, n: Option<usize>) -> Result<Type, String> {
+/// substitute type params (T) and every length-parameter sentinel.
+/// `len_subst` maps a length parameter's INDEX to its concrete length
+/// (unreleased, language-gaps B5: more than one length parameter).
+fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, len_subst: &HashMap<usize, usize>) -> Result<Type, String> {
     match t {
         Type::Struct(d) => Ok(subst_t.get(d).cloned().unwrap_or_else(|| t.clone())),
-        Type::Ref(inner) => Ok(Type::Ref(Box::new(subst_type(inner, subst_t, n)?))),
+        Type::Ref(inner) => Ok(Type::Ref(Box::new(subst_type(inner, subst_t, len_subst)?))),
         Type::Array { elem, len } => {
-            let e = subst_type(elem, subst_t, n)?;
-            let l = if *len == GENERIC_LEN {
-                match n {
-                    Some(v) => v,
-                    None => return Err("cannot infer array length N (use it in a parameter)".into()),
+            let e = subst_type(elem, subst_t, len_subst)?;
+            let l = if is_generic_len(*len) {
+                let idx = generic_len_index(*len).unwrap_or(0);
+                match len_subst.get(&idx) {
+                    Some(&v) => v,
+                    None => {
+                        return Err(match idx {
+                            0 => "cannot infer array length N (use it in a parameter)".into(),
+                            i => format!("cannot infer array length {} (use it in a parameter)", generic_len_name(i)),
+                        })
+                    }
                 }
             } else {
                 *len
@@ -2608,14 +2634,67 @@ fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, n: Option<usize>) -> Re
         Type::Tuple(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for e in elems {
-                out.push(subst_type(e, subst_t, n)?);
+                out.push(subst_type(e, subst_t, len_subst)?);
             }
             Ok(Type::Tuple(out))
         }
-        Type::Set(inner) => Ok(Type::Set(Box::new(subst_type(inner, subst_t, n)?))),
-        Type::Dict(inner) => Ok(Type::Dict(Box::new(subst_type(inner, subst_t, n)?))),
+        Type::Set(inner) => Ok(Type::Set(Box::new(subst_type(inner, subst_t, len_subst)?))),
+        Type::Dict(inner) => Ok(Type::Dict(Box::new(subst_type(inner, subst_t, len_subst)?))),
         other => Ok(other.clone()),
     }
+}
+
+/// the display name of a length-parameter index: N, M, N2, N3 ... (mirrors
+/// `Type`'s Display so diagnostics and resolved bodies agree)
+fn generic_len_name(idx: usize) -> String {
+    match idx {
+        0 => "N".to_string(),
+        1 => "M".to_string(),
+        i => format!("N{i}"),
+    }
+}
+
+/// Check one `where` capability (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`,
+/// `Mod`, `Neg`, `Print`) against a concrete type (unreleased, language-gaps
+/// B5). A builtin type satisfies it from its own operators; a struct
+/// satisfies an operator capability through its protocol method (`op_eq`,
+/// `op_lt`, ... — unreleased C5) declared in `sigs`.
+fn check_constraint(
+    t: &Type,
+    cap: &str,
+    sigs: &SigMap,
+    structs: &StructTable,
+) -> Result<(), String> {
+    let ok = match cap {
+        "Eq" => matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str | Type::Set(_)),
+        "Ord" => matches!(t, Type::Int | Type::Float | Type::Str),
+        "Add" | "Sub" | "Mul" | "Div" | "Neg" => matches!(t, Type::Int | Type::Float),
+        "Mod" => matches!(t, Type::Int),
+        "Print" => t.is_printable(),
+        other => return Err(format!("unknown capability '{other}'")),
+    };
+    if ok {
+        return Ok(());
+    }
+    if let Type::Struct(s) = t {
+        let proto = match cap {
+            "Eq" => Some("op_eq"),
+            "Ord" => Some("op_lt"),
+            "Add" => Some("op_add"),
+            "Sub" => Some("op_sub"),
+            "Mul" => Some("op_mul"),
+            "Div" => Some("op_div"),
+            "Mod" => Some("op_mod"),
+            "Neg" => Some("op_neg"),
+            _ => None,
+        };
+        if let Some(proto) = proto {
+            if structs.contains_key(s) && sigs.contains_key(&format!("{s}.{proto}")) {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!("{t} does not satisfy `{cap}`"))
 }
 
 /// may a value of type `actual` be stored where `declared` is expected?
@@ -2660,7 +2739,7 @@ fn narrow_target(cond: &Expr, scopes: &Scopes) -> Option<(String, Type, Type)> {
 
 fn has_generic_len(t: &Type) -> bool {
     match t {
-        Type::Array { elem, len } => *len == GENERIC_LEN || has_generic_len(elem),
+        Type::Array { elem, len } => is_generic_len(*len) || has_generic_len(elem),
         Type::Tuple(elems) => elems.iter().any(has_generic_len),
         Type::Ref(inner) => has_generic_len(inner),
         Type::Set(inner) | Type::Dict(inner) | Type::Opt(inner) => has_generic_len(inner),
@@ -2751,149 +2830,178 @@ fn first_var_naming(e: &Expr, is_forbidden: &dyn Fn(&str) -> bool) -> Option<Str
     }
 }
 
-fn subst_block_types(block: &mut Block, subst_t: &HashMap<String, Type>, n: Option<usize>, len_param: Option<&str>) -> Result<(), String> {
+fn subst_block_types(
+    block: &mut Block,
+    subst_t: &HashMap<String, Type>,
+    len_subst: &HashMap<usize, usize>,
+    len_params: &[String],
+) -> Result<(), String> {
     for stmt in &mut block.stmts {
-        subst_stmt_types(stmt, subst_t, n, len_param)?;
+        subst_stmt_types(stmt, subst_t, len_subst, len_params)?;
     }
     Ok(())
 }
 
-fn subst_stmt_types(stmt: &mut Stmt, subst_t: &HashMap<String, Type>, n: Option<usize>, len_param: Option<&str>) -> Result<(), String> {
+fn subst_stmt_types(
+    stmt: &mut Stmt,
+    subst_t: &HashMap<String, Type>,
+    len_subst: &HashMap<usize, usize>,
+    len_params: &[String],
+) -> Result<(), String> {
     match stmt {
         Stmt::Let { ty: Some(t), expr, .. } => {
-            *t = subst_type(t, subst_t, n)?;
-            subst_expr(expr, subst_t, n, len_param)
+            *t = subst_type(t, subst_t, len_subst)?;
+            subst_expr(expr, subst_t, len_subst, len_params)
         }
         Stmt::Let { expr, .. } => {
-            subst_expr(expr, subst_t, n, len_param)
+            subst_expr(expr, subst_t, len_subst, len_params)
         }
         Stmt::Assign { target, expr, .. } => {
-            subst_expr(target, subst_t, n, len_param)?;
-            subst_expr(expr, subst_t, n, len_param)
+            subst_expr(target, subst_t, len_subst, len_params)?;
+            subst_expr(expr, subst_t, len_subst, len_params)
         }
         Stmt::If { cond, then_block, else_block, .. } => {
-            subst_expr(cond, subst_t, n, len_param)?;
-            subst_block_types(then_block, subst_t, n, len_param)?;
+            subst_expr(cond, subst_t, len_subst, len_params)?;
+            subst_block_types(then_block, subst_t, len_subst, len_params)?;
             if let Some(eb) = else_block {
-                subst_block_types(eb, subst_t, n, len_param)?;
+                subst_block_types(eb, subst_t, len_subst, len_params)?;
             }
             Ok(())
         }
         Stmt::While { cond, body, .. } => {
-            subst_expr(cond, subst_t, n, len_param)?;
-            subst_block_types(body, subst_t, n, len_param)
+            subst_expr(cond, subst_t, len_subst, len_params)?;
+            subst_block_types(body, subst_t, len_subst, len_params)
         }
         Stmt::For { iter, body, .. } => {
             match iter {
                 ForIter::Range(args) => {
                     for a in args {
-                        subst_expr(a, subst_t, n, len_param)?;
+                        subst_expr(a, subst_t, len_subst, len_params)?;
                     }
                 }
-                ForIter::Array(e) | ForIter::Dict(e) => subst_expr(e, subst_t, n, len_param)?,
+                ForIter::Array(e) | ForIter::Dict(e) => subst_expr(e, subst_t, len_subst, len_params)?,
             }
-            subst_block_types(body, subst_t, n, len_param)
+            subst_block_types(body, subst_t, len_subst, len_params)
         }
         Stmt::Return { expr: Some(e), .. } => {
-            subst_expr(e, subst_t, n, len_param)
+            subst_expr(e, subst_t, len_subst, len_params)
         }
         Stmt::ExprStmt { expr } => {
-            subst_expr(expr, subst_t, n, len_param)
+            subst_expr(expr, subst_t, len_subst, len_params)
         }
         Stmt::With { expr, body, .. } => {
-            subst_expr(expr, subst_t, n, len_param)?;
-            subst_block_types(body, subst_t, n, len_param)
+            subst_expr(expr, subst_t, len_subst, len_params)?;
+            subst_block_types(body, subst_t, len_subst, len_params)
         }
         _ => Ok(()),
     }
 }
 
-/// replace the length parameter with its concrete int constant in expressions,
-/// and a `sizeof(T)` operand with its instantiated type (unreleased)
-fn subst_expr(e: &mut Expr, subst_t: &HashMap<String, Type>, n: Option<usize>, len_param: Option<&str>) -> Result<(), String> {
+/// replace every length parameter with its concrete int constant in
+/// expressions, and a `sizeof(T)` operand with its instantiated type
+/// (unreleased). `len_params` maps each length parameter NAME to its index
+/// into `len_subst` (unreleased, language-gaps B5).
+fn subst_expr(
+    e: &mut Expr,
+    subst_t: &HashMap<String, Type>,
+    len_subst: &HashMap<usize, usize>,
+    len_params: &[String],
+) -> Result<(), String> {
     if let Expr::SizeOf { ty, .. } = e {
-        *ty = subst_type(ty, subst_t, n)?;
+        *ty = subst_type(ty, subst_t, len_subst)?;
         return Ok(());
     }
     match e {
-        Expr::Var { name, .. } if Some(name.as_str()) == len_param && n.is_some() => {
-            *e = Expr::Int(n.unwrap() as i64, Pos { line: 0, col: 0, file: u32::MAX });
+        Expr::Var { name, .. } => {
+            if let Some(idx) = len_params.iter().position(|p| p == name) {
+                if let Some(&v) = len_subst.get(&idx) {
+                    *e = Expr::Int(v as i64, Pos { line: 0, col: 0, file: u32::MAX });
+                }
+            }
         }
-        Expr::Unary { expr, .. } | Expr::RefOf { expr, .. } => subst_expr(expr, subst_t, n, len_param)?,
+        Expr::Unary { expr, .. } | Expr::RefOf { expr, .. } => subst_expr(expr, subst_t, len_subst, len_params)?,
         Expr::Binary { lhs, rhs, .. } => {
-            subst_expr(lhs, subst_t, n, len_param)?;
-            subst_expr(rhs, subst_t, n, len_param)?;
+            subst_expr(lhs, subst_t, len_subst, len_params)?;
+            subst_expr(rhs, subst_t, len_subst, len_params)?;
         }
         Expr::Index { arr, idx, .. } => {
-            subst_expr(arr, subst_t, n, len_param)?;
-            subst_expr(idx, subst_t, n, len_param)?;
+            subst_expr(arr, subst_t, len_subst, len_params)?;
+            subst_expr(idx, subst_t, len_subst, len_params)?;
         }
         Expr::Slice { base, from, to, .. } => {
-            subst_expr(base, subst_t, n, len_param)?;
+            subst_expr(base, subst_t, len_subst, len_params)?;
             if let Some(f) = from {
-                subst_expr(f, subst_t, n, len_param)?;
+                subst_expr(f, subst_t, len_subst, len_params)?;
             }
             if let Some(t) = to {
-                subst_expr(t, subst_t, n, len_param)?;
+                subst_expr(t, subst_t, len_subst, len_params)?;
             }
         }
         Expr::IfExp { then_expr, cond, else_expr, .. } => {
-            subst_expr(cond, subst_t, n, len_param)?;
-            subst_expr(then_expr, subst_t, n, len_param)?;
-            subst_expr(else_expr, subst_t, n, len_param)?;
+            subst_expr(cond, subst_t, len_subst, len_params)?;
+            subst_expr(then_expr, subst_t, len_subst, len_params)?;
+            subst_expr(else_expr, subst_t, len_subst, len_params)?;
         }
-        Expr::Field { obj, .. } => subst_expr(obj, subst_t, n, len_param)?,
+        Expr::Field { obj, .. } => subst_expr(obj, subst_t, len_subst, len_params)?,
         Expr::ArrayLit { elems, .. } => {
             for x in elems {
-                subst_expr(x, subst_t, n, len_param)?;
+                subst_expr(x, subst_t, len_subst, len_params)?;
             }
         }
-        Expr::ArrayRep { elem, .. } => subst_expr(elem, subst_t, n, len_param)?,
+        Expr::ArrayRep { elem, .. } => subst_expr(elem, subst_t, len_subst, len_params)?,
         Expr::Comp { key, expr, iter, cond, .. } => {
-            subst_expr(iter, subst_t, n, len_param)?;
+            subst_expr(iter, subst_t, len_subst, len_params)?;
             if let Some(k) = key {
-                subst_expr(k, subst_t, n, len_param)?;
+                subst_expr(k, subst_t, len_subst, len_params)?;
             }
-            subst_expr(expr, subst_t, n, len_param)?;
+            subst_expr(expr, subst_t, len_subst, len_params)?;
             if let Some(c) = cond {
-                subst_expr(c, subst_t, n, len_param)?;
+                subst_expr(c, subst_t, len_subst, len_params)?;
             }
         }
         Expr::DictLit { entries, .. } => {
             for (k, v) in entries {
-                subst_expr(k, subst_t, n, len_param)?;
-                subst_expr(v, subst_t, n, len_param)?;
+                subst_expr(k, subst_t, len_subst, len_params)?;
+                subst_expr(v, subst_t, len_subst, len_params)?;
             }
         }
         Expr::SetLit { elems, .. } => {
             for e in elems {
-                subst_expr(e, subst_t, n, len_param)?;
+                subst_expr(e, subst_t, len_subst, len_params)?;
             }
         }
         Expr::Call { args, .. } => {
             for a in args {
-                subst_expr(&mut a.value, subst_t, n, len_param)?;
+                subst_expr(&mut a.value, subst_t, len_subst, len_params)?;
             }
         }
         Expr::MethodCall { recv, args, .. } => {
-            subst_expr(recv, subst_t, n, len_param)?;
+            subst_expr(recv, subst_t, len_subst, len_params)?;
             for a in args {
-                subst_expr(&mut a.value, subst_t, n, len_param)?;
+                subst_expr(&mut a.value, subst_t, len_subst, len_params)?;
             }
         }
         Expr::StructLit { fields, .. } => {
             for (_, fe) in fields {
-                subst_expr(fe, subst_t, n, len_param)?;
+                subst_expr(fe, subst_t, len_subst, len_params)?;
             }
         }
-        Expr::Cast { expr, .. } => subst_expr(expr, subst_t, n, len_param)?,
+        Expr::Cast { expr, .. } => subst_expr(expr, subst_t, len_subst, len_params)?,
         _ => {}
     }
     Ok(())
 }
 
-/// deterministic mangled name for an instance: `name.<slug>.<len>`
-fn mangle(name: &str, params: &[String], subst_t: &HashMap<String, Type>, n: Option<usize>) -> String {
+/// deterministic mangled name for an instance: `name.<slug>...<len0>...<lenK>`
+/// — the length suffixes are in length-parameter order (unreleased B5; a
+/// single length parameter keeps the one-suffix spelling exactly).
+fn mangle(
+    name: &str,
+    params: &[String],
+    subst_t: &HashMap<String, Type>,
+    len_subst: &HashMap<usize, usize>,
+    len_params: &[String],
+) -> String {
     let mut key = String::from(name);
     for p in params {
         match subst_t.get(p) {
@@ -2907,9 +3015,11 @@ fn mangle(name: &str, params: &[String], subst_t: &HashMap<String, Type>, n: Opt
             }
         }
     }
-    if let Some(len) = n {
-        key.push('.');
-        key.push_str(&len.to_string());
+    for (idx, _) in len_params.iter().enumerate() {
+        if let Some(len) = len_subst.get(&idx) {
+            key.push('.');
+            key.push_str(&len.to_string());
+        }
     }
     key
 }

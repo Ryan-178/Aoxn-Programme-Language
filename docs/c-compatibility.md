@@ -119,7 +119,10 @@ the selfhost parser refuses the `set[...]` type spelling and a `{a, b}` literal
 accepts the same source). Struct methods and operator overloading (unreleased,
 C4/C5) and `with` statements (C6) are Rust-compiler-only too: the selfhost
 parser refuses a dotted `def Type.name`, a `p.name(...)` call and a statement
-beginning with `with` **by name**. Embedded NUL escapes and
+beginning with `with` **by name**. Multiple array length parameters and
+`where` constraints (unreleased, B5) are likewise Rust-compiler-only: the
+selfhost parser refuses a second distinct length parameter and any `where`
+clause **by name**. Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same
@@ -282,7 +285,8 @@ externs, variadic externs, `sizeof`, taking a struct address, general references
 (the Rust compiler's non-escaping `ref` parameters and bindings have no selfhost
 mirror; storable or returnable references exist nowhere),
 `set[T]` / `dict[V]` / tuple / comprehension selfhost mirrors, struct methods,
-operator overloading, `with`, closures or GC. Porting newer Rust-only language features into selfhost is a
+operator overloading, `with`, multiple array length parameters / `where`
+constraints, closures or GC. Porting newer Rust-only language features into selfhost is a
 separate project. Documentation cleanup outside this compatibility boundary and
 changes to the frozen `wiki/` are not part of this work.
 

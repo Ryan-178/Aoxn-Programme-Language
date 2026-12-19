@@ -699,6 +699,13 @@ def parse_fn(p: PState, is_extern: int) -> PState:
         ret = p.res_node
     p = append_child(p, n, ret)
 
+    # `where T: Ord` (unreleased, language-gaps B5) is Rust-compiler-only:
+    # the stage-2 parser has no constraint layer. Refuse BY NAME so stage 2
+    # cannot read `where` as the start of the body or a variable.
+    if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "where":
+        p.res_node = n
+        return perr(p, "`where` constraints are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+
     if is_extern == 1:
         p.res_node = n
         return p
@@ -927,6 +934,13 @@ def parse_ty(p: PState) -> PState:
                 i = i + 1
             if found == 0:
                 return perr(p, "unknown array length '" + nname + "'")
+            # more than one array length parameter (unreleased, language-gaps
+            # B5) is Rust-compiler-only: stage 2 carries ONE length per
+            # function, so a second distinct name would be silently collapsed
+            # into the first. Refuse it BY NAME.
+            if p.cur_len_param != "" and p.cur_len_param != nname:
+                return perr(p, "more than one array length parameter is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+            p.cur_len_param = nname
             ln = -1
             lname = nname
             p = pbump(p)

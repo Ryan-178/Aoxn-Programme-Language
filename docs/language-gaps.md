@@ -24,7 +24,7 @@
 | **B2** ~~`dict[V]` 单值类型 + **O(n) 查找**~~ —— **unreleased 已落地**（每类型开放寻址索引；单值类型不变） | 「一个设置表，不是一个数据库」 | 大规模映射（会话、路由表、词表） |
 | **B3** ~~没有元组 / 多返回值~~ —— **unreleased 已落地**（Rust 编译器；`(A, B)` 类型、`a, b = f()` 解构） | `def f() -> int` 只能返回一个 | 大量自然的 API 形态 |
 | **B4** 没有命名空间，`import` 全部合并 | 重名是**硬错误** | 46 个模块的规模化（**v0.43.0 已解决**） |
-| **B5** 泛型只按 (类型, 长度) 单态化，无约束 | 长度是类型的一部分 | 通用容器、numpy 分发 |
+| **B5** ~~泛型只按 (类型, 长度) 单态化，无约束~~ —— **unreleased 已落地**（多长度参数 `[T; N]`/`[T; M]` + `where T: Ord` 约束） | 长度是类型的一部分 | 通用容器、numpy 分发 |
 | **C1** ~~extern 拒绝 fn-ptr 参数~~ —— **unreleased 已闭合**（`fn(...) -> ...` 参数就是真正的 C 函数指针） | ~~但有逃生口（见 §3）~~ | ~~线程~~ ——实际不挡；`qsort` 等回调 C API 直接可调 |
 | **C2** 没有闭包 / lambda | 函数指针只指顶层函数 | 回调生态、装饰器 |
 | **C3** 没有 `yield` / 生成器 | | itertools 惰性、游标 |
@@ -400,11 +400,33 @@ stdlib 每加一个模块都在给未来的自己挖坑**。
 stage-2 自举编译器只有语法镜像、没有绑定层——选择性导入在 stage-2 **报错**
 而不是静默合并，见 `selfhost/parser.ax` 的注释。
 
-### B5 泛型只按 (类型, 长度) 单态化，且无约束
+### B5 泛型只按 (类型, 长度) 单态化，且无约束 —— **unreleased 已落地多长度参数 + `where` 约束**
 
-**缺什么**　`docs/spec.md:158`：「**At most one length parameter per
-function**」。长度是**类型的一部分**（`[T; N]`），泛型按 (类型, 长度)
-各编一份（`docs/spec.md:161`）。
+**unreleased 的实现**　两件事都已落地（Rust 编译器）：
+
+- **多个数组长度参数**。`def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int`
+  里 `[T; N]` 与 `[T; M]` 各自推自己的长度，互不要求相等（`[1, 2]` 和
+  `[3, 4, 5]` 可以在同一次调用里出现）。实现方式是 `Type::Array.len` 沿用
+  哨兵值但带索引：第 i 个长度参数是 `GENERIC_LEN - i`（第 0 个仍是
+  `GENERIC_LEN`，所以所有单长度泛型的哨兵、实例名与发射的 C 都逐字节不变）；
+  `FnDecl.len_params: Vec<String>`、`unify`/`subst_type`/`subst_expr`/`mangle`
+  都按这个索引各自保存与替换（`len_subst: HashMap<usize, usize>`），上限
+  `MAX_LEN_PARAMS = 16`。`_` 下不要把它和 `len_param: Option<String>` 搞混——
+  后者已删。
+- **`where` 约束**。`def comb[T](a: T, b: T) -> int where T: Ord, T: Print`
+  要求在**每次实例化**时具体类型满足能力：`Eq`（int/float/bool/string 或声明
+  了 `op_eq` 的 struct）、`Ord`（int/float/string 或 `op_lt`）、`Add` `Sub`
+  `Mul` `Div` `Neg`（int/float 或对应 `op_*` 协议方法）、`Mod`（int 或
+  `op_mod`）、`Print`（int/float/bool/string）。不满足是 `type` 错误并点名
+  约束、参数与类型。约束是**调用方承诺**，不改变 body 内的运算符解析；body
+  仍由自己的检查逐实例验证。
+- **自举边界**：stage-2 解析器按名拒绝「第二个不同的数组长度参数」与
+  `where` 约束（`selfhost/parser.ax`，`tests/selfhost_cli.rs` 钉住拒绝且
+  Rust 接受同一源码）。
+
+**原缺口记录（历史）**　`docs/spec.md:158` 的「At most one length parameter
+per function」；长度是类型的一部分、泛型按 (类型, 长度) 各编一份；长度参数
+只能出现在 header 里。挡住的东西与代价原文如下。
 
 **挡住了什么**
 
@@ -416,7 +438,11 @@ function**」。长度是**类型的一部分**（`[T; N]`），泛型按 (类�
   结果取决于实例化**。numpy 的 dtype 分发要落地，只能按 dtype 各一个类型
   （`f64arr` / `i64arr`），靠单态化让同一份算法为每种类型各编一遍。
 
-**代价　大**（约束泛型要重写实例化算法和所有调用点的推断）。
+**代价　大**（约束泛型要重写实例化算法和所有调用点的推断）。—— 落地后的
+实际改动在 `src/ast.rs`（`len_params`、`constraints`、`generic_len` 哨兵）、
+`src/parser.rs`、`src/typecheck.rs`（`unify`/`subst_*`/`mangle`/
+`check_constraint`）、`src/testcmd.rs`、`src/resolve.rs` 等；没有改 call site
+的推断算法，但约束检查确实接在了实例化处。
 
 ---
 

@@ -5,6 +5,36 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Language-gaps batch 5: multiple array length parameters and `where` constraints (B5)
+
+- **Several array length parameters per generic function**:
+  `def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int` — each `[T; N]`
+  names its own length, inferred independently from the arguments (the two
+  lengths may differ in one call). Implemented by encoding the length
+  parameter's index in the existing sentinel (`GENERIC_LEN - i`, so the first
+  keeps the historical value; single-length generics keep their instance
+  names and emitted C byte-for-byte), `FnDecl.len_params: Vec<String>`, and a
+  `len_subst: HashMap<usize, usize>` threaded through `unify`, `subst_type`,
+  `subst_expr` and `mangle`. Up to 16 length parameters per function.
+- **`where` constraints**: `def comb[T](a: T, b: T) -> int where T: Ord,
+  T: Print`. Capabilities checked at every instantiation against the concrete
+  type bound to the parameter: `Eq` (int/float/bool/string/set, or a struct
+  with `op_eq`), `Ord` (int/float/string, or `op_lt`), `Add` `Sub` `Mul` `Div`
+  `Neg` (int/float, or the matching `op_*` protocol method), `Mod` (int or
+  `op_mod`), `Print` (printable). An unsatisfied constraint is a `type` error
+  naming the constraint, parameter and type; an unknown capability or a
+  non-type-parameter name is a parse error. A constraint is a caller-side
+  promise; the body is still checked by its own per-instance rules.
+- The selfhost parser refuses a second distinct length parameter and any
+  `where` clause **by name** (`tests/selfhost_cli.rs` pins the refusals and
+  that Rust accepts the same sources). Single-length generics and programs
+  without `where` emit byte-identical C.
+- Docs: spec §Generic functions rewritten; language-gaps B5 row + section +
+  priority note; c-compatibility; AGENTS.md; this entry. Tests:
+  `generic_functions_take_multiple_length_parameters`,
+  `where_constraints_check_capabilities` (tests/pipeline.rs);
+  `tests/ts_parse.rs` updated for `len_params`.
+
 ### Language-gaps batch 4: struct methods (C4), operator overloading (C5), `with` (C6)
 
 - **Methods on struct types (C4, method half)**: a method is an ordinary

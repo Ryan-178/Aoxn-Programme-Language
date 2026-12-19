@@ -946,7 +946,7 @@ impl<'a> GenC<'a> {
     fn register_type(&mut self, t: &Type) {
         match t {
             Type::Array { elem, len } => {
-                if *len == GENERIC_LEN {
+                if is_generic_len(*len) {
                     return; // unreachable post-monomorphization
                 }
                 let name = Self::typedef_name(elem, *len);
@@ -1030,7 +1030,7 @@ impl<'a> GenC<'a> {
                 format!("{} (*)({})", self.c_type(ret), args)
             }
             Type::Array { elem, len } => {
-                if *len == GENERIC_LEN {
+                if is_generic_len(*len) {
                     return "void*".to_string(); // unreachable post-monomorphization
                 }
                 let name = Self::typedef_name(elem, *len);
@@ -1449,7 +1449,7 @@ impl<'a> GenC<'a> {
 
     fn type_dep_ids(t: &Type, out: &mut Vec<String>) {
         match t {
-            Type::Array { elem, len } if *len != GENERIC_LEN => {
+            Type::Array { elem, len } if !is_generic_len(*len) => {
                 out.push(format!("t:{}", Self::typedef_name(elem, *len)));
                 Self::type_dep_ids(elem, out);
             }

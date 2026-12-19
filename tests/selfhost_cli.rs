@@ -693,6 +693,36 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
     let out = ctx.invoke(&rust_cli, &["check", "method_decl.ax"]);
     status(&out, 0, "rust check method_decl.ax");
 
+    // B5 (unreleased): more than one array length parameter and `where`
+    // constraints are Rust-compiler-only; stage 2 refuses both BY NAME.
+    for (file, src, needle) in [
+        (
+            "multilen.ax",
+            "def f[T, N, M](a: [T; N], b: [T; M]) -> int:\n    return N + M\n\ndef main() -> int:\n    print(f([1, 2], [3]))\n    return 0\n",
+            "more than one array length parameter is not supported by the self-hosted compiler",
+        ),
+        (
+            "where_clause.ax",
+            "def m[T](a: T, b: T) -> T where T: Ord:\n    if a < b:\n        return b\n    return a\n\ndef main() -> int:\n    print(m(1, 2))\n    return 0\n",
+            "`where` constraints are not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+    }
+    // ... and the Rust compiler accepts both
+    for file in ["multilen.ax", "where_clause.ax"] {
+        let out = ctx.invoke(&rust_cli, &["check", file]);
+        status(&out, 0, &format!("rust check {file}"));
+    }
+
     // The socket stdlib module must be buildable by the selfhost CLI with the
     // same link contract as the Rust compiler.
     let sock_exe = format!("sock{}", exe_suffix());

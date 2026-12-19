@@ -302,10 +302,13 @@ impl Parser {
         for p in &params {
             self.vars.insert(p.name.clone(), p.ty.clone());
         }
-        // the pipeline's generic mechanism carries ONE array length
-        // parameter per function; synthesize it for `T[]` signatures
+        // the TS-M1 front end still synthesizes ONE array length parameter
+        // per function for `T[]` signatures (independent lengths per parameter
+        // are a TS-M2 concern; the core compiler now allows several length
+        // parameters — unreleased, language-gaps B5)
         let array_params = params.iter().filter(|p| matches!(p.ty, Type::Array { .. })).count();
-        let len_param = if self.saw_array_len {
+        let mut len_params: Vec<String> = Vec::new();
+        if self.saw_array_len {
             if array_params > 1 {
                 return Err(self.err_here(
                     "multiple array parameters share one length parameter in TS-M1; independent lengths land with the S2b slice",
@@ -322,15 +325,14 @@ impl Parser {
             }
             type_params.push(n.clone());
             self.saw_array_len = false;
-            Some(n)
-        } else {
-            None
-        };
+            len_params.push(n);
+        }
         let body = self.block()?;
         Ok(FnDecl {
             name,
             type_params,
-            len_param,
+            len_params,
+            constraints: Vec::new(),
             params,
             ret,
             body,

@@ -7395,3 +7395,103 @@ fn with_statement_releases_deterministically() {
         assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
     }
 }
+
+// ---- B5: several array length parameters + `where` constraints ----
+
+/// `def f[T, N, M](a: [T; N], b: [T; M])` — two independent length
+/// parameters. Each is a compile-time int constant in the body; they do
+/// not have to be equal.
+#[test]
+fn generic_functions_take_multiple_length_parameters() {
+    let out = build_and_run(
+        r#"
+        def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int:
+            print(N, M)
+            return N + M
+
+        def both[T, N, M](a: [T; N], b: [T; M]) -> int:
+            i = 0
+            while i < N:
+                print(a[i])
+                i = i + 1
+            j = 0
+            while j < M:
+                print(b[j])
+                j = j + 1
+            return N * 10 + M
+
+        def keep[T, N, M](a: [T; N], b: [T; M]) -> [T; N]:
+            return a
+
+        def main() -> int:
+            print(zip_sum([1, 2], [3, 4, 5]))
+            print(zip_sum([1.5, 2.5], [3.0]))
+            print(both([1, 2], [9, 8, 7]))
+            r = keep([1, 2], [3, 4, 5])
+            print(len(r), r[0], r[1])
+            return 0
+        "#,
+    );
+    assert_eq!(out, "2 3\n5\n2 1\n3\n1\n2\n9\n8\n7\n23\n2 1 2\n");
+
+    // a length parameter whose name is not in the header is still refused
+    let msg = expect_compile_error("def f[T](a: [T; N]) -> int:\n    return N\n\ndef main() -> int:\n    return f([1])\n");
+    assert!(msg.contains("unknown array length 'N'"), "{msg}");
+}
+
+/// `where T: Ord, U: Eq` — capability constraints checked at every
+/// instantiation. A builtin type satisfies a capability from its own
+/// operators; a struct satisfies an operator capability through its C5
+/// protocol method (`op_eq`, `op_lt`, ...).
+#[test]
+fn where_constraints_check_capabilities() {
+    let out = build_and_run(
+        r#"
+        def comb[T](a: T, b: T) -> int where T: Ord, T: Print:
+            print(a, b)
+            if a < b:
+                return 1
+            return 0
+
+        struct Box:
+            v: int
+
+        def Box.op_eq(self: Box, o: Box) -> bool:
+            return self.v == o.v
+
+        def same[T](a: T, b: T) -> bool where T: Eq:
+            return a == b
+
+        def main() -> int:
+            print(comb(1, 2))
+            print(comb("a", "b"))
+            print(same(Box(v=1), Box(v=1)))
+            print(same(3, 4))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "1 2\n1\na b\n1\ntrue\nfalse\n");
+
+    let cases = [
+        (
+            "def m[T](a: T, b: T) -> T where T: Ord:\n    if a < b:\n        return b\n    return a\n\nstruct P:\n    v: int\n\ndef main() -> int:\n    print(m(P(v=1), P(v=2)).v)\n    return 0\n",
+            "constraint `T: Ord` of 'm' is not satisfied by P",
+        ),
+        (
+            "def m[T](a: T) -> int where T: Add:\n    return 1\n\ndef main() -> int:\n    print(m(\"x\"))\n    return 0\n",
+            "constraint `T: Add` of 'm' is not satisfied by string",
+        ),
+        (
+            "def m[T](a: T) -> int where U: Eq:\n    return 1\n\ndef main() -> int:\n    return 0\n",
+            "the `where` constraint names 'U', which is not a type parameter",
+        ),
+        (
+            "def m[T](a: T) -> int where T: Bogus:\n    return 1\n\ndef main() -> int:\n    return 0\n",
+            "unknown constraint 'Bogus'",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}

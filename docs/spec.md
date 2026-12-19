@@ -172,7 +172,7 @@ print(f"braces: {{literal}}")             # braces: {literal}
 ## Generic functions
 
 ```Aoxn
-def sort[T, N](arr: [T; N]) -> [T; N]:
+def sort[T, N](arr: [T; N]) -> [T; N] where T: Ord:
     result = arr
     for i in range(N):
         for j in range(N - 1 - i):
@@ -182,26 +182,50 @@ def sort[T, N](arr: [T; N]) -> [T; N]:
                 result[j + 1] = t
     return result
 
+# several array lengths in one signature (unreleased, language-gaps B5)
+def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int:
+    return N + M
+
 sort([3, 1, 2])       # T = int,   N = 3
 sort([1.5, 0.5])      # T = float, N = 2
 sort(["b", "a"])      # T = string, N = 2
+zip_sum([1, 2], [3, 4, 5])   # N = 2, M = 3 -> 5
 ```
 
 - Type parameters (`T`) and array-length parameters (`N`) are declared in
-  `[...]` after the function name. At most one length parameter per function.
+  `[...]` after the function name. **More than one length parameter is
+  allowed** (`def zip_sum[T, N, M](a: [T; N], b: [T; M])`) since the
+  unreleased B5 batch: each `[T; N]` names its own length, and the two
+  lengths are inferred independently from the arguments (so `[1, 2]` and
+  `[3, 4, 5]` may differ in length in one call). A length parameter is any
+  type parameter that appears in a `[T; N]` position; up to 16 per function.
+- **`where` constraints** (unreleased, language-gaps B5):
+  `def sort[T, N](arr: [T; N]) -> [T; N] where T: Ord` requires a capability
+  on a type parameter. Supported capabilities: `Eq` (int/float/bool/string,
+  or a struct with `op_eq`), `Ord` (int/float/string, or a struct with
+  `op_lt`), `Add` `Sub` `Mul` `Div` `Neg` (int/float, or a struct with the
+  matching `op_*` protocol method), `Mod` (int, or `op_mod`), `Print`
+  (int/float/bool/string). A constraint is checked at every instantiation
+  against the concrete type bound to the parameter; an unsatisfied one is a
+  `type` error naming the constraint, the parameter and the type. The body
+  is checked as before (the constraint does not by itself change operator
+  resolution; it is a caller-side promise the body's own checking verifies).
 - Monomorphization: every distinct (type, length) combination at a call site
   produces a dedicated instance at compile time; arguments are unified
   against the declared parameter types (inferred 闂?no explicit type
-  arguments).
-- The length parameter is a compile-time `int` constant inside the body
-  (`range(N)`, `N - 1`).
+  arguments). The instance name suffixes are the type slugs then one length
+  per length parameter, in order (`zip_sum.i.2.3`).
+- Each length parameter is a compile-time `int` constant inside the body
+  (`range(N)`, `N - 1`, `M`).
 - Operations on `T` are checked per instance: `sort` requires `<` on `T`
-  (int, float, string work; structs do not).
+  (int, float, string work; structs do not — unless they declare `op_lt`).
 - Generic functions cannot be `main` or `extern`.
 - A `ref T` parameter (unreleased, see
   [References](#references-unreleased)) unifies `T` with the **object** type:
   `def swap[T](a: ref T, b: ref T)` is one body for every type. `T` itself
   never binds to a reference — `id(ref x)` for `def id[T](x: T)` is an error.
+- Stage 2 refuses a second array length parameter and any `where` clause
+  **by name** (Rust-compiler-only; `tests/selfhost_cli.rs`).
 
 ## Value semantics (arrays and structs)
 

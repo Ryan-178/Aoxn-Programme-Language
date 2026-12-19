@@ -157,7 +157,7 @@ fn ts_parse_generic_array_signature() {
     let f = &p.funcs[0];
     // the array length becomes the pipeline's single generic length param
     assert_eq!(f.type_params, vec!["T".to_string(), "N".to_string()]);
-    assert_eq!(f.len_param.as_deref(), Some("N"));
+    assert_eq!(f.len_params, vec!["N".to_string()]);
     assert_eq!(
         f.params[0].ty,
         Type::Array { elem: Box::new(Type::Struct("T".into())), len: aoxn::ast::GENERIC_LEN }
@@ -167,7 +167,7 @@ fn ts_parse_generic_array_signature() {
     // `Array<T>` spelling and `number[]` share the same lowering
     let p = prog("function head(xs: Array<number>): number {\n  return xs[0];\n}");
     assert_eq!(p.funcs[0].type_params, vec!["N".to_string()]);
-    assert_eq!(p.funcs[0].len_param.as_deref(), Some("N"));
+    assert_eq!(p.funcs[0].len_params, vec!["N".to_string()]);
 }
 
 // ---- end to end: TS source -> native exe -> output ----
