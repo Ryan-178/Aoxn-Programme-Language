@@ -5,6 +5,184 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Language-gaps batch 6: `enum` tagged unions with `match`, and `Any` (B1)
+
+- **`enum Name:` declarations** — a tagged union of named variants, each
+  with positional fields (`Circle(r: float)`, `Rect(w: float, h: float)`, or
+  a bare `Point`). The value is a heap handle (`struct ax_enum_Name*`, a tag
+  + per-variant union), so an enum may recurse (`enum Tree: Leaf(v: int),
+  Node(l: Tree, r: Tree)`) without infinite size. Construction is
+  `Shape.Circle(1.5)`; a zero-field variant is `Shape.Point()`. An enum name
+  shares the type-name space with structs.
+- **`match <expr>:` / `case Variant(binding, ...):`** — exhaustive variant
+  dispatch. The scrutinee must be an enum; each arm names its variant bare
+  or qualified, binds exactly as many fresh names as the variant has fields,
+  and each variant may be matched once. A match missing a variant is a named
+  `type` error (`is not exhaustive: missing case(s) for ...`). An arm that
+  always leaves counts toward all-paths-return. Enums support no indexing,
+  field access, `==` or `print` — only `match`.
+- **`Any`** — a runtime-tagged scalar box (`struct ax_any*`): `any_wrap(x)`
+  accepts int/float/bool/string; `any_tag(a)` answers the type name;
+  `any_int` / `any_float` / `any_bool` / `any_str` unbox and raise (catchable)
+  on a wrong tag. `Any` is a handle and can ride arrays, dicts and struct
+  fields (scalars only — not arrays/dicts/structs).
+- Both are Rust-compiler-only: the stage-2 parser refuses `enum`, `match`
+  and `Any` **by name** (`tests/selfhost_cli.rs` pins the refusals and that
+  Rust accepts the same sources). A program using none of them emits
+  byte-identical C.
+- Docs: spec gains `## Enums` and `## Any` sections + Types rows; language-gaps
+  B1 row/section/priority table; c-compatibility; AGENTS.md card; this entry.
+  Tests (`tests/pipeline.rs`): `enums_match_exhaustively_and_carry_payloads`,
+  `enum_can_recurse_because_the_value_is_a_handle`,
+  `enum_and_match_rules_are_named_type_errors`,
+  `any_boxes_and_inspects_runtime_tagged_scalars`.
+
+### Language-gaps batch 5: multiple array length parameters and `where` constraints (B5)
+
+- **Several array length parameters per generic function**:
+  `def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int` — each `[T; N]`
+  names its own length, inferred independently from the arguments (the two
+  lengths may differ in one call). Implemented by encoding the length
+  parameter's index in the existing sentinel (`GENERIC_LEN - i`, so the first
+  keeps the historical value; single-length generics keep their instance
+  names and emitted C byte-for-byte), `FnDecl.len_params: Vec<String>`, and a
+  `len_subst: HashMap<usize, usize>` threaded through `unify`, `subst_type`,
+  `subst_expr` and `mangle`. Up to 16 length parameters per function.
+- **`where` constraints**: `def comb[T](a: T, b: T) -> int where T: Ord,
+  T: Print`. Capabilities checked at every instantiation against the concrete
+  type bound to the parameter: `Eq` (int/float/bool/string/set, or a struct
+  with `op_eq`), `Ord` (int/float/string, or `op_lt`), `Add` `Sub` `Mul` `Div`
+  `Neg` (int/float, or the matching `op_*` protocol method), `Mod` (int or
+  `op_mod`), `Print` (printable). An unsatisfied constraint is a `type` error
+  naming the constraint, parameter and type; an unknown capability or a
+  non-type-parameter name is a parse error. A constraint is a caller-side
+  promise; the body is still checked by its own per-instance rules.
+- The selfhost parser refuses a second distinct length parameter and any
+  `where` clause **by name** (`tests/selfhost_cli.rs` pins the refusals and
+  that Rust accepts the same sources). Single-length generics and programs
+  without `where` emit byte-identical C.
+- Docs: spec §Generic functions rewritten; language-gaps B5 row + section +
+  priority note; c-compatibility; AGENTS.md; this entry. Tests:
+  `generic_functions_take_multiple_length_parameters`,
+  `where_constraints_check_capabilities` (tests/pipeline.rs);
+  `tests/ts_parse.rs` updated for `len_params`.
+
+### Language-gaps batch 4: struct methods (C4), operator overloading (C5), `with` (C6)
+
+- **Methods on struct types (C4, method half)**: a method is an ordinary
+  top-level `def Type.name(self: Type, ...)` whose name is dotted; a call
+  `p.name(args)` resolves through the receiver's static struct type. The
+  receiver is an ordinary value parameter (value semantics stay the default);
+  a `self: ref Type` method is refused by name (the `ref` word belongs at a
+  call site); generic methods are refused by name. The receiver may be any
+  expression (`p.scaled(10).norm2()`). The checker records the resolved flat
+  name on the call node (the same address-keyed table generic instances use);
+  codegen emits an ordinary call. Classes, inheritance and traits remain out
+  of scope — the language has no class system.
+- **Operator overloading (C5)**: a struct `T` opts an operator in by
+  declaring the protocol method `def T.op_<name>(self: T, other: ...) -> R`
+  — `op_add op_sub op_mul op_div op_mod op_pow op_shl op_shr op_and op_or
+  op_xor`; comparisons `op_eq op_ne op_lt op_le op_gt op_ge` (must return
+  `bool`); unary `op_neg op_invert op_not` (`op_not` must return `bool`).
+  Only a STRUCT LEFT operand triggers (`1 + p` is a named error — no
+  reflected method); builtin types never overload (`1 + 2.0` stays a type
+  error); `is` / `in` / `and` / `or` are never overloadable. A `#op_<name>`
+  wildcard keeps a raising implementation in the exception fixpoint.
+- **`with` statements (C6)**: `with <resource> as <name>: <body>` requires a
+  struct type with `def T.close(self: T)` and calls it on EVERY exit path,
+  innermost-first: normal completion, `return` (result evaluated first),
+  `raise`, the pending-error propagation checks, `break` / `continue`, and a
+  raise inside a `try` body (released before the handler). A raise from the
+  resource expression itself propagates without running the body or the
+  release. The acquired value is captured in a hidden slot so re-assigning
+  `name` in the body does not change what is closed. The `with` body's
+  exit verdict feeds all-paths-return / unreachable statements.
+- All three are Rust-compiler-only: the stage-2 parser refuses dotted `def`
+  names, `p.name(...)` calls and statements beginning with `with` **by
+  name** (`tests/selfhost_cli.rs` pins the refusals and that Rust accepts the
+  same sources). A program using none of them emits byte-identical C.
+- Docs: spec gains three sections (Methods, Operator overloading, `with`
+  statements); language-gaps C4 (method half) / C5 / C6 marked landed with
+  their priority-table rows updated; AGENTS.md card; this entry. Tests:
+  `struct_methods_resolve_by_receiver_type`,
+  `method_rules_are_named_type_errors`, `operator_overload_protocol_methods`,
+  `with_statement_releases_deterministically` (tests/pipeline.rs).
+
+### Language-gaps batch 3: `set[T]` literals, type and operations (E7)
+
+- **A new builtin type `set[T]`** over `int` / `float` / `bool` / `string`
+  elements: `s: set[int] = {}` (empty annotated), `s = {1, 2, 3}` (set literal;
+  a single element `{x}` is a one-element set), `s = {x for x in arr}` (no
+  filter; a dict comprehension is unchanged). It is an insertion-ordered HASH
+  HEAP HANDLE (`struct ax_set_T*`) like `dict[V]`: copies share the set, `for
+  x in s` walks insertion order, `x in s` / `not in` test membership.
+- **Builtins**: `set_add(s, x) -> bool`, `set_has(s, x) -> bool`, `set_del(s,
+  x) -> bool`, `set_len(s) -> int`, `set_clear(s)`, `set_union(a, b)`,
+  `set_intersect(a, b)`, `set_diff(a, b)` (the three answer a NEW set, `a`
+  unchanged); `len(s)` works. Sets cannot be indexed (`s[i]` is a named error
+  pointing at `x in s` / `set_add`), never compare `==`, and are refused as
+  `ref` targets.
+- The C helper family is emitted only when a set type is used (one struct +
+  open-addressing index + FNV-1a/mix64 hash per element token), so a program
+  without sets emits byte-identical C. The selfhost parser refuses both `set[`
+  in type position and a `{a, b}` literal **by name** (stage-2 has no sets),
+  and `tests/selfhost_cli.rs` pins that + the Rust `check` accepts the same
+  source.
+- Docs: spec (Types, a new `## Sets` section, Builtins), language-gaps E7 row,
+  c-compatibility, AGENTS.md card. Tests (`tests/pipeline.rs`):
+  `set_literals_membership_and_operations`,
+  `set_works_in_generics_and_as_a_handle`, `set_rules_are_named_type_errors`;
+  the full compiler suite stands at 480 passed / 0 failed (Windows x86_64,
+  clang 23.1.0, 2026-12-19).
+
+### Language-gaps batch 2: defined division and wrap-around overflow (D3)
+
+- **Integer `/` and `%` are checked.** They lower to `ax_idiv` / `ax_imod`:
+  a zero divisor sets the error slot (`division by zero` / `modulo by zero`),
+  so `try`/`except` catches it and an uncaught one is the ordinary report +
+  exit 1; `MIN / -1` wraps to `MIN` and `MIN % -1` is 0 (no hardware fault).
+- **Float `/` is IEEE-754 for every input**: `ax_fdiv` answers ±inf on a zero
+  divisor (sign from the operand sign bits) and NaN for `0.0 / 0.0`.
+- **Signed overflow wraps** (clang `-fwrapv`, passed by both `generate_to_object`
+  and the selfhost `gen_emit_object`), so a wrapping counter or hash is a
+  defined program.
+- The three helpers are emitted only when a division appears — a program
+  without one emits byte-identical C. `expr_may_raise` counts `/`/`%` as
+  raising; `compute_fn_raises` also registers a generic instance's base name
+  (call sites spell the base name), which the selfhost emitter already did —
+  without it the two emitters disagreed on `stdlib_use`'s generic
+  `binary_search`. Selfhost `codegen.ax` mirrors the helpers, the flags and
+  the raise scan; `tests/c_emitter_parity.rs` still matches byte for byte.
+- Tests: `division_by_zero_raises_and_float_division_is_ieee`,
+  `uncaught_division_by_zero_is_a_clean_exit_one`,
+  `signed_overflow_wraps_deterministically`,
+  `division_helpers_are_emitted_only_when_used` (tests/pipeline.rs).
+
+### Language-gaps batch 1: extern callbacks (C1), `inf`/`nan` literals and float bit puns (D4)
+
+- **`extern def` takes function-pointer parameters.** `fn(...) -> ...` on an
+  extern is now a real C function-pointer parameter: the prototype uses the
+  parenthesised declarator and a call passes the function's address, so
+  `qsort` / Win32 callbacks / libcurl write callbacks need no `to_int` cast.
+  The old escape hatch (`to_int` + `int` parameter, e.g. `CreateThread`) still
+  works. `tests/c_abi.rs` gains `extern_callback_parameters_and_qsort`.
+- **`inf` / `nan` float literals** (lowercase only). `-inf` is the unary minus
+  on `inf`; `Inf`/`NaN` stay ordinary identifiers (the stdlib defines
+  functions under them). Lowered to `__builtin_inf()` / `__builtin_nan("")`
+  with no header. The self-hosted parser refuses `inf`/`nan` **by name**
+  (`NONFINITE_UNSUPPORTED`), so stage 2 never disagrees with stage 1.
+- **`to_bits(x: float) -> int` / `from_bits(bits: int) -> float`** builtins:
+  the IEEE-754 64-bit word of a double and back, via a C99 union pun helper
+  (`ax_f2bits` / `ax_bits2f`, emitted only when used). NaN payloads and
+  `-0.0` survive the round trip exactly. Together with the literals these let
+  numeric code build and inspect any IEEE value without an `extern def`.
+- Docs: spec (Builtins, Expressions, extern def), language-gaps C1/D4 marked
+  closed, c-compatibility, AGENTS.md card, this entry. Tests:
+  `inf_nan_literals_and_float_bit_puns`, `bit_pun_builtins_check_their_argument_type`
+  (pipeline), `inf-nan-literals` (math), `extern_callback_parameters_and_qsort`
+  (c_abi), selfhost `inf`/`nan` refusals (selfhost_cli). Full suite 473 passed,
+  0 failed (Windows x86_64, clang 23.1.0, 2026-12-19).
+
 ### Security hygiene: five pre-existing Mimosa high findings fixed
 
 The L3 git gate reported five high findings in files this session did not

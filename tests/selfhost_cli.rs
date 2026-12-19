@@ -603,6 +603,165 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         }
     }
 
+    // Non-finite float literals (unreleased, gap D4): the Rust lexer makes
+    // `inf`/`nan` float literals; the self-hosted lexer keeps them names, so
+    // the stage-2 parser refuses the two words by name — a program that uses
+    // `inf` as a variable is refused there too, never accepted with a
+    // different meaning.
+    for file in ["nonfinite_inf.ax", "nonfinite_nan.ax"] {
+        let src = if file.contains("inf") {
+            "def main() -> int:\n    x = inf\n    print(x > 0.0)\n    return 0\n"
+        } else {
+            "def main() -> int:\n    x = nan\n    print(x != x)\n    return 0\n"
+        };
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("non-finite float literals (`inf` / `nan`) are not supported by the self-hosted compiler"),
+            "stage2 check {file}: {text}"
+        );
+    }
+
+    // `set[T]` and set literals (unreleased, gap E7): stage 2 refuses both
+    // the type annotation and the brace literal BY NAME (a set literal has no
+    // top-level colon, which a dict literal always does).
+    for (file, src, needle) in [
+        (
+            "set_ty.ax",
+            "def main() -> int:\n    s: set[int] = {}\n    return 0\n",
+            "the `set` type is not supported by the self-hosted compiler",
+        ),
+        (
+            "set_lit.ax",
+            "def main() -> int:\n    s = {1, 2}\n    print(len(s))\n    return 0\n",
+            "set literals (`{a, b}`) are not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+    }
+    // ... and the Rust compiler accepts both (the refusal is stage-2 only)
+    let out = ctx.invoke(&rust_cli, &["check", "set_ty.ax"]);
+    status(&out, 0, "rust check set_ty.ax");
+
+    // Methods / operator overloading (C4, C5) and `with` (C6): stage 2
+    // refuses all three BY NAME. The cases are chosen so the refusal is the
+    // FIRST error stage 2 reaches: the method call and the `with` statement
+    // each appear in a file that does not also declare a method (a dotted
+    // `def` is refused earlier, at the declaration itself).
+    for (file, src, needle) in [
+        (
+            "method_decl.ax",
+            "struct P:\n    x: int\n\ndef P.get(self: P) -> int:\n    return self.x\n\ndef main() -> int:\n    return 0\n",
+            "methods (`def Type.name(...)`) and operator overloading are not supported by the self-hosted compiler",
+        ),
+        (
+            "method_call.ax",
+            "struct P:\n    x: int\n\ndef main() -> int:\n    p = P(x=1)\n    print(p.get())\n    return 0\n",
+            "method calls (`x.name(...)`) are not supported by the self-hosted compiler",
+        ),
+        (
+            "with_stmt.ax",
+            "def main() -> int:\n    with x as h:\n        print(h)\n    return 0\n",
+            "`with` statements are not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+    }
+    // ... the method-declaration case is a complete valid program for Rust
+    let out = ctx.invoke(&rust_cli, &["check", "method_decl.ax"]);
+    status(&out, 0, "rust check method_decl.ax");
+
+    // B5 (unreleased): more than one array length parameter and `where`
+    // constraints are Rust-compiler-only; stage 2 refuses both BY NAME.
+    for (file, src, needle) in [
+        (
+            "multilen.ax",
+            "def f[T, N, M](a: [T; N], b: [T; M]) -> int:\n    return N + M\n\ndef main() -> int:\n    print(f([1, 2], [3]))\n    return 0\n",
+            "more than one array length parameter is not supported by the self-hosted compiler",
+        ),
+        (
+            "where_clause.ax",
+            "def m[T](a: T, b: T) -> T where T: Ord:\n    if a < b:\n        return b\n    return a\n\ndef main() -> int:\n    print(m(1, 2))\n    return 0\n",
+            "`where` constraints are not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+    }
+    // ... and the Rust compiler accepts both
+    for file in ["multilen.ax", "where_clause.ax"] {
+        let out = ctx.invoke(&rust_cli, &["check", file]);
+        status(&out, 0, &format!("rust check {file}"));
+    }
+
+    // B1 (unreleased): `enum` declarations, `match` statements and the `Any`
+    // type are Rust-compiler-only; stage 2 refuses all three BY NAME.
+    for (file, src, needle) in [
+        (
+            "enum_decl.ax",
+            "enum Shape:\n    Circle(r: float)\n    Point\n\ndef main() -> int:\n    return 0\n",
+            "`enum` declarations are not supported by the self-hosted compiler",
+        ),
+        (
+            // the `match` is reached FIRST by both parsers: `s` is a parameter
+            // (no `S.A()` call to trip the method-call refusal), and the enum
+            // is declared after `main`. The Rust compiler accepts it — the
+            // enum exists, the match is exhaustive.
+            "match_stmt.ax",
+            "def f(s: S) -> int:\n    match s:\n        case A:\n            print(1)\n    return 0\n\nenum S:\n    A\n\ndef main() -> int:\n    return 0\n",
+            "`match` statements are not supported by the self-hosted compiler",
+        ),
+        (
+            "any_ty.ax",
+            "def main() -> int:\n    a: Any = any_wrap(1)\n    print(any_tag(a))\n    return 0\n",
+            "the `Any` type is not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+    }
+    // ... and the Rust compiler accepts all three
+    for file in ["enum_decl.ax", "match_stmt.ax", "any_ty.ax"] {
+        let out = ctx.invoke(&rust_cli, &["check", file]);
+        status(&out, 0, &format!("rust check {file}"));
+    }
+
     // The socket stdlib module must be buildable by the selfhost CLI with the
     // same link contract as the Rust compiler.
     let sock_exe = format!("sock{}", exe_suffix());

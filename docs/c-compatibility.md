@@ -32,6 +32,7 @@ proof of equivalence for every program.
 | `fn(...) -> ...` | C function pointer | Signature must match; not a closure or captured environment |
 | `T \| None` | `struct ax_opt_<T> { T value; int has; }` | Passing/returning follows the aggregate convention; `None` is a zero value with `has = 0` |
 | `dict[V]` | `struct ax_dict_<V>*` heap handle | Copies SHARE the map; never treat it as a by-value struct from C |
+| `set[T]` (unreleased) | `struct ax_set_<T>*` heap handle | Copies SHARE the set; elements are `int`/`float`/`bool`/`string` only |
 | `None` value | `long long 0` before carrier coercion | Only meaningful inside an `ax_opt_*` carrier |
 | raw address | Integer handle, commonly `long long` | Caller owns width, lifetime, alignment and API contract obligations |
 
@@ -41,9 +42,10 @@ Extern signature checking is not a C-header ABI validator. In particular,
 aggregate extern declarations are not uniformly rejected by this revision;
 acceptance does not establish arbitrary C struct-by-value interoperability.
 Function-pointer
-parameters on externs are rejected; APIs accepting callback addresses may be
-called using the documented integer-address escape hatch on an appropriate
-platform, but this is not general header-level ABI compatibility.
+parameters on externs became real C function-pointer parameters in the
+unreleased gaps batch (C1): the prototype uses the parenthesised declarator and
+a call passes the function's address (`qsort` / callback APIs need no
+`to_int` cast; the integer-address escape hatch still works).
 
 An incorrectly declared C function may compile and link and still have undefined
 behavior. A C `int` return is not an Aoxn 64-bit `int` return; negative values
@@ -111,7 +113,19 @@ complete, and an arm that leaves by `raise`, are read the same way by both
 compilers. The `stdlib/tvec` module (unreleased, language-gaps A2) is
 Rust-compiler-only as a whole for the same reasons (`ref`, `sizeof`,
 `addr_of`): a program that only imports it is refused by both selfhost
-stages. Embedded NUL escapes and
+stages. `set[T]` (unreleased, language-gaps E7) is likewise Rust-compiler-only:
+the selfhost parser refuses the `set[...]` type spelling and a `{a, b}` literal
+**by name** (`tests/selfhost_cli.rs` pins the refusals and that Rust `check`
+accepts the same source). Struct methods and operator overloading (unreleased,
+C4/C5) and `with` statements (C6) are Rust-compiler-only too: the selfhost
+parser refuses a dotted `def Type.name`, a `p.name(...)` call and a statement
+beginning with `with` **by name**. Multiple array length parameters and
+`where` constraints (unreleased, B5) are likewise Rust-compiler-only: the
+selfhost parser refuses a second distinct length parameter and any `where`
+clause **by name**. `enum` tagged unions with `match`, and the `Any` runtime
+box (unreleased, B1) are likewise Rust-compiler-only: the selfhost parser
+refuses `enum` declarations, `match` statements and the `Any` type **by
+name**. Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same
@@ -174,13 +188,15 @@ differences. These are not parity passes, ignored tests, or permissions for
 arbitrary drift. When fixed, promote the corresponding fixture into the parity
 corpus.
 
-`tests/c_abi.rs` adds four tests. Three native tests run at both O0 and O3:
+`tests/c_abi.rs` adds five tests. Four native tests run at both O0 and O3:
 separately compiled C scalar helpers and 12 mixed arguments, internal struct/array
-copy isolation, and indirect scalar calls. Coverage includes ordinary Aoxn and
+copy isolation, indirect scalar calls, and extern callbacks (`qsort` and a C
+helper taking a function pointer). Coverage includes ordinary Aoxn and
 extern C factories returning function pointers, zero-argument callbacks,
-function-pointer parameters and integer-address round trips. The fourth test
-checks five illegal extern shapes without clang: extern main, void parameter,
-function-pointer parameter, default parameter and generic extern.
+function-pointer parameters and integer-address round trips. The remaining
+test checks the illegal extern shapes without clang: extern main, void
+parameter, default parameter and generic extern. (`fn(...) -> ...` as an
+extern parameter is now a real C function-pointer parameter, not an error.)
 
 These tests exposed invalid C for functions returning function pointers. Return
 prototypes and definitions now feed the complete function declarator through
@@ -271,7 +287,9 @@ No new support is introduced here for C source import, arbitrary struct-by-value
 externs, variadic externs, `sizeof`, taking a struct address, general references
 (the Rust compiler's non-escaping `ref` parameters and bindings have no selfhost
 mirror; storable or returnable references exist nowhere),
-closures or GC. Porting newer Rust-only language features into selfhost is a
+`set[T]` / `dict[V]` / tuple / comprehension selfhost mirrors, struct methods,
+operator overloading, `with`, multiple array length parameters / `where`
+constraints, `enum`/`match`, `Any`, closures or GC. Porting newer Rust-only language features into selfhost is a
 separate project. Documentation cleanup outside this compatibility boundary and
 changes to the frozen `wiki/` are not part of this work.
 

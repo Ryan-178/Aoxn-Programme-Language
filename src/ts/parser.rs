@@ -128,7 +128,7 @@ pub fn parse(file: u32, src: &str) -> Result<Program, Diag> {
     for f in funcs.iter_mut() {
         fill_block(&mut f.body, &p.fn_opts, &p.fn_params);
     }
-    Ok(Program { imports, structs, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
+    Ok(Program { imports, structs, enums: Vec::new(), funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
 }
 
 impl Parser {
@@ -302,10 +302,13 @@ impl Parser {
         for p in &params {
             self.vars.insert(p.name.clone(), p.ty.clone());
         }
-        // the pipeline's generic mechanism carries ONE array length
-        // parameter per function; synthesize it for `T[]` signatures
+        // the TS-M1 front end still synthesizes ONE array length parameter
+        // per function for `T[]` signatures (independent lengths per parameter
+        // are a TS-M2 concern; the core compiler now allows several length
+        // parameters — unreleased, language-gaps B5)
         let array_params = params.iter().filter(|p| matches!(p.ty, Type::Array { .. })).count();
-        let len_param = if self.saw_array_len {
+        let mut len_params: Vec<String> = Vec::new();
+        if self.saw_array_len {
             if array_params > 1 {
                 return Err(self.err_here(
                     "multiple array parameters share one length parameter in TS-M1; independent lengths land with the S2b slice",
@@ -322,15 +325,14 @@ impl Parser {
             }
             type_params.push(n.clone());
             self.saw_array_len = false;
-            Some(n)
-        } else {
-            None
-        };
+            len_params.push(n);
+        }
         let body = self.block()?;
         Ok(FnDecl {
             name,
             type_params,
-            len_param,
+            len_params,
+            constraints: Vec::new(),
             params,
             ret,
             body,
@@ -1527,6 +1529,7 @@ impl Parser {
             Expr::Bool(..) => Some(Type::Bool),
             Expr::NoneLit(_) => Some(Type::None),
             Expr::DictLit { .. } => None,
+            Expr::SetLit { .. } => None,
             Expr::Var { name, .. } => self.vars.get(name).cloned(),
             Expr::Cast { to, .. } => Some(to.clone()),
             Expr::SizeOf { .. } => Some(Type::Int),
@@ -1571,6 +1574,9 @@ impl Parser {
                 "to_float" => Some(Type::Float),
                 _ => self.ret_of_call(name, args),
             },
+            // a method call is an Aoxn-only form (unreleased, C4); the TS
+            // front end never builds one, and its result type is unknown
+            Expr::MethodCall { .. } => None,
             Expr::ArrayLit { elems, .. } => {
                 let elem = elems.first().and_then(|x| self.infer_type(x))?;
                 Some(Type::Array { elem: Box::new(elem), len: elems.len() })
@@ -1736,6 +1742,19 @@ fn fill_stmt(st: &mut Stmt, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: 
         Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr: Some(expr), .. } => {
             fill_expr(expr, opts, totals)
         }
+        // `with` is an Aoxn-only statement (unreleased, C6); the TS front end
+        // never produces one. Walk what it holds to keep the traversal total.
+        Stmt::With { expr, body, .. } => {
+            fill_expr(expr, opts, totals);
+            fill_block(body, opts, totals);
+        }
+        // `match` is an Aoxn-only statement (unreleased, B1); walk the parts
+        Stmt::Match { scrutinee, arms, .. } => {
+            fill_expr(scrutinee, opts, totals);
+            for arm in arms.iter_mut() {
+                fill_block(&mut arm.body, opts, totals);
+            }
+        }
         Stmt::Return { expr: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Raise { .. } | Stmt::Try { .. } => {}
         Stmt::ExprStmt { expr } => fill_expr(expr, opts, totals),
         // tuples are an Aoxn-only form; the TS front end never produces one
@@ -1811,6 +1830,13 @@ fn fill_expr(e: &mut Expr, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: &
             fill_expr(else_expr, opts, totals);
         }
         Expr::Field { obj, .. } => fill_expr(obj, opts, totals),
+        // unreachable from .ts source (C4 is Aoxn-only); visit the parts
+        Expr::MethodCall { recv, args, .. } => {
+            fill_expr(recv, opts, totals);
+            for a in args.iter_mut() {
+                fill_expr(&mut a.value, opts, totals);
+            }
+        }
         Expr::ArrayLit { elems, .. } => {
             for x in elems.iter_mut() {
                 fill_expr(x, opts, totals);
@@ -1839,7 +1865,7 @@ fn fill_expr(e: &mut Expr, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: &
                 fill_expr(v, opts, totals);
             }
         }
-        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::DictLit { .. } | Expr::Var { .. } => {}
+        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::DictLit { .. } | Expr::SetLit { .. } | Expr::Var { .. } => {}
     }
 }
 

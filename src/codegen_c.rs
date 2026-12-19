@@ -78,12 +78,55 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
     let mut raises = HashSet::new();
     let mut pending = Vec::new();
     let mut scans = Vec::with_capacity(program.funcs.len());
+    // A monomorphized instance is named `base.<slug>` (see typecheck::mangle),
+    // but a CALL to it still spells the BASE name in the AST (only the emitter's
+    // `call_map` rewrites it at emission time). The self-hosted emitter scans
+    // the generic template node under its base name, so the two emitters only
+    // agree if a raiser instance registers its base name too (e.g. a generic
+    // `binary_search` whose body divides). Register both; callers that name
+    // either spelling are then found.
+    let register = |set: &mut HashSet<String>, pending: &mut Vec<String>, name: &str| -> bool {
+        let mut added = false;
+        if set.insert(name.to_string()) {
+            pending.push(name.to_string());
+            added = true;
+        }
+        if let Some((base, _)) = name.split_once('.') {
+            if set.insert(base.to_string()) {
+                pending.push(base.to_string());
+                added = true;
+            }
+        }
+        added
+    };
     for f in &program.funcs {
         let (direct, calls) = scan_fn_body(f);
-        if direct && raises.insert(f.name.clone()) {
-            pending.push(f.name.as_str());
+        if direct {
+            register(&mut raises, &mut pending, &f.name);
         }
-        scans.push((f.name.as_str(), calls));
+        // expand method / operator wildcards against every function whose
+        // name ends in `.<suffix>`: a method call's target depends on the
+        // receiver's static type, and an overloaded operator's on the left
+        // operand's type — neither is tracked by this scan. `#proto` means
+        // "any `<Type>.<proto>` method" (an operator use; over-approximates
+        // when several structs define the same protocol, which at worst adds
+        // one untaken pending check).
+        let all_names: Vec<String> = program.funcs.iter().map(|g| g.name.clone()).collect();
+        let mut expanded = Vec::with_capacity(calls.len());
+        for c in calls {
+            let wild = c.strip_prefix("*.").or_else(|| c.strip_prefix('#'));
+            if let Some(meth) = wild {
+                let suffix = format!(".{meth}");
+                for n in &all_names {
+                    if n.ends_with(&suffix) {
+                        expanded.push(n.clone());
+                    }
+                }
+            } else {
+                expanded.push(c);
+            }
+        }
+        scans.push((f.name.as_str(), expanded));
     }
     // Most existing programs (including the self-host) have no raisers.
     // Do not construct an unused reverse graph for them.
@@ -102,10 +145,10 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
     // enqueue: recursion, diamonds and duplicate call sites visit each edge
     // at most once. Only set membership is observable by emission.
     while let Some(callee) = pending.pop() {
-        if let Some(parents) = callers.get(callee) {
+        if let Some(parents) = callers.get(&callee) {
             for &caller in parents {
                 if raises.insert(caller.to_owned()) {
-                    pending.push(caller);
+                    pending.push(caller.to_owned());
                 }
             }
         }
@@ -157,6 +200,22 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                 // own raises escape this function
                 walk_block(handler, raised, calls);
             }
+            Stmt::With { expr, body, .. } => {
+                // the resource expression and the body run in this function;
+                // the release call (a `<Type>.close` method chosen by the
+                // checker) is emitted by the emitter on every exit path, so
+                // record the `#close` wildcard to reach every close method
+                calls.push("#close".to_string());
+                walk_expr(expr, raised, calls);
+                walk_block(body, raised, calls);
+            }
+            Stmt::Match { scrutinee, arms, .. } => {
+                // the scrutinee and each arm body run in this function
+                walk_expr(scrutinee, raised, calls);
+                for arm in arms {
+                    walk_block(&arm.body, raised, calls);
+                }
+            }
             _ => {}
         }
     }
@@ -168,11 +227,41 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                     walk_expr(&a.value, raised, calls);
                 }
             }
-            Expr::Binary { lhs, rhs, .. } => {
+            // `p.norm(...)`: the receiver's type picks `Point.norm`, which
+            // this scan cannot know — record a wildcard `*.name` that
+            // `compute_fn_raises` expands against every function whose name
+            // ends in `.<name>`.
+            Expr::MethodCall { recv, name, args, .. } => {
+                calls.push(format!("*.{name}"));
+                walk_expr(recv, raised, calls);
+                for a in args {
+                    walk_expr(&a.value, raised, calls);
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                // `/` and `%` are CHECKED now (unreleased, gap D3): a zero
+                // divisor sets the error slot through the ax_idiv / ax_imod
+                // helper, so a function containing one is a raiser (the
+                // float arm ax_fdiv never sets it; over-approximating is
+                // harmless — it only adds an untaken pending check).
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    *raised = true;
+                }
+                // an overloaded operator (unreleased, C5) calls a method
+                // chosen by the left operand's type; record the protocol so
+                // the fixpoint reaches every `<Type>.op_*` implementation
+                if let Some(proto) = op.overload_method() {
+                    calls.push(format!("#{proto}"));
+                }
                 walk_expr(lhs, raised, calls);
                 walk_expr(rhs, raised, calls);
             }
-            Expr::Unary { expr, .. } => walk_expr(expr, raised, calls),
+            Expr::Unary { op, expr, .. } => {
+                if let Some(proto) = op.overload_method() {
+                    calls.push(format!("#{proto}"));
+                }
+                walk_expr(expr, raised, calls);
+            }
             Expr::Cast { expr, .. } => walk_expr(expr, raised, calls),
             // `ref a[i()]`: the path to the object is an expression too
             Expr::RefOf { expr, .. } => walk_expr(expr, raised, calls),
@@ -205,6 +294,11 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                 for (k, v) in entries {
                     walk_expr(k, raised, calls);
                     walk_expr(v, raised, calls);
+                }
+            }
+            Expr::SetLit { elems, .. } => {
+                for e in elems {
+                    walk_expr(e, raised, calls);
                 }
             }
             Expr::StructLit { fields, .. } => {
@@ -302,6 +396,11 @@ fn visit_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
                 visit_expr(v, f);
             }
         }
+        Expr::SetLit { elems, .. } => {
+            for e in elems {
+                visit_expr(e, f);
+            }
+        }
         Expr::StructLit { fields, .. } => {
             for (_, v) in fields {
                 visit_expr(v, f);
@@ -366,6 +465,14 @@ fn collect_free(e: &Expr, bound: &mut Vec<String>, locals: &Locals, out: &mut BT
                 collect_free(&a.value, bound, locals, out);
             }
         }
+        Expr::MethodCall { recv, args, .. } => {
+            // the receiver and the explicit arguments are free names; the
+            // method name resolves through the receiver's TYPE, never a local
+            collect_free(recv, bound, locals, out);
+            for a in args {
+                collect_free(&a.value, bound, locals, out);
+            }
+        }
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => collect_free(expr, bound, locals, out),
         Expr::Binary { lhs, rhs, .. } => {
             collect_free(lhs, bound, locals, out);
@@ -400,6 +507,11 @@ fn collect_free(e: &Expr, bound: &mut Vec<String>, locals: &Locals, out: &mut BT
             for (k, v) in entries {
                 collect_free(k, bound, locals, out);
                 collect_free(v, bound, locals, out);
+            }
+        }
+        Expr::SetLit { elems, .. } => {
+            for e in elems {
+                collect_free(e, bound, locals, out);
             }
         }
         Expr::StructLit { fields, .. } => {
@@ -449,6 +561,10 @@ pub fn generate_to_object(
         cmd.arg("-isysroot").arg(sdk);
     }
     cmd.arg(format!("-O{}", opt_level.min(3)));
+    // signed overflow is DEFINED as two's-complement wrap (unreleased, gap
+    // D3): `-fwrapv` makes every signed `+`/`-`/`*` wrap instead of UB, so a
+    // wrapping hash or counter is a specified program rather than a gamble.
+    cmd.arg("-fwrapv");
     // clang's own warnings are off by default: the emitted C is machine text
     // and `-w` keeps it (and the user) quiet. `--cc-warnings` turns them back
     // on, which is how a wrong `extern def` signature becomes visible instead
@@ -526,6 +642,9 @@ struct GenC<'a> {
     opt_structs: BTreeMap<String, Type>,
     /// `dict[V]` carrier structs + their runtime helpers: name -> V (v0.40.0)
     dict_structs: BTreeMap<String, Type>,
+    /// `set[T]` carrier structs + their runtime helpers (unreleased, E7):
+    /// name -> T (one of int/float/bool/string)
+    set_structs: BTreeMap<String, Type>,
     /// tuple typedefs: name -> element types (unreleased). Registered lazily by
     /// `c_type`, emitted with the rest of the type graph so element types are
     /// complete first.
@@ -577,6 +696,13 @@ struct GenC<'a> {
     used_concat: bool,
     used_str_i: bool,
     used_str_f: bool,
+    /// integer `/` and `%` (unreleased, gap D3): the checked helpers
+    /// `ax_idiv` / `ax_imod`. A zero divisor raises through the error slot
+    /// (catchable with try/except) and MIN / -1 wraps instead of UB.
+    used_div: bool,
+    /// float `/` (unreleased, gap D3): `ax_fdiv` answers IEEE inf/NaN on a
+    /// zero divisor instead of C's undefined behaviour.
+    used_fdiv: bool,
     used_raw: bool,
     /// `assert`/`exit` need the exit shim (`void exit(int)` is declared, never
     /// included: the generated C has no standard headers)
@@ -589,6 +715,9 @@ struct GenC<'a> {
     /// arm is `__builtin_pow`, which needs no helper. Emitted only when a
     /// program actually raises an integer to an integer power.
     used_pow_i: bool,
+    /// `to_bits` / `from_bits` (unreleased, language-gaps D4): the two
+    /// union-pun helpers. Emitted only when a program uses either builtin.
+    used_bit_pun: bool,
     /// `s[i]`, `s[a:b]`, `x in s` and `for c in s` (v0.51.2) all ride on the
     /// same three byte-wise string helpers, so they share one flag.
     used_str_seq: bool,
@@ -602,6 +731,28 @@ struct GenC<'a> {
     /// deterministic and a repeated spec reuses its helper.
     fmt_helpers: BTreeMap<String, (String, String)>,
     fmt_count: usize,
+    /// `with` release stack (unreleased, language-gaps C6): (method name,
+    /// local variable name) for each active `with` block, innermost last.
+    /// A release call is emitted at every exit path that crosses the entry:
+    /// normal completion, `return`, `raise`, `break`/`continue` and the
+    /// pending-error propagation check.
+    withs: Vec<(String, String)>,
+    /// `withs.len()` when each enclosing `try` body began — parallel to
+    /// `catch_labels`. A jump to that handler only cleans up the `with`s
+    /// entered INSIDE the try body.
+    try_with_marks: Vec<usize>,
+    /// `withs.len()` at each enclosing loop — parallel to the loop nesting.
+    /// `break` / `continue` clean the `with`s entered inside that loop.
+    loop_with_marks: Vec<usize>,
+    /// `enum` declarations (unreleased, language-gaps B1): name -> variants
+    /// (in declaration order), each a (name, positional field types) pair.
+    /// An enum value is a HEAP HANDLE `struct ax_enum_<name>*` whose first
+    /// word is the variant index, so recursion is fine.
+    enums: HashMap<String, Vec<(String, Vec<Type>)>, FastBuild>,
+    /// the `ax_any*` runtime helpers are needed (unreleased, B1)
+    used_any: bool,
+    /// an `enum` value appears (unreleased, B1): emit the ax_enum_* types
+    used_enum: bool,
 }
 
 impl<'a> GenC<'a> {
@@ -614,6 +765,7 @@ impl<'a> GenC<'a> {
             typedefs: BTreeMap::new(),
             opt_structs: BTreeMap::new(),
             dict_structs: BTreeMap::new(),
+            set_structs: BTreeMap::new(),
             tuple_defs: BTreeMap::new(),
             extern_decls: BTreeMap::new(),
             rep_helpers: BTreeMap::new(),
@@ -635,19 +787,36 @@ impl<'a> GenC<'a> {
             used_concat: false,
             used_str_i: false,
             used_str_f: false,
+            used_div: false,
+            used_fdiv: false,
             used_raw: false,
             used_exit: false,
             used_argv: false,
             used_pow_i: false,
+            used_bit_pun: false,
             used_str_seq: false,
             in_helpers: BTreeMap::new(),
             fmt_helpers: BTreeMap::new(),
             fmt_count: 0,
+            withs: Vec::new(),
+            try_with_marks: Vec::new(),
+            loop_with_marks: Vec::new(),
+            enums: HashMap::default(),
+            used_any: false,
+            used_enum: false,
         };
         for s in &program.structs {
             g.struct_names.insert(s.name.clone());
             let fields: Vec<(String, Type)> = s.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
             g.struct_fields.insert(s.name.clone(), fields);
+        }
+        for e in &program.enums {
+            let variants: Vec<(String, Vec<Type>)> = e
+                .variants
+                .iter()
+                .map(|v| (v.name.clone(), v.fields.iter().map(|f| f.ty.clone()).collect()))
+                .collect();
+            g.enums.insert(e.name.clone(), variants);
         }
         // reserved must be complete before any c_ident call renders a name
         for k in C_KEYWORDS {
@@ -762,11 +931,16 @@ impl<'a> GenC<'a> {
             Type::None => "z".to_string(),
             Type::Opt(inner) => format!("o{}", Self::type_token(inner)),
             Type::Dict(inner) => format!("d{}", Self::type_token(inner)),
+            // `e` for set (unreleased, E7): the token must not collide with
+            // the dict's `d` or an array's token
+            Type::Set(inner) => format!("e{}", Self::type_token(inner)),
             // `r` + the token of the object type (unreleased, A1). No C type
             // is named after it — a reference is spelled `T*` inline — but
             // the token must exist and must not collide with the others, so
             // a `ref` inside a generic instance key stays distinct.
             Type::Ref(inner) => format!("r{}", Self::type_token(inner)),
+            // `y` for Any (unreleased, B1): one runtime representation
+            Type::Any => "y".to_string(),
             Type::Struct(n) => n.clone(),
             // a tuple typedef is named after its element types, so two
             // structurally equal tuples share one C type
@@ -801,7 +975,7 @@ impl<'a> GenC<'a> {
     fn register_type(&mut self, t: &Type) {
         match t {
             Type::Array { elem, len } => {
-                if *len == GENERIC_LEN {
+                if is_generic_len(*len) {
                     return; // unreachable post-monomorphization
                 }
                 let name = Self::typedef_name(elem, *len);
@@ -849,6 +1023,23 @@ impl<'a> GenC<'a> {
                 self.dict_structs.insert(name.clone(), (**inner).clone());
                 format!("struct {name}*")
             }
+            // a set is a HEAP HANDLE like the dict (unreleased, E7)
+            Type::Set(inner) => {
+                let name = format!("ax_set_{}", Self::type_token(inner));
+                self.set_structs.insert(name.clone(), (**inner).clone());
+                format!("struct {name}*")
+            }
+            // `Any` is a boxed runtime-tagged scalar (unreleased, B1)
+            Type::Any => {
+                self.used_any = true;
+                "struct ax_any*".to_string()
+            }
+            // an enum is a HEAP HANDLE whose first word is the variant tag
+            // (unreleased, B1); the struct is non-recursive by value because
+            // every field sits behind the handle
+            Type::Struct(n) if self.enums.contains_key(n) => {
+                format!("struct ax_enum_{}*", self.c_ident(n))
+            }
             Type::Struct(n) => format!("struct {}", self.c_ident(n)),
             // a reference is the C pointer to the object's representation
             // (unreleased, A1): `struct Point*`, `long long*`, `char**` for a
@@ -879,7 +1070,7 @@ impl<'a> GenC<'a> {
                 format!("{} (*)({})", self.c_type(ret), args)
             }
             Type::Array { elem, len } => {
-                if *len == GENERIC_LEN {
+                if is_generic_len(*len) {
                     return "void*".to_string(); // unreachable post-monomorphization
                 }
                 let name = Self::typedef_name(elem, *len);
@@ -935,6 +1126,16 @@ impl<'a> GenC<'a> {
     }
 
     fn float_lit(v: f64) -> String {
+        // Non-finite literals (unreleased, language-gaps D4): no C literal
+        // token denotes them, so they are built with clang's header-free
+        // builtins. `nan` needs a (const char*) argument; "" is the plain
+        // quiet NaN. `-inf` is the unary minus applied to this text.
+        if v.is_nan() {
+            return "(__builtin_nan(\"\"))".to_string();
+        }
+        if v.is_infinite() {
+            return if v > 0.0 { "(__builtin_inf())".to_string() } else { "(-__builtin_inf())".to_string() };
+        }
         let s = format!("{v}");
         if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("nan") {
             s
@@ -973,6 +1174,16 @@ impl<'a> GenC<'a> {
         if !self.dict_structs.is_empty() {
             self.used_err = true;
         }
+        // a checked division (`ax_idiv` / `ax_imod`) reports a zero divisor
+        // through the same slot (unreleased, gap D3)
+        if self.used_div {
+            self.used_err = true;
+        }
+        // the `ax_any_*` accessors report a wrong-tag read through the slot
+        // (unreleased, B1)
+        if self.used_any {
+            self.used_err = true;
+        }
         let main_ret = self.sigs["main"].ret.clone();
         let mut s = String::new();
         s.push_str("/* Generated by the Aoxn C backend. Do not edit.\n");
@@ -1000,6 +1211,46 @@ impl<'a> GenC<'a> {
 
         s.push_str(&self.type_defs_text()?);
         s.push('\n');
+        if !self.enums.is_empty() {
+            s.push_str(&self.enum_defs_text()?);
+            s.push('\n');
+        }
+        if self.used_any {
+            // `Any` (unreleased, language-gaps B1): a heap handle whose first
+            // word is the runtime tag (1 int / 2 float / 3 bool / 4 string)
+            // and whose payload is a union. `any_wrap` tags, the accessors
+            // read (an accessor for the wrong tag aborts through the ordinary
+            // error machinery, so a mistyped Any is a runtime report rather
+            // than a misread union).
+            s.push_str(
+                "struct ax_any { long long ax_tag; union { long long i; double f; int b; char* s; } ax_v; };\n\
+                 static struct ax_any* ax_any_new(long long tag) {\n    \
+                 struct ax_any* a = (struct ax_any*)__builtin_malloc(sizeof(struct ax_any));\n    \
+                 a->ax_tag = tag; a->ax_v.i = 0;\n    \
+                 return a;\n}\n\
+                 static struct ax_any* ax_any_wrap_i(long long x) { struct ax_any* a = ax_any_new(1); a->ax_v.i = x; return a; }\n\
+                 static struct ax_any* ax_any_wrap_f(double x) { struct ax_any* a = ax_any_new(2); a->ax_v.f = x; return a; }\n\
+                 static struct ax_any* ax_any_wrap_b(long long x) { struct ax_any* a = ax_any_new(3); a->ax_v.b = (int)x; return a; }\n\
+                 static struct ax_any* ax_any_wrap_s(char* x) { struct ax_any* a = ax_any_new(4); a->ax_v.s = x; return a; }\n\
+                 static char* ax_any_tag(struct ax_any* a) {\n    \
+                 if (a->ax_tag == 1) return \"int\";\n    if (a->ax_tag == 2) return \"float\";\n    \
+                 if (a->ax_tag == 3) return \"bool\";\n    if (a->ax_tag == 4) return \"string\";\n    \
+                 return \"unknown\";\n}\n\
+                 static long long ax_any_int(struct ax_any* a) {\n    \
+                 if (a->ax_tag != 1) { ax_err_msg = ax_any_tag(a); ax_err_pending = 1; return 0; }\n    \
+                 return a->ax_v.i;\n}\n\
+                 static double ax_any_float(struct ax_any* a) {\n    \
+                 if (a->ax_tag != 2) { ax_err_msg = ax_any_tag(a); ax_err_pending = 1; return 0.0; }\n    \
+                 return a->ax_v.f;\n}\n\
+                 static long long ax_any_bool(struct ax_any* a) {\n    \
+                 if (a->ax_tag != 3) { ax_err_msg = ax_any_tag(a); ax_err_pending = 1; return 0; }\n    \
+                 return (long long)a->ax_v.b;\n}\n\
+                 static char* ax_any_str(struct ax_any* a) {\n    \
+                 if (a->ax_tag != 4) { ax_err_msg = ax_any_tag(a); ax_err_pending = 1; return \"\"; }\n    \
+                 return a->ax_v.s;\n}\n\n",
+            );
+            self.used_err = true;
+        }
 
         if self.used_concat {
             s.push_str(
@@ -1029,6 +1280,35 @@ impl<'a> GenC<'a> {
                  return buf;\n}\n\n",
             );
         }
+        // integer `/` and `%` (unreleased, gap D3): a zero divisor raises
+        // through the error slot (catchable with try/except; uncaught = the
+        // main wrapper's report + exit 1) and INT64_MIN / -1 wraps instead of
+        // being UB. The float helper answers IEEE inf/NaN on a zero divisor
+        // (sign from the operands' sign bits, 0/0 = NaN), so float division is
+        // defined for every input too.
+        if self.used_div {
+            s.push_str(
+                "static long long ax_idiv(long long a, long long b) {\n    \
+                 if (b == 0) { ax_err_msg = \"division by zero\"; ax_err_pending = 1; return 0; }\n    \
+                 if (a == (-9223372036854775807LL - 1) && b == -1) return a;\n    \
+                 return a / b;\n}\n\
+                 static long long ax_imod(long long a, long long b) {\n    \
+                 if (b == 0) { ax_err_msg = \"modulo by zero\"; ax_err_pending = 1; return 0; }\n    \
+                 if (a == (-9223372036854775807LL - 1) && b == -1) return 0;\n    \
+                 return a % b;\n}\n\n",
+            );
+        }
+        if self.used_fdiv {
+            s.push_str(
+                "static double ax_fdiv(double a, double b) {\n    \
+                 if (b == 0.0) {\n        \
+                 if (a != a) return a;\n        \
+                 if (a == 0.0) return __builtin_nan(\"\");\n        \
+                 int neg = (__builtin_signbit(a) != 0) != (__builtin_signbit(b) != 0);\n        \
+                 return neg ? -__builtin_inf() : __builtin_inf();\n    }\n    \
+                 return a / b;\n}\n\n",
+            );
+        }
         // f-string format specifiers: one formatter per distinct spec, in
         // BTreeMap order (content-derived, so the text is reproducible
         // across processes). The C format inside each body was REBUILT from
@@ -1052,6 +1332,20 @@ impl<'a> GenC<'a> {
                  e >>= 1;\n        \
                  if (e > 0) b *= b;\n    }\n    \
                  return r;\n}\n\n",
+            );
+        }
+        if self.used_bit_pun {
+            // union pun: write one member, read the other (C99 6.5.2.3p3) —
+            // no header, no UB, exact bits including NaN payloads and -0.0.
+            s.push_str(
+                "static long long ax_f2bits(double v) {\n    \
+                 union { double d; long long i; } u;\n    \
+                 u.d = v;\n    \
+                 return u.i;\n}\n\
+                 static double ax_bits2f(long long v) {\n    \
+                 union { double d; long long i; } u;\n    \
+                 u.i = v;\n    \
+                 return u.d;\n}\n\n",
             );
         }
         if self.used_str_seq {
@@ -1202,6 +1496,73 @@ impl<'a> GenC<'a> {
         Ok(s)
     }
 
+    /// Emit the `ax_enum_*` type definitions and per-variant factories
+    /// (unreleased, language-gaps B1). One struct per enum: the variant tag
+    /// (its index in declaration order) plus a union of per-variant payload
+    /// structs. `Shape.Circle(1.5)` lowers to `ax_enum_Shape_Circle(1.5)`.
+    /// The tags are small integers chosen by the declaration order, so the
+    /// emitted text is deterministic (no addresses, no hash order).
+    fn enum_defs_text(&mut self) -> Result<String, String> {
+        let mut out = String::new();
+        let names: Vec<String> = self.enums.keys().cloned().collect();
+        for name in names {
+            let variants = self.enums.get(&name).cloned().unwrap_or_default();
+            let cname = self.c_ident(&name);
+            out.push_str(&format!("struct ax_enum_{cname} {{\n    long long ax_tag;\n    union {{\n"));
+            let mut field_types: Vec<Vec<(Type, String)>> = Vec::new();
+            for (vi, (vname, fields)) in variants.iter().enumerate() {
+                let ftypes: Vec<(Type, String)> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let ft = self.c_type(t);
+                        (t.clone(), format!("{ft} f{i}"))
+                    })
+                    .collect();
+                if ftypes.is_empty() {
+                    // a zero-field variant still needs a member so the union
+                    // is non-empty (C forbids an empty union)
+                    out.push_str(&format!("        char v{vi};\n"));
+                } else {
+                    out.push_str("        struct {\n");
+                    for (_, decl) in &ftypes {
+                        out.push_str(&format!("            {decl};\n"));
+                    }
+                    out.push_str(&format!("        }} v{vi};\n"));
+                }
+                let _ = vname;
+                field_types.push(ftypes);
+            }
+            out.push_str("    } ax_u;\n};\n");
+            // one factory per variant: allocates, sets the tag, stores fields
+            for (vi, (vname, fields)) in variants.iter().enumerate() {
+                let vc = self.c_ident(vname);
+                let params: Vec<String> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let ft = self.c_type(t);
+                        format!("{ft} ax_{i}")
+                    })
+                    .collect();
+                let mut f = format!(
+                    "static struct ax_enum_{cname}* ax_enum_{cname}_{vc}({}) {{\n    \
+                     struct ax_enum_{cname}* e = (struct ax_enum_{cname}*)__builtin_malloc(sizeof(struct ax_enum_{cname}));\n    \
+                     __builtin_memset(e, 0, sizeof(struct ax_enum_{cname}));\n    \
+                     e->ax_tag = {vi}LL;\n",
+                    if params.is_empty() { "void".to_string() } else { params.join(", ") }
+                );
+                for (i, _) in fields.iter().enumerate() {
+                    f.push_str(&format!("    e->ax_u.v{vi}.f{i} = ax_{i};\n"));
+                }
+                f.push_str("    return e;\n}\n");
+                out.push_str(&f);
+            }
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
     /// Topological emission of struct definitions and array typedefs: a struct
     /// needs every by-value member type complete, and an array typedef needs
     /// its element type complete. By-value cycles are impossible in a sound
@@ -1224,6 +1585,9 @@ impl<'a> GenC<'a> {
         for name in self.dict_structs.keys() {
             roots.push(format!("d:{name}"));
         }
+        for name in self.set_structs.keys() {
+            roots.push(format!("e:{name}"));
+        }
         for name in self.tuple_defs.keys() {
             roots.push(format!("x:{name}"));
         }
@@ -1237,7 +1601,7 @@ impl<'a> GenC<'a> {
 
     fn type_dep_ids(t: &Type, out: &mut Vec<String>) {
         match t {
-            Type::Array { elem, len } if *len != GENERIC_LEN => {
+            Type::Array { elem, len } if !is_generic_len(*len) => {
                 out.push(format!("t:{}", Self::typedef_name(elem, *len)));
                 Self::type_dep_ids(elem, out);
             }
@@ -1410,6 +1774,104 @@ impl<'a> GenC<'a> {
 
 "
             ));
+        } else if let Some(sname) = id.strip_prefix("e:") {
+            // `set[T]` (unreleased, language-gaps E7): one array of elements
+            // in INSERTION order plus an open-addressing index (FNV-1a /
+            // mix64, linear probing, slots hold index+1), exactly like the
+            // dict's key table without values. T is one of int / float /
+            // bool / string (the checker enforces it), each with its own
+            // hash + equality snippet.
+            let elem = self
+                .set_structs
+                .get(sname)
+                .cloned()
+                .ok_or_else(|| format!("internal error: set '{sname}' referenced but never registered"))?;
+            let vt = self.c_type(&elem);
+            let tok = Self::type_token(&elem);
+            let hash_body = match elem {
+                Type::Str => format!(
+                    "    unsigned long long h = 14695981039346656037ULL;\n    \
+                     const char* p = x;\n    \
+                     while (*p) {{ h = (h ^ (unsigned long long)(unsigned char)(*p)) * 1099511628211ULL; p = p + 1; }}\n    \
+                     return h;\n"
+                ),
+                Type::Float => "    union { double d; unsigned long long u; } p;\n    \
+                     p.d = x;\n    \
+                     unsigned long long h = p.u;\n    \
+                     h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;\n    \
+                     return h;\n".to_string(),
+                _ => "    unsigned long long h = (unsigned long long)x;\n    \
+                     h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;\n    \
+                     return h;\n".to_string(),
+            };
+            let eq_expr = if elem == Type::Str {
+                "!__builtin_strcmp(a[e - 1], x)".to_string()
+            } else {
+                "a[e - 1] == x".to_string()
+            };
+            out.push_str(&format!(
+                "struct {sname} {{\n    {vt}* items;\n    long long len;\n    long long cap;\n    long long* idx;\n    long long icap;\n}};\n"
+            ));
+            out.push_str(&format!(
+                "static struct {sname}* ax_set_new_{tok}(void) {{\n    \
+                 struct {sname}* s = (struct {sname}*)__builtin_malloc(sizeof(struct {sname}));\n    \
+                 s->items = 0; s->len = 0; s->cap = 0; s->idx = 0; s->icap = 0;\n    \
+                 return s;\n}}\n\
+                 static unsigned long long ax_set_hash_{tok}({vt} x) {{\n{hash_body}}}\n\
+                 static void ax_set_reindex_{tok}(struct {sname}* s, long long need) {{\n    \
+                 long long ncap = 8;\n    while (ncap < need * 2) ncap = ncap * 2;\n    \
+                 s->idx = (long long*)__builtin_realloc(s->idx, (unsigned long long)ncap * (unsigned long long)sizeof(long long));\n    \
+                 for (long long i = 0; i < ncap; i++) s->idx[i] = 0;\n    \
+                 s->icap = ncap;\n    \
+                 for (long long i = 0; i < s->len; i++) {{\n        \
+                 unsigned long long h = ax_set_hash_{tok}(s->items[i]) & (unsigned long long)(ncap - 1);\n        \
+                 while (s->idx[h]) h = (h + 1) & (unsigned long long)(ncap - 1);\n        \
+                 s->idx[h] = i + 1;\n    }}\n}}\n\
+                 static long long ax_set_find_{tok}(struct {sname}* s, {vt} x) {{\n    \
+                 if (!s->icap) return -1;\n    \
+                 unsigned long long mask = (unsigned long long)(s->icap - 1);\n    \
+                 unsigned long long h = ax_set_hash_{tok}(x) & mask;\n    \
+                 for (;;) {{\n        \
+                 long long e = s->idx[h];\n        \
+                 if (!e) return -1;\n        \
+                 {vt}* a = s->items;\n        \
+                 if ({eq_expr}) return e - 1;\n        \
+                 h = (h + 1) & mask;\n    }}\n}}\n\
+                 static long long ax_set_add_{tok}(struct {sname}* s, {vt} x) {{\n    \
+                 if (ax_set_find_{tok}(s, x) >= 0) return 0;\n    \
+                 if (s->len == s->cap) {{\n        \
+                 long long ncap = s->cap ? s->cap * 2 : 4;\n        \
+                 s->items = ({vt}*)__builtin_realloc(s->items, (unsigned long long)ncap * (unsigned long long)sizeof({vt}));\n        \
+                 s->cap = ncap;\n    }}\n    \
+                 if (!s->icap || (s->len + 1) * 2 > s->icap) ax_set_reindex_{tok}(s, s->len + 1);\n    \
+                 s->items[s->len] = x;\n    s->len = s->len + 1;\n    \
+                 unsigned long long mask = (unsigned long long)(s->icap - 1);\n    \
+                 unsigned long long h = ax_set_hash_{tok}(x) & mask;\n    \
+                 while (s->idx[h]) h = (h + 1) & mask;\n    \
+                 s->idx[h] = s->len;\n    return 1;\n}}\n\
+                 static long long ax_set_has_{tok}(struct {sname}* s, {vt} x) {{ return ax_set_find_{tok}(s, x) >= 0; }}\n\
+                 static long long ax_set_del_{tok}(struct {sname}* s, {vt} x) {{\n    \
+                 long long i = ax_set_find_{tok}(s, x);\n    if (i < 0) return 0;\n    \
+                 s->len = s->len - 1;\n    \
+                 for (long long j = i; j < s->len; j++) s->items[j] = s->items[j + 1];\n    \
+                 if (s->icap) ax_set_reindex_{tok}(s, s->len);\n    return 1;\n}}\n\
+                 static void ax_set_clear_{tok}(struct {sname}* s) {{\n    \
+                 s->len = 0;\n    \
+                 for (long long i = 0; i < s->icap; i++) s->idx[i] = 0;\n}}\n\
+                 static struct {sname}* ax_set_union_{tok}(struct {sname}* a, struct {sname}* b) {{\n    \
+                 struct {sname}* r = ax_set_new_{tok}();\n    \
+                 for (long long i = 0; i < a->len; i++) ax_set_add_{tok}(r, a->items[i]);\n    \
+                 for (long long i = 0; i < b->len; i++) ax_set_add_{tok}(r, b->items[i]);\n    \
+                 return r;\n}}\n\
+                 static struct {sname}* ax_set_intersect_{tok}(struct {sname}* a, struct {sname}* b) {{\n    \
+                 struct {sname}* r = ax_set_new_{tok}();\n    \
+                 for (long long i = 0; i < a->len; i++) if (ax_set_has_{tok}(b, a->items[i])) ax_set_add_{tok}(r, a->items[i]);\n    \
+                 return r;\n}}\n\
+                 static struct {sname}* ax_set_diff_{tok}(struct {sname}* a, struct {sname}* b) {{\n    \
+                 struct {sname}* r = ax_set_new_{tok}();\n    \
+                 for (long long i = 0; i < a->len; i++) if (!ax_set_has_{tok}(b, a->items[i])) ax_set_add_{tok}(r, a->items[i]);\n    \
+                 return r;\n}}\n\n"
+            ));
         } else if let Some(oname) = id.strip_prefix("o:") {
             // `T | None` (v0.40.0): the value plus a presence tag. Structs
             // are laid out the same way the language copies them — by value.
@@ -1464,6 +1926,9 @@ impl<'a> GenC<'a> {
         self.decls.clear();
         self.locals.clear();
         self.narrowed.clear();
+        self.withs.clear();
+        self.try_with_marks.clear();
+        self.loop_with_marks.clear();
         self.tmpn = 0;
         for p in &f.params {
             self.locals.insert(p.name.clone(), p.ty.clone());
@@ -1662,9 +2127,44 @@ fn block_returns_all(block: &Block) -> bool {
             // same statements as before.
             if let Some(target) = self.catch_labels.last().cloned().or_else(|| self.exit_label.clone()) {
                 if self.stmt_may_raise(stmt) {
-                    self.line(indent, &format!("if (ax_err_pending) {{ goto {target}; }}"));
+                    let mark = self.target_with_mark();
+                    if mark < self.withs.len() {
+                        // `with` resources entered inside this unwind region
+                        // are released before the jump (unreleased, C6)
+                        self.line(indent, "if (ax_err_pending) {");
+                        self.emit_with_cleanups(indent + 1, mark, &crate::typecheck::stmt_pos(stmt))?;
+                        self.line(indent + 1, &format!("goto {target};"));
+                        self.line(indent, "}");
+                    } else {
+                        self.line(indent, &format!("if (ax_err_pending) {{ goto {target}; }}"));
+                    }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// the `withs` index of the unwind target currently in force: the
+    /// nearest `try` handler's mark, or 0 for the function's unwind exit
+    fn target_with_mark(&self) -> usize {
+        self.try_with_marks.last().copied().unwrap_or(0)
+    }
+
+    /// Emit the `close` calls for every active `with` resource entered at or
+    /// after index `from`, innermost first (unreleased, language-gaps C6).
+    /// The entry stores a HIDDEN temp that holds the acquired resource, not
+    /// the user's binding name: when the body re-assigns `name`, the release
+    /// must still close the resource that was acquired on entry.
+    fn emit_with_cleanups(&mut self, indent: usize, from: usize, pos: &Pos) -> Result<(), String> {
+        let _ = pos;
+        let active: Vec<(String, String)> = self.withs[from.min(self.withs.len())..].to_vec();
+        for (mname, slot) in active.iter().rev() {
+            let c_name = self
+                .sigs
+                .get(mname)
+                .map(|s| s.c_name.clone())
+                .ok_or_else(|| format!("internal error: `with` release method '{mname}' missing at codegen"))?;
+            self.line(indent, &format!("{c_name}({slot});"));
         }
         Ok(())
     }
@@ -1681,6 +2181,10 @@ fn block_returns_all(block: &Block) -> bool {
                 ForIter::Range(args) => args.iter().any(|a| self.expr_may_raise(a)),
                 ForIter::Array(e) | ForIter::Dict(e) => self.expr_may_raise(e),
             },
+            // a `with` statement's own emitted lines (the resource evaluation,
+            // the body statements, the release call) manage their own
+            // propagation checks; the statement-level check would duplicate one
+            Stmt::With { .. } => false,
             _ => false,
         }
     }
@@ -1693,8 +2197,46 @@ fn block_returns_all(block: &Block) -> bool {
                 }
                 args.iter().any(|a| self.expr_may_raise(&a.value))
             }
-            Expr::Binary { lhs, rhs, .. } => self.expr_may_raise(lhs) || self.expr_may_raise(rhs),
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => self.expr_may_raise(expr),
+            // `p.m()` calls `<Type>.m`: a method that raises makes the call
+            // raise. The receiver's type is not tracked here, so ask the
+            // call_map (the checker recorded the flat method name) and, when
+            // absent, only look at the argument expressions.
+            Expr::MethodCall { recv, args, .. } => {
+                let node = e as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node) {
+                    if self.fn_raises.contains(mname) {
+                        return true;
+                    }
+                }
+                self.expr_may_raise(recv) || args.iter().any(|a| self.expr_may_raise(&a.value))
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    return true;
+                }
+                // an overloaded operator (unreleased, C5) calls the protocol
+                // method the checker recorded under this node's address; that
+                // method may raise
+                let node = e as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node) {
+                    if self.fn_raises.contains(mname) {
+                        return true;
+                    }
+                }
+                self.expr_may_raise(lhs) || self.expr_may_raise(rhs)
+            }
+            Expr::Unary { op, expr, .. } => {
+                if op.overload_method().is_some() {
+                    let node = e as *const Expr as usize;
+                    if let Some(mname) = self.call_map.get(&node) {
+                        if self.fn_raises.contains(mname) {
+                            return true;
+                        }
+                    }
+                }
+                self.expr_may_raise(expr)
+            }
+            Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => self.expr_may_raise(expr),
             Expr::Index { arr, idx, .. } => self.expr_may_raise(arr) || self.expr_may_raise(idx),
             Expr::Slice { base, from, to, .. } => {
                 self.expr_may_raise(base)
@@ -1711,6 +2253,7 @@ fn block_returns_all(block: &Block) -> bool {
             Expr::DictLit { entries, .. } => entries
                 .iter()
                 .any(|(k, v)| self.expr_may_raise(k) || self.expr_may_raise(v)),
+            Expr::SetLit { elems, .. } => elems.iter().any(|e| self.expr_may_raise(e)),
             Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| self.expr_may_raise(v)),
             // A comprehension becomes a helper CALL. Any call inside its body
             // is treated as raising: the loop variable is bound only inside
@@ -1750,6 +2293,29 @@ fn block_returns_all(block: &Block) -> bool {
             let (ktext, _) = self.emit_expr(k)?;
             let (vtext, _) = self.emit_expr(v)?;
             self.line(indent, &format!("ax_dict_set_{tok}({tmp}, {ktext}, {vtext});"));
+        }
+        if into != tmp {
+            self.line(indent, &format!("{into} = {tmp};"));
+        }
+        Ok(())
+    }
+
+    /// `{a, b, ...}` / `set(...)` literal as a STATEMENT (unreleased, E7):
+    /// an empty set handle plus one `ax_set_add_T` per element, landing in
+    /// `into`. An EMPTY literal (`s: set[int] = {}`) emits only the handle.
+    fn emit_set_literal_into(&mut self, elems: &[Expr], sty: &Type, into: &str, indent: usize) -> Result<(), String> {
+        let Type::Set(elem) = sty else {
+            return Err("internal error: set literal bound to a non-set".into());
+        };
+        let et = (**elem).clone();
+        let tok = Self::type_token(&et);
+        let tmp = self.fresh_tmp();
+        let decl = self.c_decl(sty, &tmp);
+        self.decls.push(format!("{decl};"));
+        self.line(indent, &format!("{tmp} = ax_set_new_{tok}();"));
+        for e in elems {
+            let (etext, _) = self.emit_expr(e)?;
+            self.line(indent, &format!("ax_set_add_{tok}({tmp}, {etext});"));
         }
         if into != tmp {
             self.line(indent, &format!("{into} = {tmp};"));
@@ -1843,7 +2409,8 @@ fn block_returns_all(block: &Block) -> bool {
             // condition instead of the (conservative) may-raise scan.
             let slot = self.used_err
                 || !self.fn_raises.is_empty()
-                || !self.dict_structs.is_empty();
+                || !self.dict_structs.is_empty()
+                || self.used_div;
             let cond_raise = cond.is_some_and(|c| self.expr_may_raise(c)) && slot;
             let body_raise = cond_raise
                 || (self.expr_may_raise(val) || key.is_some_and(|k| self.expr_may_raise(k))) && slot;
@@ -1976,8 +2543,22 @@ fn block_returns_all(block: &Block) -> bool {
                 };
                 self.declare(name, &bind_ty);
                 if let Expr::DictLit { entries, .. } = expr {
-                    self.emit_dict_literal_into(entries, &bind_ty, &slot, indent)?;
+                    // `s: set[T] = {}` is the EMPTY SET literal (unreleased,
+                    // E7): the checker read the annotation and typed it
+                    // set[T], so the statement emits a set handle, not a dict.
+                    if matches!(bind_ty, Type::Set(_)) {
+                        self.emit_set_literal_into(&[], &bind_ty, &slot, indent)?;
+                    } else {
+                        self.emit_dict_literal_into(entries, &bind_ty, &slot, indent)?;
+                    }
                     // the view update below still applies to the binding
+                    if self.narrowed.contains_key(name) {
+                        self.narrowed.remove(name);
+                    }
+                    return Ok(());
+                }
+                if let Expr::SetLit { elems, .. } = expr {
+                    self.emit_set_literal_into(elems, &bind_ty, &slot, indent)?;
                     if self.narrowed.contains_key(name) {
                         self.narrowed.remove(name);
                     }
@@ -2130,21 +2711,66 @@ fn block_returns_all(block: &Block) -> bool {
             Stmt::While { cond, body, .. } => {
                 let (c, _) = self.emit_expr(cond)?;
                 self.line(indent, &format!("while ({c}) {{"));
+                self.loop_with_marks.push(self.withs.len());
                 self.emit_block(body, indent + 1)?;
+                self.loop_with_marks.pop();
                 self.line(indent, "}");
             }
-            Stmt::For { var, iter, body, .. } => self.emit_for(var, iter, body, indent)?,
-            Stmt::Break { .. } => self.line(indent, "break;"),
-            Stmt::Continue { .. } => self.line(indent, "continue;"),
-            Stmt::Return { expr, .. } => match expr {
-                None => self.line(indent, "return;"),
-                Some(e) => {
-                    // the function's return type decides the coercion
-                    let want = self.cur_ret.clone();
-                    let (r, _) = self.emit_coerced_expr(e, &want)?;
-                    self.line(indent, &format!("return {r};"));
+            Stmt::For { var, iter, body, .. } => {
+                self.loop_with_marks.push(self.withs.len());
+                let r = self.emit_for(var, iter, body, indent);
+                self.loop_with_marks.pop();
+                r?;
+            }
+            Stmt::Break { .. } => {
+                if let Some(&m) = self.loop_with_marks.last() {
+                    self.emit_with_cleanups(indent, m, &crate::typecheck::stmt_pos(stmt))?;
                 }
-            },
+                self.line(indent, "break;");
+            }
+            Stmt::Continue { .. } => {
+                if let Some(&m) = self.loop_with_marks.last() {
+                    self.emit_with_cleanups(indent, m, &crate::typecheck::stmt_pos(stmt))?;
+                }
+                self.line(indent, "continue;");
+            }
+            Stmt::Return { expr, .. } => {
+                if self.withs.is_empty() {
+                    // unchanged fast path (byte-identical C for programs
+                    // without `with`, which the self-host fixed point needs)
+                    match expr {
+                        None => self.line(indent, "return;"),
+                        Some(e) => {
+                            // the function's return type decides the coercion
+                            let want = self.cur_ret.clone();
+                            let (r, _) = self.emit_coerced_expr(e, &want)?;
+                            self.line(indent, &format!("return {r};"));
+                        }
+                    }
+                } else {
+                    // `with` release on a return (unreleased, C6): evaluate
+                    // the result FIRST (its effects and raises happen), hold
+                    // it in a temp, release every active resource innermost-
+                    // first, then return the temp.
+                    let pos = crate::typecheck::stmt_pos(stmt);
+                    match expr {
+                        None => {
+                            self.emit_with_cleanups(indent, 0, &pos)?;
+                            self.line(indent, "return;");
+                        }
+                        Some(e) => {
+                            let want = self.cur_ret.clone();
+                            let (r, _) = self.emit_coerced_expr(e, &want)?;
+                            let t = self.fresh_tmp();
+                            let decl = self.c_decl(&want, &t);
+                            self.decls.push(format!("{decl};"));
+                            self.line(indent, &format!("{t} = {r};"));
+                            self.emit_with_cleanups(indent, 0, &pos)?;
+                            self.line(indent, &format!("return {t};"));
+                        }
+                    }
+                }
+            }
             Stmt::Raise { expr, .. } => {
                 self.used_err = true;
                 // land in the nearest handler, else unwind out of the fn
@@ -2156,8 +2782,13 @@ fn block_returns_all(block: &Block) -> bool {
                     .ok_or_else(|| "internal error: raise without an unwind target".to_string())?;
                 let (msg, t) = self.emit_expr(expr)?;
                 debug_assert_eq!(t, Type::Str, "raise payload type drift");
+                // the unwind target's `with` region: resources entered inside
+                // it are released before the jump (unreleased, C6); with none
+                // active this emits nothing and the C is unchanged
+                let mark = self.target_with_mark();
                 self.line(indent, &format!("ax_err_msg = {msg};"));
                 self.line(indent, "ax_err_pending = 1;");
+                self.emit_with_cleanups(indent, mark, &crate::typecheck::stmt_pos(stmt))?;
                 self.line(indent, &format!("goto {target};"));
             }
             Stmt::Try { body, err_name, handler, .. } => {
@@ -2168,7 +2799,9 @@ fn block_returns_all(block: &Block) -> bool {
                 let end = format!("ax_end_{n}");
                 self.line(indent, "ax_err_pending = 0;");
                 self.catch_labels.push(catch.clone());
+                self.try_with_marks.push(self.withs.len());
                 self.emit_block(body, indent)?;
+                self.try_with_marks.pop();
                 self.catch_labels.pop();
                 // belt and braces: every raising statement inside already
                 // jumped; this catches anything the analysis under-counted
@@ -2187,10 +2820,112 @@ fn block_returns_all(block: &Block) -> bool {
                 self.emit_block(handler, indent)?;
                 self.line(indent, &format!("{end}:;"));
             }
+            Stmt::With { expr, name, body, .. } => {
+                // `with <resource> as <name>:` (unreleased, C6). The resource
+                // is evaluated once into the fresh local `name`; the close
+                // call is emitted on EVERY exit path (the normal fall-through
+                // below, `return`, `raise`, `break`/`continue`, a pending
+                // error propagation). The checker proved `Type.close(self:
+                // Type)` exists; `hint(expr)` is the value's struct type.
+                let rty = self.hint(expr)?;
+                let Type::Struct(s) = &rty else {
+                    return Err(format!("internal error: `with` resource is not a struct at codegen ({rty})"));
+                };
+                let mname = format!("{s}.close");
+                let (val, _) = self.emit_expr(expr)?;
+                // the resource is captured in a HIDDEN slot the release reads:
+                // the body may re-assign the user's binding, and the release
+                // must still close what was acquired on entry
+                let slot = self.fresh_tmp();
+                let sdecl = self.c_decl(&rty, &slot);
+                self.decls.push(format!("{sdecl};"));
+                self.line(indent, &format!("{slot} = {val};"));
+                self.declare(name, &rty);
+                self.line(indent, &format!("{} = {slot};", self.c_ident(name)));
+                // if the resource expression itself raised, the resource was
+                // never acquired: propagate without running the body or a
+                // release (the release call would read an uninitialised slot),
+                // closing any OUTER `with` entered in the same unwind region
+                if self.expr_may_raise(expr) {
+                    let mark = self.target_with_mark();
+                    if let Some(target) = self.catch_labels.last().cloned().or_else(|| self.exit_label.clone()) {
+                        self.line(indent, "if (ax_err_pending) {");
+                        self.emit_with_cleanups(indent + 1, mark, &crate::typecheck::stmt_pos(stmt))?;
+                        self.line(indent + 1, &format!("goto {target};"));
+                        self.line(indent, "}");
+                    }
+                }
+                self.withs.push((mname.clone(), slot.clone()));
+                let r = self.emit_block(body, indent);
+                self.withs.pop();
+                let mark = self.withs.len();
+                r?;
+                // normal completion: release this resource (the hidden slot)
+                let vpos = crate::typecheck::stmt_pos(stmt);
+                let c_name = self
+                    .sigs
+                    .get(&mname)
+                    .map(|s| s.c_name.clone())
+                    .ok_or_else(|| format!("internal error: `with` release method '{mname}' missing at codegen"))?;
+                self.line(indent, &format!("{c_name}({slot});"));
+                // a release that raises propagates like any other call; outer
+                // `with`s in the same unwind region release first
+                if self.fn_raises.contains(&mname) {
+                    if let Some(target) = self.catch_labels.last().cloned().or_else(|| self.exit_label.clone()) {
+                        self.line(indent, "if (ax_err_pending) {");
+                        self.emit_with_cleanups(indent + 1, mark, &vpos)?;
+                        self.line(indent + 1, &format!("goto {target};"));
+                        self.line(indent, "}");
+                    }
+                }
+            }
             Stmt::Pass => {}
             Stmt::ExprStmt { expr } => {
                 let (e, _) = self.emit_expr(expr)?;
                 self.line(indent, &format!("{e};"));
+            }
+            Stmt::Match { scrutinee, arms, .. } => {
+                // `match <expr>:` with `case Variant(a, b):` arms
+                // (unreleased, language-gaps B1). The scrutinee is an enum
+                // handle; its `ax_tag` selects the arm, and the arm's
+                // bindings copy the variant's payload fields.
+                let (stext, st) = self.emit_expr(scrutinee)?;
+                let Type::Struct(ename) = st else {
+                    return Err(format!("internal error: `match` scrutinee is not an enum at codegen ({st})"));
+                };
+                let variants = self
+                    .enums
+                    .get(&ename)
+                    .cloned()
+                    .ok_or_else(|| format!("internal error: `match` scrutinee '{ename}' is not an enum"))?;
+                let cname = self.c_ident(&ename);
+                let tmp = self.fresh_tmp();
+                self.decls.push(format!("struct ax_enum_{cname}* {tmp};"));
+                self.line(indent, &format!("{tmp} = {stext};"));
+                // an arm body that always leaves marks the if/else chain as
+                // leaving too; a `match` whose arms all leave satisfies the
+                // checker's all-paths-return without needing a trailing block
+                // the chain is `if (...) { ... } else if (...) { ... }` with
+                // one closing `}` after the last arm
+                for (ai, arm) in arms.iter().enumerate() {
+                    let vname = arm.variant.rsplit('.').next().unwrap_or(&arm.variant);
+                    let vi = variants
+                        .iter()
+                        .position(|(n, _)| n == vname)
+                        .ok_or_else(|| format!("internal error: enum '{ename}' has no variant '{vname}'"))?;
+                    let open = if ai == 0 { "if" } else { "} else if" };
+                    self.line(indent, &format!("{open} ({tmp}->ax_tag == {vi}LL) {{"));
+                    // bind the payload fields (by value: a copy, like every
+                    // other binding in the language)
+                    let fields = &variants[vi].1;
+                    for (i, b) in arm.bindings.iter().enumerate() {
+                        let ft = fields[i].clone();
+                        self.declare(b, &ft);
+                        self.line(indent + 1, &format!("{} = {tmp}->ax_u.v{vi}.f{i};", self.c_ident(b)));
+                    }
+                    self.emit_block(&arm.body, indent + 1)?;
+                }
+                self.line(indent, "}");
             }
         }
         Ok(())
@@ -2241,6 +2976,24 @@ fn block_returns_all(block: &Block) -> bool {
             }
             ForIter::Array(e) | ForIter::Dict(e) => {
                 let ty = self.hint(e)?;
+                if let Type::Set(elem) = &ty {
+                    // `for x in s` walks the ELEMENT array in insertion order
+                    // (unreleased, E7)
+                    let tmp = self.fresh_tmp();
+                    let decl = self.c_decl(&ty, &tmp);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{decl} = {val};"));
+                    self.declare(var, &(**elem).clone());
+                    let idx = self.fresh_tmp();
+                    let vi = self.c_ident(var);
+                    self.line(indent, "{");
+                    self.line(indent + 1, &format!("for (long long {idx} = 0; {idx} < {tmp}->len; {idx}++) {{"));
+                    self.line(indent + 2, &format!("{vi} = {tmp}->items[{idx}];"));
+                    self.emit_block(body, indent + 2)?;
+                    self.line(indent + 1, "}");
+                    self.line(indent, "}");
+                    return Ok(());
+                }
                 if let Type::Dict(_) = &ty {
                     // `for k in d` walks the KEY array in insertion order.
                     // The handle is captured before the loop, so a value write
@@ -2591,6 +3344,7 @@ fn block_returns_all(block: &Block) -> bool {
                         self.out.push_str(&format!("ax_dict_get_{tok}({dtext}, {ktext})"));
                         Ok((**val).clone())
                     }
+                    Type::Set(_) => Err("internal error: a set index (the checker rejects indexing a set)".into()),
                     Type::Array { elem, .. } => {
                         let elem = (**elem).clone();
                         self.out.push_str(".data[");
@@ -2774,6 +3528,7 @@ fn block_returns_all(block: &Block) -> bool {
                 Ok(arr_ty)
             }
             Expr::DictLit { .. } => Err("internal error: dict literal outside a statement".into()),
+            Expr::SetLit { .. } => Err("internal error: set literal outside a statement".into()),
             Expr::Comp { dict, key, expr, var, iter, cond, .. } => {
                 self.build_comp(*dict, key.as_deref(), expr, var, iter, cond.as_deref())
             }
@@ -2782,27 +3537,48 @@ fn block_returns_all(block: &Block) -> bool {
                 self.emit_struct_construction(name, iter)
             }
             Expr::Call { name, args, pos, .. } => self.emit_call(name, args, pos, expr),
-            Expr::Unary { op, expr, .. } => match op {
-                UnOp::Not => {
-                    self.out.push_str("!(");
-                    self.emit_expr_inner(expr)?;
-                    self.out.push(')');
-                    Ok(Type::Bool)
+            Expr::MethodCall { recv, name, args, .. } => self.emit_method_call(recv, name, args, expr),
+            Expr::Unary { op, expr: inner, .. } => {
+                // an overloaded unary operator (unreleased, C5) was routed to
+                // `<Type>.op_<name>` by the checker; emit the call
+                let node = expr as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node).cloned() {
+                    return self.emit_user_call(&mname, &[&**inner], &expr.pos());
                 }
-                UnOp::Neg => {
-                    self.out.push_str("-(");
-                    let t = self.emit_expr_inner(expr)?;
-                    self.out.push(')');
-                    Ok(t)
+                match op {
+                    UnOp::Not => {
+                        self.out.push_str("!(");
+                        self.emit_expr_inner(inner)?;
+                        self.out.push(')');
+                        Ok(Type::Bool)
+                    }
+                    UnOp::Neg => {
+                        // `-inf` is the unary minus applied to the positive
+                        // literal's text (`(-__builtin_inf())`), not a second
+                        // literal spelling — `float_lit` already emits negative
+                        // infinities as such text when the value carries the sign.
+                        self.out.push_str("-(");
+                        let t = self.emit_expr_inner(inner)?;
+                        self.out.push(')');
+                        Ok(t)
+                    }
+                    UnOp::BitNot => {
+                        self.out.push_str("~(");
+                        let t = self.emit_expr_inner(inner)?;
+                        self.out.push(')');
+                        Ok(t)
+                    }
                 }
-                UnOp::BitNot => {
-                    self.out.push_str("~(");
-                    let t = self.emit_expr_inner(expr)?;
-                    self.out.push(')');
-                    Ok(t)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                // an overloaded operator (unreleased, C5) was routed to
+                // `<Type>.op_<name>` by the checker; emit the call
+                let node = expr as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node).cloned() {
+                    return self.emit_user_call(&mname, &[&**lhs, &**rhs], &expr.pos());
                 }
-            },
-            Expr::Binary { op, lhs, rhs, .. } => self.emit_binary(*op, lhs, rhs),
+                self.emit_binary(*op, lhs, rhs)
+            }
             // `ref e` is not a value expression (unreleased, A1). The checker
             // admits it only as a `ref` argument (emitted by `emit_call`) and
             // as the right side of a reference binding (`Stmt::Let`), and
@@ -2976,6 +3752,28 @@ fn block_returns_all(block: &Block) -> bool {
             self.out.push(')');
             return Ok(Type::Void);
         }
+        if name == "to_bits" || name == "from_bits" {
+            // float <-> IEEE-754 bit pattern (unreleased, language-gaps D4).
+            // A union pun reads as plain C with no header and no UB: the
+            // union is written through one member and read through the other,
+            // which C99 permits. `to_bits` yields the 64-bit word as a
+            // non-negative long long (`memcpy` into a signed slot keeps the
+            // bits exactly); `from_bits` is the inverse.
+            if args.len() != 1 {
+                return Err(format!("internal error: {name} expects 1 argument"));
+            }
+            self.used_bit_pun = true;
+            if name == "to_bits" {
+                self.out.push_str("ax_f2bits(");
+                self.emit_expr_inner(&args[0].value)?;
+                self.out.push(')');
+                return Ok(Type::Int);
+            }
+            self.out.push_str("ax_bits2f(");
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push(')');
+            return Ok(Type::Float);
+        }
         if name == "to_int" || name == "to_float" {
             // explicit scalar conversions (same semantics as Expr::Cast)
             if args.len() != 1 {
@@ -3049,6 +3847,13 @@ fn block_returns_all(block: &Block) -> bool {
                 // not C (`f(x).len` was, which is what the by-value struct
                 // spelling got for free — the handle does not).
                 Type::Dict(_) => {
+                    let start = self.out.len();
+                    self.emit_expr_inner(&args[0].value)?;
+                    let base = self.out.split_off(start);
+                    self.out.push_str(&format!("({base})->len"));
+                    Ok(Type::Int)
+                }
+                Type::Set(_) => {
                     let start = self.out.len();
                     self.emit_expr_inner(&args[0].value)?;
                     let base = self.out.split_off(start);
@@ -3226,6 +4031,124 @@ fn block_returns_all(block: &Block) -> bool {
             self.out.push(')');
             return Ok(Type::Void);
         }
+        if name == "any_wrap" {
+            if args.len() != 1 {
+                return Err("internal error: any_wrap expects 1 argument".into());
+            }
+            self.used_any = true;
+            let t = self.hint(&args[0].value)?;
+            let helper = match t {
+                Type::Int => "ax_any_wrap_i",
+                Type::Float => "ax_any_wrap_f",
+                Type::Bool => "ax_any_wrap_b",
+                Type::Str => "ax_any_wrap_s",
+                other => return Err(format!("internal error: any_wrap on {other} at codegen")),
+            };
+            self.out.push_str(helper);
+            self.out.push('(');
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push(')');
+            return Ok(Type::Any);
+        }
+        if name == "any_tag" || name == "any_int" || name == "any_float" || name == "any_bool" || name == "any_str" {
+            if args.len() != 1 {
+                return Err(format!("internal error: {name} expects 1 argument"));
+            }
+            self.used_any = true;
+            let helper = match name {
+                "any_tag" => "ax_any_tag",
+                "any_int" => "ax_any_int",
+                "any_float" => "ax_any_float",
+                "any_bool" => "ax_any_bool",
+                _ => "ax_any_str",
+            };
+            self.out.push_str(helper);
+            self.out.push('(');
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push(')');
+            return Ok(match name {
+                "any_tag" | "any_str" => Type::Str,
+                "any_int" | "any_bool" => Type::Int,
+                _ => Type::Float,
+            });
+        }
+        if name == "set_add" || name == "set_has" || name == "set_del" {
+            // set builtins (unreleased, E7): the first argument is the set
+            // handle, the second the element; each is a helper call per
+            // element type token.
+            if args.len() != 2 {
+                return Err(format!("internal error: {name} expects 2 arguments"));
+            }
+            let st = self.hint(&args[0].value)?;
+            let Type::Set(elem) = st else {
+                return Err(format!("internal error: {name} on a non-set at codegen"));
+            };
+            let tok = Self::type_token(&elem);
+            let start = self.out.len();
+            self.emit_expr_inner(&args[0].value)?;
+            let stext = self.out.split_off(start);
+            let start2 = self.out.len();
+            self.emit_expr_inner(&args[1].value)?;
+            let etext = self.out.split_off(start2);
+            match name {
+                "set_add" => self.out.push_str(&format!("(ax_set_add_{tok}({stext}, {etext}) != 0)")),
+                "set_has" => self.out.push_str(&format!("(ax_set_has_{tok}({stext}, {etext}) != 0)")),
+                _ => self.out.push_str(&format!("(ax_set_del_{tok}({stext}, {etext}) != 0)")),
+            }
+            return Ok(Type::Bool);
+        }
+        if name == "set_clear" {
+            if args.len() != 1 {
+                return Err("internal error: set_clear expects 1 argument".into());
+            }
+            let st = self.hint(&args[0].value)?;
+            let Type::Set(elem) = st else {
+                return Err("internal error: set_clear on a non-set at codegen".into());
+            };
+            let tok = Self::type_token(&elem);
+            let start = self.out.len();
+            self.emit_expr_inner(&args[0].value)?;
+            let stext = self.out.split_off(start);
+            self.out.push_str(&format!("ax_set_clear_{tok}({stext})"));
+            return Ok(Type::Void);
+        }
+        if name == "set_len" {
+            if args.len() != 1 {
+                return Err("internal error: set_len expects 1 argument".into());
+            }
+            let st = self.hint(&args[0].value)?;
+            let Type::Set(_) = st else {
+                return Err("internal error: set_len on a non-set at codegen".into());
+            };
+            let start = self.out.len();
+            self.emit_expr_inner(&args[0].value)?;
+            let stext = self.out.split_off(start);
+            self.out.push_str(&format!("(({stext})->len)"));
+            return Ok(Type::Int);
+        }
+        if name == "set_union" || name == "set_intersect" || name == "set_diff" {
+            if args.len() != 2 {
+                return Err(format!("internal error: {name} expects 2 arguments"));
+            }
+            let st = self.hint(&args[0].value)?;
+            let Type::Set(elem) = st else {
+                return Err(format!("internal error: {name} on a non-set at codegen"));
+            };
+            let tok = Self::type_token(&elem);
+            let start = self.out.len();
+            self.emit_expr_inner(&args[0].value)?;
+            let atext = self.out.split_off(start);
+            let start2 = self.out.len();
+            self.emit_expr_inner(&args[1].value)?;
+            let btext = self.out.split_off(start2);
+            let helper = match name {
+                "set_union" => "ax_set_union",
+                "set_intersect" => "ax_set_intersect",
+                _ => "ax_set_diff",
+            };
+            self.out.push_str(&format!("{helper}_{tok}({atext}, {btext})"));
+            return Ok(Type::Set(elem));
+        }
         if name == "dict_has" || name == "dict_del" {
             // `dict_has(d, k)` is the find index >= 0; `dict_del` is the
             // swap-remove helper returning the key or 0
@@ -3286,6 +4209,29 @@ fn block_returns_all(block: &Block) -> bool {
         }
         // struct construction through call syntax: Name(field = value, ...)
         if !self.sigs.contains_key(name) {
+            // enum variant construction (unreleased, language-gaps B1):
+            // `Shape.Circle(1.5)` calls the generated per-variant factory
+            // `ax_enum_Shape_Circle(1.5)` (a static function that mallocs the
+            // handle, sets the tag and stores the fields)
+            if let Some((ename, vname)) = name.split_once('.') {
+                if let Some(variants) = self.enums.get(ename).cloned() {
+                    if !variants.iter().any(|(n, _)| n == vname) {
+                        return Err(format!("internal error: enum '{ename}' has no variant '{vname}'"));
+                    }
+                    let cname = self.c_ident(ename);
+                    let vc = self.c_ident(vname);
+                    self.used_enum = true;
+                    self.out.push_str(&format!("ax_enum_{cname}_{vc}("));
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.emit_expr_inner(&a.value)?;
+                    }
+                    self.out.push(')');
+                    return Ok(Type::Struct(ename.to_string()));
+                }
+            }
             if self.struct_names.contains(name) {
                 let mut kws: Vec<(&String, &Expr)> = Vec::with_capacity(args.len());
                 for a in args {
@@ -3328,6 +4274,14 @@ fn block_returns_all(block: &Block) -> bool {
         // below, so each argument can still be read on demand, which is what
         // the old `params.get(i).cloned()` already did. Output is unchanged:
         // same parameter types, same coercion decisions, same bytes.
+        self.emit_user_call(name, args.iter().map(|a| &a.value).collect::<Vec<_>>().as_slice(), pos)
+    }
+
+    /// Emit a call to a known user function `name` with positional argument
+    /// EXPRESSIONS (the receiver-first T-VEC method call plans to share this).
+    /// `ref` parameters receive the ADDRESS of a `ref x` argument; omitted
+    /// trailing parameters get their defaults written in here.
+    fn emit_user_call(&mut self, name: &str, args: &[&Expr], pos: &Pos) -> Result<Type, String> {
         let (c_name, ret, nparams) = {
             let sig = &self.sigs[name];
             (sig.c_name.clone(), sig.ret.clone(), sig.params.len())
@@ -3349,7 +4303,7 @@ fn block_returns_all(block: &Block) -> bool {
                 // argument here and only for a `ref` parameter, so the two
                 // spellings cannot be swapped by mistake.
                 Some(Type::Ref(_)) => {
-                    let Expr::RefOf { expr: target, .. } = &a.value else {
+                    let Expr::RefOf { expr: target, .. } = a else {
                         return Err(format!(
                             "internal error: reference parameter {} of '{}' called without a `ref` argument at line {}",
                             i + 1,
@@ -3361,10 +4315,10 @@ fn block_returns_all(block: &Block) -> bool {
                     self.out.push_str(&text);
                 }
                 Some(w) => {
-                    self.emit_coerced(&a.value, &w)?;
+                    self.emit_coerced(a, &w)?;
                 }
                 None => {
-                    self.emit_expr_inner(&a.value)?;
+                    self.emit_expr_inner(a)?;
                 }
             }
         }
@@ -3392,6 +4346,47 @@ fn block_returns_all(block: &Block) -> bool {
         }
         self.out.push(')');
         Ok(ret)
+    }
+
+    /// `recv.name(args)` (unreleased, language-gaps C4): the receiver is
+    /// argument 0 of the method function `<Type>.<name>`. The flat name was
+    /// resolved by the checker and rides `call_map` keyed by the AST node's
+    /// address, exactly like a generic call's instance name.
+    fn emit_method_call(&mut self, recv: &Expr, name: &str, args: &[Arg], expr: &Expr) -> Result<Type, String> {
+        // enum variant construction (unreleased, language-gaps B1): the
+        // checker left the node without a call_map entry only when the
+        // receiver is a bare enum name (`Shape.Circle(1.5)`)
+        if let Expr::Var { name: rname, .. } = recv {
+            if let Some(variants) = self.enums.get(rname).cloned() {
+                let vname = name;
+                if !variants.iter().any(|(n, _)| n == vname) {
+                    return Err(format!("internal error: enum '{rname}' has no variant '{vname}'"));
+                }
+                let cname = self.c_ident(rname);
+                let vc = self.c_ident(vname);
+                self.used_enum = true;
+                self.out.push_str(&format!("ax_enum_{cname}_{vc}("));
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.emit_expr_inner(&a.value)?;
+                }
+                self.out.push(')');
+                return Ok(Type::Struct(rname.clone()));
+            }
+        }
+        let node = expr as *const Expr as usize;
+        let mname = match self.call_map.get(&node) {
+            Some(n) => n.clone(),
+            None => return Err(format!("internal error: method call '{name}' has no resolved target at codegen")),
+        };
+        let mut vals: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
+        vals.push(recv);
+        for a in args {
+            vals.push(&a.value);
+        }
+        self.emit_user_call(&mname, &vals, &expr.pos())
     }
 
     fn emit_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<Type, String> {
@@ -3450,6 +4445,10 @@ if matches!(op, Is | IsNot) {
                 Type::Dict(val) => {
                     let tok = Self::type_token(val);
                     self.out.push_str(&format!("{neg}(ax_dict_find_{tok}({ctext}, {ntext}) >= 0)"));
+                }
+                Type::Set(elem) => {
+                    let tok = Self::type_token(elem);
+                    self.out.push_str(&format!("{neg}(ax_set_has_{tok}({ctext}, {ntext}) != 0)"));
                 }
                 Type::Array { elem, len } => {
                     let tok = Self::type_token(elem);
@@ -3541,6 +4540,33 @@ if matches!(op, Is | IsNot) {
                 self.out.push(')');
             }
             return Ok(base_ty);
+        }
+        // `/` and `%` on ints, and `/` on floats (unreleased, gap D3): the
+        // raw C operator is undefined for a zero divisor (and INT64_MIN / -1
+        // faults on x86). The checked helpers give a catchable error for the
+        // integer case and the IEEE-754 answer for the float case, so every
+        // input is defined. A program that never divides emits no helper and
+        // its C is byte-identical to before.
+        if matches!(op, Div | Mod) {
+            if op == Mod && t == Type::Float {
+                return Err("internal error: float mod".into());
+            }
+            if t == Type::Float {
+                self.used_fdiv = true;
+                self.out.push_str("ax_fdiv(");
+                self.emit_expr_inner(lhs)?;
+                self.out.push_str(", ");
+                self.emit_expr_inner(rhs)?;
+                self.out.push(')');
+            } else {
+                self.used_div = true;
+                self.out.push_str(if op == Div { "ax_idiv(" } else { "ax_imod(" });
+                self.emit_expr_inner(lhs)?;
+                self.out.push_str(", ");
+                self.emit_expr_inner(rhs)?;
+                self.out.push(')');
+            }
+            return Ok(t);
         }
         let arith = match op {
             // `is`/`is not` return before this point (nullable identity)
@@ -3670,7 +4696,32 @@ if matches!(op, Is | IsNot) {
                 }
                 None => Err("internal error: empty dict literal in type hint".into()),
             },
-            Expr::Call { name, .. } => {
+            Expr::SetLit { elems, .. } => match elems.first() {
+                Some(e) => {
+                    let et = self.hint(e)?;
+                    Ok(Type::Set(Box::new(et)))
+                }
+                None => Err("internal error: empty set literal in type hint".into()),
+            },
+            Expr::MethodCall { recv, .. } => {
+                // an enum variant construction (unreleased, B1) has no
+                // call_map entry: its receiver is the enum's bare name
+                if let Expr::Var { name: rname, .. } = recv.as_ref() {
+                    if self.enums.contains_key(rname) {
+                        return Ok(Type::Struct(rname.clone()));
+                    }
+                }
+                let node = expr as *const Expr as usize;
+                let mname = self
+                    .call_map
+                    .get(&node)
+                    .ok_or_else(|| "internal error: method call has no resolved target in type hint".to_string())?;
+                match self.sigs.get(mname) {
+                    Some(sig) => Ok(sig.ret.clone()),
+                    None => Err(format!("internal error: unknown method '{mname}' in type hint")),
+                }
+            }
+            Expr::Call { name, args, .. } => {
                 let node = expr as *const Expr as usize;
                 let eff: &str = self
                     .call_map
@@ -3693,16 +4744,45 @@ if matches!(op, Is | IsNot) {
                 if eff == "len" || eff == "dict_has" || eff == "dict_del" {
                     return Ok(if eff == "len" { Type::Int } else { Type::Bool });
                 }
+                if eff == "set_len" {
+                    return Ok(Type::Int);
+                }
+                if eff == "set_clear" {
+                    return Ok(Type::Void);
+                }
+                if eff == "set_add" || eff == "set_has" || eff == "set_del" {
+                    return Ok(Type::Bool);
+                }
+                // `Any` builtins (unreleased, B1)
+                if eff == "any_wrap" {
+                    return Ok(Type::Any);
+                }
+                if eff == "any_tag" || eff == "any_str" {
+                    return Ok(Type::Str);
+                }
+                if eff == "any_int" || eff == "any_bool" {
+                    return Ok(Type::Int);
+                }
+                if eff == "any_float" {
+                    return Ok(Type::Float);
+                }
+                if eff == "set_union" || eff == "set_intersect" || eff == "set_diff" {
+                    // the result is the SAME set type as the first argument
+                    if let Some(a) = args.first() {
+                        return self.hint(&a.value);
+                    }
+                    return Err(format!("internal error: {eff} without arguments in type hint"));
+                }
                 if eff == "str" {
                     return Ok(Type::Str);
                 }
                 if eff == "str_fmt" {
                     return Ok(Type::Str);
                 }
-                if eff == "to_int" {
+                if eff == "to_int" || eff == "to_bits" {
                     return Ok(Type::Int);
                 }
-                if eff == "to_float" {
+                if eff == "to_float" || eff == "from_bits" {
                     return Ok(Type::Float);
                 }
                 // v0.42.0 builtins
@@ -3726,14 +4806,36 @@ if matches!(op, Is | IsNot) {
                 }
                 Err(format!("internal error: unknown call '{eff}' in type hint"))
             }
-            Expr::Unary { expr, .. } => self.hint(expr),
-            Expr::Binary { op, lhs, rhs, .. } => match op {
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or | BinOp::Is | BinOp::IsNot
-                | BinOp::In | BinOp::NotIn => {
-                    Ok(Type::Bool)
+            // an overloaded operator (unreleased, C5) was routed to a method
+            // function by the checker; its return type is that function's.
+            Expr::Unary { expr: inner, .. } => {
+                let node = expr as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node) {
+                    return self
+                        .sigs
+                        .get(mname)
+                        .map(|sig| sig.ret.clone())
+                        .ok_or_else(|| format!("internal error: overloaded operator target '{mname}' missing in type hint"));
                 }
-                _ => self.hint(lhs).or_else(|_| self.hint(rhs)),
-            },
+                self.hint(inner)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let node = expr as *const Expr as usize;
+                if let Some(mname) = self.call_map.get(&node) {
+                    return self
+                        .sigs
+                        .get(mname)
+                        .map(|sig| sig.ret.clone())
+                        .ok_or_else(|| format!("internal error: overloaded operator target '{mname}' missing in type hint"));
+                }
+                match op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or | BinOp::Is | BinOp::IsNot
+                    | BinOp::In | BinOp::NotIn => {
+                        Ok(Type::Bool)
+                    }
+                    _ => self.hint(lhs).or_else(|_| self.hint(rhs)),
+                }
+            }
             Expr::Index { arr, idx, .. } => match self.hint(arr)? {
                 Type::Array { elem, .. } => Ok(*elem),
                 Type::Str => Ok(Type::Str),

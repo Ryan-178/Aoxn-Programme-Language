@@ -5,7 +5,7 @@ use crate::lexer::{FStrPart, Tok, Token};
 use crate::Diag;
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Diag> {
-    Parser { toks: tokens, idx: 0, next_lit_id: 0, cur_type_params: Vec::new(), cur_len_params: Vec::new() }.parse_program()
+    Parser { toks: tokens, idx: 0, next_lit_id: 0, cur_type_params: Vec::new(), cur_len_params: Vec::new(), no_as_cast: false }.parse_program()
 }
 
 struct Parser {
@@ -14,8 +14,14 @@ struct Parser {
     next_lit_id: usize,
     /// type/length parameters of the fn currently being parsed
     cur_type_params: Vec<String>,
-    /// length parameter names actually used in the current fn (v0.7: max 1)
+    /// length parameter names actually used in the current fn, in order of
+    /// first appearance; index 0 gets `GENERIC_LEN`, index i gets
+    /// `generic_len(i)` — so two different length parameters are distinct
+    /// sentinels (unreleased, language-gaps B5: more than one is allowed)
     cur_len_params: Vec<String>,
+    /// `with <expr> as <name>:` (unreleased, C6): while parsing the resource
+    /// expression, `as` ends the expression rather than starting a cast.
+    no_as_cast: bool,
 }
 
 impl Parser {
@@ -76,6 +82,7 @@ impl Parser {
     fn parse_program(&mut self) -> Result<Program, Diag> {
         let mut imports = Vec::new();
         let mut structs = Vec::new();
+        let mut enums = Vec::new();
         let mut funcs = Vec::new();
         while *self.peek() == Tok::Newline {
             self.bump();
@@ -114,12 +121,18 @@ impl Parser {
                         self.bump();
                     }
                 }
+                Tok::Enum => {
+                    enums.push(self.enum_decl()?);
+                    while *self.peek() == Tok::Newline {
+                        self.bump();
+                    }
+                }
                 // the `from` spelling keeps the original wording so the pinned
                 // substring stays put
                 _ => return Err(self.perr(self.pos().line, self.pos().col, "expected 'import', 'def' or 'struct' at top level (a module import may also start with `from`)")),
             }
         }
-        Ok(Program { imports, structs, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
+        Ok(Program { imports, structs, enums, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
     }
 
     /// A module path: either a quoted specifier (`"stdlib/net/json"`,
@@ -389,16 +402,109 @@ impl Parser {
         Ok(StructDecl { name, fields, pos })
     }
 
+    /// `enum Shape:` — a tagged union (unreleased, language-gaps B1). Each
+    /// indented line declares one variant:
+    ///
+    /// ```Aoxn
+    /// enum Shape:
+    ///     Circle(r: float)
+    ///     Rect(w: float, h: float)
+    ///     Empty
+    /// ```
+    ///
+    /// Variant fields are positional at construction (`Shape.Circle(1.5)`) and
+    /// at a `match` arm's destructuring; the field NAMES are documentation and
+    /// appear in diagnostics. A variant with no fields is spelled bare.
+    fn enum_decl(&mut self) -> Result<EnumDecl, Diag> {
+        let pos = self.pos();
+        self.eat(&Tok::Enum)?;
+        let name = match self.bump() {
+            Tok::Ident(n) => n,
+            _ => return Err(self.unexpected(&Tok::Ident("name".into()))),
+        };
+        self.eat(&Tok::Colon)?;
+        self.eat(&Tok::Newline)?;
+        self.eat(&Tok::Indent)?;
+        let mut variants: Vec<EnumVariant> = Vec::new();
+        while *self.peek() != Tok::Dedent {
+            if *self.peek() == Tok::Eof {
+                return Err(self.perr(self.pos().line, self.pos().col, "unexpected end of file inside enum body"));
+            }
+            let vpos = self.pos();
+            let vname = match self.bump() {
+                Tok::Ident(n) => n,
+                _ => return Err(self.unexpected(&Tok::Ident("variant name".into()))),
+            };
+            let mut fields = Vec::new();
+            if *self.peek() == Tok::LParen {
+                self.bump();
+                if *self.peek() != Tok::RParen {
+                    loop {
+                        let fpos = self.pos();
+                        let fname = match self.bump() {
+                            Tok::Ident(n) => n,
+                            _ => return Err(self.unexpected(&Tok::Ident("field name".into()))),
+                        };
+                        self.eat(&Tok::Colon)?;
+                        let ty = self.ty()?;
+                        if ty == Type::Void {
+                            return Err(self.perr(fpos.line, fpos.col, "a variant field cannot have type void"));
+                        }
+                        fields.push(Param { name: fname, ty, pos: fpos, default: None });
+                        match self.peek() {
+                            Tok::Comma => {
+                                self.bump();
+                                if *self.peek() == Tok::RParen {
+                                    break;
+                                }
+                            }
+                            Tok::RParen => break,
+                            _ => return Err(self.unexpected(&Tok::RParen)),
+                        }
+                    }
+                }
+                self.eat(&Tok::RParen)?;
+            }
+            variants.push(EnumVariant { name: vname, fields, pos: vpos });
+            if *self.peek() == Tok::Newline {
+                self.bump();
+            }
+        }
+        self.bump(); // Dedent
+        if variants.is_empty() {
+            return Err(self.perr(pos.line, pos.col, "an enum needs at least one variant"));
+        }
+        Ok(EnumDecl { name, variants, pos })
+    }
+
     fn fn_decl(&mut self, is_extern: bool) -> Result<FnDecl, Diag> {
         let pos = self.pos();
         if is_extern {
             self.eat(&Tok::Extern)?;
         }
         self.eat(&Tok::Def)?;
-        let name = match self.bump() {
+        let mut name = match self.bump() {
             Tok::Ident(n) => n,
             _ => return Err(self.unexpected(&Tok::Ident("name".into()))),
         };
+        // `def Point.norm(self: Point) -> int:` — a METHOD declaration
+        // (unreleased, language-gaps C4, the struct-method half). The dotted
+        // name is the only new spelling: the method is an ordinary top-level
+        // function named `Point.norm` whose first parameter must be the
+        // receiver, and `p.norm()` resolves `p`'s type to that name. The
+        // parser leaves the dotted spelling in `name`; `resolve` maps each
+        // segment through the module bindings exactly like a `m.Point` type
+        // (`def m.Point.norm` — a method added to another module's struct).
+        while *self.peek() == Tok::Dot {
+            self.bump();
+            match self.bump() {
+                Tok::Ident(m) => {
+                    name.push('.');
+                    name.push_str(&m);
+                }
+                _ => return Err(self.unexpected(&Tok::Ident("method name".into()))),
+            }
+        }
         // optional generic header: `def name[T, N](...)`
         let mut type_params: Vec<String> = Vec::new();
         if *self.peek() == Tok::LBracket {
@@ -461,6 +567,44 @@ impl Parser {
         } else {
             Type::Void
         };
+        // optional `where` clause (unreleased, language-gaps B5):
+        // `def f[T](x: T) -> T where T: Eq, T: Ord` — operator capabilities a
+        // type parameter must have. `where` stays identifier-led: it is only
+        // a clause when `Ident("where")` follows the return type with a type
+        // parameter name + `:` after it; a variable called `where` keeps
+        // working (`where = 1`), and `where` at the start of a line is a
+        // variable, because the clause is parsed inline after the signature.
+        let mut constraints: Vec<(String, String)> = Vec::new();
+        if matches!(self.peek(), Tok::Ident(n) if n == "where") {
+            self.bump();
+            loop {
+                let pname = match self.bump() {
+                    Tok::Ident(n) => n,
+                    _ => return Err(self.unexpected(&Tok::Ident("type parameter name".into()))),
+                };
+                if !type_params.contains(&pname) {
+                    return Err(self.perr(pos.line, pos.col, format!(
+                        "the `where` constraint names '{pname}', which is not a type parameter of this function"
+                    )));
+                }
+                self.eat(&Tok::Colon)?;
+                let cap = match self.bump() {
+                    Tok::Ident(n) => n,
+                    _ => return Err(self.unexpected(&Tok::Ident("capability name (Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print)".into()))),
+                };
+                if !matches!(cap.as_str(), "Eq" | "Ord" | "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Neg" | "Print") {
+                    return Err(self.perr(pos.line, pos.col, format!(
+                        "unknown constraint '{cap}' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print)"
+                    )));
+                }
+                constraints.push((pname, cap));
+                if *self.peek() == Tok::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
         let body = if is_extern {
             // extern declarations have no body; the statement ends at the newline
             Block { stmts: vec![] }
@@ -468,13 +612,13 @@ impl Parser {
             self.block()?
         };
         self.cur_type_params = Vec::new();
-        let len_param = self.cur_len_params.first().cloned();
-        if self.cur_len_params.len() > 1 {
-            let n = self.cur_len_params[1].clone();
-            return Err(self.perr(pos.line, pos.col, format!("only one length parameter is supported (found '{n}' as well)")));
+        let len_params = std::mem::take(&mut self.cur_len_params);
+        if len_params.len() > MAX_LEN_PARAMS {
+            return Err(self.perr(pos.line, pos.col, format!(
+                "at most {MAX_LEN_PARAMS} array length parameters per function (found {})", len_params.len()
+            )));
         }
-        self.cur_len_params = Vec::new();
-        Ok(FnDecl { name, type_params, len_param, params, ret, body, is_extern, pos })
+        Ok(FnDecl { name, type_params, len_params, constraints, params, ret, body, is_extern, pos })
     }
 
     fn ty(&mut self) -> Result<Type, Diag> {
@@ -501,6 +645,18 @@ impl Parser {
                 return Err(self.perr(self.pos().line, self.pos().col, "void cannot be a dict value type"));
             }
             return Ok(Type::Dict(Box::new(inner)));
+        }
+        // `set[T]` — an insertion-ordered set (unreleased, language-gaps E7),
+        // identifier-led like `dict`/`fn` so `set = 1` stays an assignment.
+        if matches!(self.peek(), Tok::Ident(n) if n == "set") && matches!(self.peek2(), Tok::LBracket) {
+            self.bump();
+            self.bump(); // '['
+            let inner = self.ty()?;
+            self.eat(&Tok::RBracket)?;
+            if inner == Type::Void {
+                return Err(self.perr(self.pos().line, self.pos().col, "void cannot be a set element type"));
+            }
+            return Ok(Type::Set(Box::new(inner)));
         }
         // `(int, string)` — a tuple type (unreleased). At least two elements;
         // a lone parenthesized type is not a tuple, so its comma is required.
@@ -574,6 +730,12 @@ impl Parser {
             Tok::TyVoid => Type::Void,
             Tok::None => Type::None,
             Tok::Ident(n) => {
+                    // `Any` — the runtime-tagged box (unreleased, B1). A
+                    // capitalised builtin name: `Any` alone (not followed by a
+                    // dot) is the type; `Any.x` stays a dotted struct path.
+                    if n == "Any" && !matches!(self.peek(), Tok::Dot) {
+                        return Ok(Type::Any);
+                    }
                     // `m.Point` — a struct reached through a module (v0.43.0).
                     // The dotted spelling is kept whole here; the loader maps
                     // it to whatever flat name it resolves to.
@@ -604,12 +766,20 @@ impl Parser {
                     Tok::Int(_) => {
                         return Err(self.perr(self.pos().line, self.pos().col, "array length must be a positive integer"))
                     }
-                    // `[T; N]` inside a generic declaration: length parameter
+                    // `[T; N]` inside a generic declaration: length parameter.
+                    // Its sentinel encodes its INDEX among the function's
+                    // length parameters, so `[T; N]` and `[U; M]` are
+                    // different lengths (unreleased, language-gaps B5) while
+                    // the first one keeps the historical `GENERIC_LEN`.
                     Tok::Ident(n) if self.cur_type_params.contains(&n) => {
-                        if !self.cur_len_params.contains(&n) {
-                            self.cur_len_params.push(n);
-                        }
-                        crate::ast::GENERIC_LEN
+                        let idx = match self.cur_len_params.iter().position(|x| *x == n) {
+                            Some(i) => i,
+                            None => {
+                                self.cur_len_params.push(n);
+                                self.cur_len_params.len() - 1
+                            }
+                        };
+                        crate::ast::generic_len(idx)
                     }
                     Tok::Ident(n) => {
                         return Err(self.perr(self.pos().line, self.pos().col, format!(
@@ -728,6 +898,95 @@ impl Parser {
             Tok::Pass => {
                 self.bump();
                 Ok(Stmt::Pass)
+            }
+            Tok::Match => {
+                // `match <expr>:` with `case Variant(a, b):` arms (unreleased,
+                // language-gaps B1). Every arm's pattern is the variant name as
+                // written (`Circle` or a qualified `Shape.Circle`); the checker
+                // resolves it against the scrutinee's enum type. An arm's
+                // bindings are positional (`Shape.Circle(r)` binds `r` to the
+                // variant's single field) and must be fresh local names.
+                self.bump();
+                let scrutinee = self.expr()?;
+                self.eat(&Tok::Colon)?;
+                self.eat(&Tok::Newline)?;
+                self.eat(&Tok::Indent)?;
+                let mut arms: Vec<MatchArm> = Vec::new();
+                while *self.peek() != Tok::Dedent {
+                    if *self.peek() == Tok::Eof {
+                        return Err(self.perr(self.pos().line, self.pos().col, "unexpected end of file inside match"));
+                    }
+                    let apos = self.pos();
+                    self.eat(&Tok::Case)?;
+                    let mut variant = match self.bump() {
+                        Tok::Ident(n) => n,
+                        _ => return Err(self.unexpected(&Tok::Ident("variant name".into()))),
+                    };
+                    while *self.peek() == Tok::Dot {
+                        self.bump();
+                        match self.bump() {
+                            Tok::Ident(part) => {
+                                variant.push('.');
+                                variant.push_str(&part);
+                            }
+                            _ => return Err(self.unexpected(&Tok::Ident("variant name".into()))),
+                        }
+                    }
+                    let mut bindings = Vec::new();
+                    if *self.peek() == Tok::LParen {
+                        self.bump();
+                        if *self.peek() != Tok::RParen {
+                            loop {
+                                match self.bump() {
+                                    Tok::Ident(b) => bindings.push(b),
+                                    _ => return Err(self.unexpected(&Tok::Ident("binding name".into()))),
+                                }
+                                match self.peek() {
+                                    Tok::Comma => {
+                                        self.bump();
+                                        if *self.peek() == Tok::RParen {
+                                            break;
+                                        }
+                                    }
+                                    Tok::RParen => break,
+                                    _ => return Err(self.unexpected(&Tok::RParen)),
+                                }
+                            }
+                        }
+                        self.eat(&Tok::RParen)?;
+                    }
+                    let body = self.block()?;
+                    arms.push(MatchArm { variant, bindings, body, pos: apos });
+                }
+                self.bump(); // Dedent
+                if arms.is_empty() {
+                    return Err(self.perr(pos.line, pos.col, "a match needs at least one `case` arm"));
+                }
+                Ok(Stmt::Match { scrutinee, arms, pos })
+            }
+            Tok::With => {
+                // `with <expr> as <name>: <block>` (unreleased, language-gaps
+                // C6). The expression is the resource; `as name` REQUIRES a
+                // fresh local name (the body must be able to name the
+                // resource) — the checker enforces that. `as` is
+                // identifier-led like every other `as` in the language, and
+                // the resource expression is parsed with the cast form off
+                // so `as` ends it.
+                self.bump();
+                let saved_no_as = self.no_as_cast;
+                self.no_as_cast = true;
+                let expr = self.expr();
+                self.no_as_cast = saved_no_as;
+                let expr = expr?;
+                let name = match self.bump() {
+                    Tok::Ident(n) if n == "as" => match self.bump() {
+                        Tok::Ident(n) => n,
+                        _ => return Err(self.unexpected(&Tok::Ident("name".into()))),
+                    },
+                    _ => return Err(self.perr(self.pos().line, self.pos().col, "expected 'as <name>' after the `with` expression")),
+                };
+                let body = self.block()?;
+                Ok(Stmt::With { expr, name, body, pos })
             }
             Tok::Raise => {
                 self.bump();
@@ -914,14 +1173,14 @@ impl Parser {
                     }
                 }
                 FStrPart::ExprTokens(toks) => {
-                    let mut sub = Parser { toks, idx: 0, next_lit_id: self.next_lit_id, cur_type_params: Vec::new(), cur_len_params: Vec::new() };
+                    let mut sub = Parser { toks, idx: 0, next_lit_id: self.next_lit_id, cur_type_params: Vec::new(), cur_len_params: Vec::new(), no_as_cast: false };
                     let value = sub.expr()?;
                     self.next_lit_id = sub.next_lit_id;
                     let lit_id = self.lit_id();
                     exprs.push(Expr::Call { name: "str".into(), args: vec![Arg { name: None, value }], pos, lit_id });
                 }
                 FStrPart::Formatted { toks, spec } => {
-                    let mut sub = Parser { toks, idx: 0, next_lit_id: self.next_lit_id, cur_type_params: Vec::new(), cur_len_params: Vec::new() };
+                    let mut sub = Parser { toks, idx: 0, next_lit_id: self.next_lit_id, cur_type_params: Vec::new(), cur_len_params: Vec::new(), no_as_cast: false };
                     let value = sub.expr()?;
                     self.next_lit_id = sub.next_lit_id;
                     let lit_id = self.lit_id();
@@ -1280,20 +1539,28 @@ impl Parser {
         loop {
             match self.peek() {
                 Tok::LParen => {
-                    // Bare names are callable, and so is a qualified one
-                    // (`m.f(...)`, v0.43.0) — no other dotted call parsed
-                    // before, so flattening the chain onto the name is
-                    // unambiguous. Whether `m` turns out to be a module or a
-                    // struct is the loader's call, not the parser's.
+                    // `p.norm()` is a METHOD CALL (unreleased, language-gaps
+                    // C4): the receiver is an arbitrary expression and the
+                    // checker resolves `name` on the receiver's struct type.
+                    // A module-qualified `m.f(...)` also parses this way; the
+                    // resolver turns it back into a plain call when `m` is a
+                    // module binding and not a local.
+                    // Bare names are callable: `f(...)`.
+                    let method_recv = match &e {
+                        Expr::Field { obj, name, .. } => Some((obj.as_ref().clone(), name.clone())),
+                        _ => None,
+                    };
+                    if let Some((recv, mname)) = method_recv {
+                        self.bump(); // '('
+                        let args = self.call_args()?;
+                        self.eat(&Tok::RParen)?;
+                        let pos = e.pos();
+                        let lit_id = self.lit_id();
+                        e = Expr::MethodCall { recv: Box::new(recv), name: mname, args, pos, lit_id };
+                        continue;
+                    }
                     let name = match &e {
                         Expr::Var { name, .. } => name.clone(),
-                        Expr::Field { .. } => match dotted_name(&e) {
-                            Some(n) => n,
-                            None => {
-                                let p = e.pos();
-                                return Err(self.perr(p.line, p.col, "only named functions can be called"));
-                            }
-                        },
                         other => {
                             let p = other.pos();
                             return Err(self.perr(p.line, p.col, "only named functions can be called"));
@@ -1350,8 +1617,10 @@ impl Parser {
                 }
                 // `expr as T` — an explicit conversion (v0.40.0). Identifier-
                 // led for the same reason as `is`: `as` is ordinary in prose
-                // and must stay usable as a name.
-                Tok::Ident(n) if n == "as" => {
+                // and must stay usable as a name. Inside a `with` header the
+                // word belongs to the statement (`with e as name:`), so the
+                // cast form is off there.
+                Tok::Ident(n) if n == "as" && !self.no_as_cast => {
                     self.bump();
                     let to = self.ty()?;
                     let pos = e.pos();
@@ -1456,26 +1725,66 @@ impl Parser {
             Tok::LBrace => {
                 // dict literal (v0.40.0): {"k": v, ...}. `{}` is the empty one.
                 // `{"k": v for ...}` is a dict comprehension (unreleased).
+                // `{a, b}` with NO colon is a SET literal (unreleased, E7):
+                // at least one element; `{}` stays the empty dict literal.
                 let mut entries: Vec<(Expr, Expr)> = Vec::new();
                 if *self.peek() != Tok::RBrace {
-                    loop {
-                        let key = self.expr()?;
-                        self.eat(&Tok::Colon)?;
-                        let value = self.expr()?;
-                        if *self.peek() == Tok::For {
-                            let (var, iter, cond) = self.comp_clause()?;
-                            self.eat(&Tok::RBrace)?;
-                            return Ok(Expr::Comp {
-                                dict: true,
-                                key: Some(Box::new(key)),
-                                expr: Box::new(value),
-                                var,
-                                iter: Box::new(iter),
-                                cond: cond.map(Box::new),
-                                pos,
-                            });
+                    let first = self.expr()?;
+                    if *self.peek() == Tok::Comma {
+                        // set literal: scan the rest of the elements
+                        let mut elems = vec![first];
+                        loop {
+                            match self.peek() {
+                                Tok::Comma => {
+                                    self.bump();
+                                    if *self.peek() == Tok::RBrace {
+                                        break;
+                                    }
+                                }
+                                Tok::RBrace => break,
+                                _ => return Err(self.unexpected(&Tok::RBrace)),
+                            }
+                            let e = self.expr()?;
+                            if matches!(self.peek(), Tok::Colon) {
+                                return Err(self.perr(
+                                    self.pos().line,
+                                    self.pos().col,
+                                    "a set literal cannot mix elements with `key: value` entries (a dict literal has NO bare elements)",
+                                ));
+                            }
+                            elems.push(e);
                         }
-                        entries.push((key, value));
+                        self.eat(&Tok::RBrace)?;
+                        let lit_id = self.lit_id();
+                        return Ok(Expr::SetLit { elems, lit_id, pos });
+                    }
+                    if *self.peek() == Tok::RBrace {
+                        // `{one}` with no colon: a ONE-ELEMENT SET literal —
+                        // a special spelling would be Python's `{one,}`; here
+                        // braces with a single expression and no colon are
+                        // unambiguously a set because a dict entry needs `:`.
+                        self.bump();
+                        let lit_id = self.lit_id();
+                        return Ok(Expr::SetLit { elems: vec![first], lit_id, pos });
+                    }
+                    let key = first;
+                    self.eat(&Tok::Colon)?;
+                    let value = self.expr()?;
+                    if *self.peek() == Tok::For {
+                        let (var, iter, cond) = self.comp_clause()?;
+                        self.eat(&Tok::RBrace)?;
+                        return Ok(Expr::Comp {
+                            dict: true,
+                            key: Some(Box::new(key)),
+                            expr: Box::new(value),
+                            var,
+                            iter: Box::new(iter),
+                            cond: cond.map(Box::new),
+                            pos,
+                        });
+                    }
+                    entries.push((key, value));
+                    loop {
                         match self.peek() {
                             Tok::Comma => {
                                 self.bump();
@@ -1486,6 +1795,10 @@ impl Parser {
                             Tok::RBrace => break,
                             _ => return Err(self.unexpected(&Tok::RBrace)),
                         }
+                        let key = self.expr()?;
+                        self.eat(&Tok::Colon)?;
+                        let value = self.expr()?;
+                        entries.push((key, value));
                     }
                 }
                 self.eat(&Tok::RBrace)?;
@@ -1589,23 +1902,5 @@ fn ref_operand(t: &Tok) -> bool {
         Tok::Ident(n) => n != "as" && n != "is",
         Tok::Int(_) | Tok::Float(_) | Tok::Str(_) | Tok::True | Tok::False | Tok::None | Tok::FStr(_) | Tok::LBrace => true,
         _ => false,
-    }
-}
-
-/// Flatten a `Var`/`Field` chain into the dotted spelling `a.b.c`.
-///
-/// Only chains rooted at a plain identifier qualify: `p.x.y` is a struct
-/// field read, and `a.b.c` is a path into a module. Both look identical
-/// here, which is why the loader — the only stage that knows which modules a
-/// program imported — decides (v0.43.0).
-fn dotted_name(e: &Expr) -> Option<String> {
-    match e {
-        Expr::Var { name, .. } if !name.contains('.') => Some(name.clone()),
-        Expr::Var { .. } => None,
-        Expr::Field { obj, name, .. } => {
-            let base = dotted_name(obj)?;
-            Some(format!("{base}.{name}"))
-        }
-        _ => None,
     }
 }

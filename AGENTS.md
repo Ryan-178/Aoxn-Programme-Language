@@ -329,8 +329,14 @@ def main() -> int:            # FIXED shape: no parameters, -> int or -> void
 - Functions: parameters annotated, return annotation optional (void):
   `def fib(n: int) -> int:`. Default values are TRAILING only
   (`def f(a: int, b: int = 3)`); none on `extern def`/generics. Generics:
-  `def sort[T, N](arr: [T; N]) -> [T; N]` -- at most ONE length param `N`
-  (compile-time `int` inside), monomorphized per call site. `extern def
+  `def sort[T, N](arr: [T; N]) -> [T; N]` -- each `[T; N]` names its own
+  length (unreleased B5: more than one length parameter is allowed,
+  `def zip_sum[T, N, M](a: [T; N], b: [T; M])`, up to 16; each is a
+  compile-time `int` inside), monomorphized per call site. **`where`**
+  constraints (unreleased B5): `def comb[T](a: T) -> int where T: Ord,
+  T: Print` -- capabilities checked at every instantiation: `Eq` `Ord` `Add`
+  `Sub` `Mul` `Div` `Mod` `Neg` `Print` (builtins; a struct satisfies an
+  operator capability through its C5 `op_*` protocol method). `extern def
   sqrt(x: float) -> float` is C FFI: scalar types only, no body. Recursion
   and mutual recursion are fine; definition order does not matter.
 
@@ -427,10 +433,14 @@ def main() -> int:            # FIXED shape: no parameters, -> int or -> void
 `print(...)` (any number of scalars; floats as `%f`, 6 decimals) |
 `len(x)` (array: static length; string: bytes; dict: entries) | `str(x)` |
 `to_int(x)` / `to_float(x)` (the only scalar conversions) |
+`to_bits(x: float) -> int` / `from_bits(bits: int) -> float` (IEEE-754 bit
+pun, unreleased; union helpers `ax_f2bits`/`ax_bits2f`) |
 `dict_has(d, k)` / `dict_del(d, k)` | `assert` | `exit` | `argc()`/`arg(i)`
 | `target_os()` -> `"windows"` / `"linux"` / `"macos"` / `"other"`, folded at COMPILE
 time (platform branches constant-fold away before codegen) | `range` (a
-`for` form). Raw memory (the stdlib's escape hatch, no checks):
+`for` form).**Float literals `inf` and `nan`** (lowercase only; unreleased,
+D4) lower to `__builtin_inf()` / `__builtin_nan("")`; `Inf`/`NaN` stay
+ordinary identifiers. Raw memory (the stdlib's escape hatch, no checks):
 `load_i64(addr)` / `store_i64(addr, v)`, `load_f64` / `store_f64`,
 `load_u8(base, off)` / `store_u8(base, off, v)` (`base` may be a string),
 `as_string(p)` / `as_ptr(s)` (strings only). **Unreleased**: `sizeof(T)`
@@ -503,8 +513,10 @@ mirrored in `selfhost/codegen.ax`).
 Function pointers: a bare function name in value position IS its address
 (`cb: fn(int) -> int = twice`, then `cb(21)`); `p = to_int(cb)` is the raw
 address for FFI and `f = p as fn(int) -> int` converts back. `extern def`
-rejects fn-pointer parameters (threads go through
-`CreateThread(0, 0, to_int(f), 0, 0, 0)`).
+TAKES function-pointer parameters since the unreleased gaps batch (C1): the
+prototype uses the parenthesised `c_decl` declarator and a call passes the
+function's address, so `qsort` / `CreateThread` callbacks need no `to_int`
+cast (`to_int(f)` still works).
 
 ### References (unreleased, language-gaps A1) -- explicit, non-escaping
 
@@ -600,6 +612,133 @@ tvec_pop(ref tv, ref p)             # remove the last, into `p`
   `tvec_set(grid, 1, mid)`.
 - Indexing is unchecked. Rust-compiler-only (written with `ref`, `sizeof`,
   `addr_of`); the selfhost CLI refuses the whole module.
+
+### Sets (unreleased, language-gaps E7) -- `set[T]`, a hash set handle
+
+```Aoxn
+s: set[int] = {}               # empty needs the annotation
+s = {1, 2, 3}                  # literal; {x} is a one-element set
+t = {x for x in arr}           # comprehension (no filter; dict form unchanged)
+set_add(s, 4)                  # -> bool (was it newly added)
+set_has(s, 2)                  # x in s / x not in s also work
+set_del(s, 2)                  # -> bool
+set_len(s)                     # len(s) too
+set_union(s, t) / set_intersect(s, t) / set_diff(s, t)   # NEW set; inputs unchanged
+set_clear(s)
+for x in s:                    # insertion order
+    print(x)
+```
+- Element types: `int` / `float` / `bool` / `string` only; all literal
+  elements must share one type (`set[T]`; `{1, "a"}` is a named error).
+- It is a HEAP HANDLE like `dict[V]` (`struct ax_set_T*`): copies share it, so
+  a callee's `set_add`/`set_del` is visible to the caller; `set_union` and
+  friends build a fresh set.
+- No indexing (`s[i]` is a named error: use `x in s` / `set_add`), no `==`
+  comparison of sets, and a set cannot be a `ref` target (already shared).
+- Rust-compiler-only: `selfhost/parser.ax` refuses `set[` and `{a, b}` BY NAME;
+  a program that never uses a set emits byte-identical C.
+
+### Methods, operator overloading, `with` (unreleased, language-gaps C4/C5/C6)
+
+```Aoxn
+struct Point:
+    x: int
+    y: int
+
+def Point.norm2(self: Point) -> int:          # a METHOD: top-level, dotted name
+    return self.x * self.x + self.y * self.y
+
+def Point.scaled(self: Point, k: int) -> Point:
+    return Point(x=self.x * k, y=self.y * k)
+
+def Point.op_add(self: Point, o: Point) -> Point:   # OPERATOR PROTOCOL (C5)
+    return Point(x=self.x + o.x, y=self.y + o.y)
+
+def Point.close(self: Point):                 # `with` release (C6)
+    print("closed", self.x)
+
+def main() -> int:
+    p = Point(x=3, y=4)
+    print(p.norm2())                          # 25
+    q = p.scaled(2)                           # 6 8
+    r = q + p                                 # op_add
+    with p as h:                              # close() runs on EVERY exit
+        print(h.x)
+    return 0
+```
+
+- **Methods (C4, method half)**: `def Type.name(self: Type, ...)`; `p.name(a)`
+  resolves through `p`'s static struct type. The receiver is an ordinary
+  VALUE parameter; a `self: ref Type` method is a named error; generic methods
+  are named errors; a receiver may be any expression (`p.scaled(10).norm2()`).
+  `m.f(args)` on a module still resolves as a module-qualified call. There
+  are NO classes / inheritance / traits.
+- **Operator overloading (C5)**: the LEFT operand's struct type declares a
+  protocol method — binary `op_add op_sub op_mul op_div op_mod op_pow op_shl
+  op_shr op_and op_or op_xor`, comparisons `op_eq op_ne op_lt op_le op_gt op_ge`
+  (must return `bool`), unary `op_neg op_invert op_not` (`op_not` returns
+  `bool`). Builtin types NEVER overload (`1 + 2.0` is still a type error);
+  no reflected method (`1 + p` is an error); `is` / `in` / `and` / `or` are
+  never overloadable. A method returning a non-bool for an ordering operator
+  is a named error.
+- **`with` (C6)**: `with <res> as <name>:` requires a struct type with
+  `def T.close(self: T)` (a `ref` receiver is refused); `name` must be a fresh
+  local. `close` is emitted on EVERY exit path, innermost-first: normal end,
+  `return` (result evaluated first), `raise`, pending-error propagation,
+  `break` / `continue`, a raise inside a `try` that contains the `with`. A
+  raise from the resource expression itself propagates without running the
+  body or the release. The acquired value is captured in a hidden slot, so
+  re-assigning `name` in the body does not change what is closed.
+- **Enums + `match` + `Any` (B1)**: see the next block.
+
+### Enums (tagged unions) and `Any` (unreleased, language-gaps B1)
+
+```Aoxn
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Point
+
+def area(s: Shape) -> float:
+    match s:
+        case Shape.Circle(r):       # bare `Circle(r)` works too
+            return 3.0 * r * r
+        case Shape.Rect(w, h):
+            return w * h
+        case Shape.Point:
+            return 0.0
+
+enum Tree:
+    Leaf(v: int)
+    Node(l: Tree, r: Tree)          # recursive: the value is a HANDLE
+
+a: Any = any_wrap(42)               # or 3.5 / True / "hi"
+print(any_tag(a), any_int(a))       # int 42
+```
+
+- **`enum Name:`** — indented `Variant(field: T, ...)` lines, or a bare
+  `Variant` for zero fields. At least one variant; variant names unique;
+  field names unique within a variant; an enum name shares the type-name
+  space with structs. Construct `Shape.Circle(1.5)` (POSITIONAL args, in
+  declaration order); zero-field `Shape.Point()`. A value is a heap handle.
+- **`match <scrutinee>:`** — scrutinee must be an enum; `case Variant(b, ...):`
+  arms bind exactly the variant's field count as fresh local names
+  (positional). Each variant matched at most once and EVERY variant must be
+  covered (no default arm, no fallthrough); missing ones are a named `type`
+  error. All arms leaving = the match leaves (all-paths-return). Enums have
+  no indexing / field access / `==` / `print` — only `match`.
+- **`Any`** — `any_wrap(x)` (int/float/bool/string), `any_tag(a) -> string`
+  (`"int"` / `"float"` / `"bool"` / `"string"`), `any_int` / `any_float` /
+  `any_bool` / `any_str` (wrong tag raises, catchable). Scalars only — an
+  array/dict/struct cannot be wrapped. `Any` is a handle and may sit in
+  arrays, dicts and struct fields.
+- **Stage 2 refuses all of this BY NAME** (`enum`/`match` declarations,
+  `Any` in a type position; `selfhost/parser.ax`, `tests/selfhost_cli.rs`). A
+  program using none of them emits byte-identical C.
+- **Stage 2 refuses all three BY NAME** (`selfhost/parser.ax`): a dotted
+  `def`, a `p.name(...)` call, and a statement starting with `with`
+  (`tests/selfhost_cli.rs` pins the refusals and that Rust accepts the same
+  sources). A program using none of them emits byte-identical C.
 
 ### Errors: two channels
 
@@ -702,18 +841,27 @@ if target_os() == "windows":
 
 ### Does NOT exist (do not try it, do not probe for it)
 
-Closures/lambdas; classes/methods/inheritance; enums, tagged unions, `Any`
-(the only union is `T | None`); storable or returnable references (`ref` is
+Closures/lambdas; classes/inheritance/traits (struct METHODS landed in the
+unreleased gaps batch — see Methods above; there is no class system);
+storable or returnable references (`ref` is
 only ever a parameter type or a local binding) and `ref` on `extern def`;
 tuple PACKING/star-args (`f(*(a, b))`,
 `a, *rest = t`), nested destructuring (`(a, b), c = t`), tuple equality;
-set literals; generators/`yield`; `with`;
+set literals (`set[T]` landed in the unreleased gaps batch — see Sets);
+generators/`yield`; `with` (`with` landed in the unreleased gaps batch — see
+Methods, operator overloading, `with`);
 decorators; a `char` type; implicit numeric conversions; truthiness
 (conditions must be `bool`); `??`; augmented
 bitwise assignment; unsigned ints; keyword
 arguments at call sites; top-level statements (everything lives in `def`);
-stdin (no `input()`); `inf`/`nan` literals (`math.NaN()` / `math.Inf()`);
-`**=` and friends; array slicing.
+stdin (no `input()`); `**=` and friends; array slicing. (`inf`/`nan` float
+literals landed in the unreleased gaps batch — see Builtins; `Inf()`/`NaN()`
+still exist in `stdlib/math`.)
+
+Landed in the unreleased gaps batch (NOT in the missing list): `enum`
+tagged unions + `match` (exhaustive; no `is Variant` narrowing, no `default`
+arm, no enum indexing/`==`/`print`), and `Any` (a runtime-tagged SCALAR box —
+arrays/dicts/structs cannot be wrapped). See the Enums/`Any` block above.
 
 ## Environment facts (non-obvious, verified)
 
@@ -1340,10 +1488,11 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
 - Strings are immutable byte sequences: `+` concatenates, all six comparisons
   work byte-wise, `len()` is bytes. They live in struct fields/arrays by
   shared pointer (safe: immutability); concat results leak by design.
-- **One array length parameter per function** (`def f[N](a: [T; N], ...)`;
-  multiple differently-sized arrays in one signature are still unsupported 鈥?
-  this shapes API design, e.g. the UI toolkit's table/tree take heap-backed
-  model objects instead of parallel arrays).
+- **Several array length parameters per function** (unreleased, B5):
+  `def f[T, N, M](a: [T; N], b: [T; M])` — inferred independently (sentinel
+  = `GENERIC_LEN - index`, so single-length generics keep their exact C);
+  `where` constraints are checked at instantiation. Both are Rust-compiler-only
+  (stage 2 refuses a second length and `where` by name).
 - When grammar/semantics change: update `docs/spec.md`, parser, typecheck,
   codegen, and add a test in `tests/pipeline.rs` in the same change.
 
@@ -1521,6 +1670,18 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   the whole `stdlib/tvec` module (it is written with `ref`, `sizeof` and
   `addr_of`, so a program that merely imports it is a refusal in BOTH
   selfhost stages -- `tests/selfhost_cli.rs`),
+  `set[T]` (the stage-2 parser refuses both the `set[...]` type spelling and a
+  `{a, b}` literal BY NAME in `selfhost/parser.ax`; `tests/selfhost_cli.rs`
+  pins both refusals and that Rust `check` accepts the same source),
+  methods / operator overloading / `with` (unreleased, C4/C5/C6; the stage-2
+  parser refuses dotted `def Type.name`, `p.name(...)` calls and statements
+  beginning with `with` BY NAME; `tests/selfhost_cli.rs` pins the three
+  refusals),
+  several array length parameters and `where` constraints (unreleased, B5;
+  stage 2 refuses a second distinct length parameter and any `where` clause
+  BY NAME; `tests/selfhost_cli.rs` pins both),
+  `enum` / `match` and the `Any` type (unreleased, B1; stage 2 refuses
+  `enum`/`match`/`Any` BY NAME; `tests/selfhost_cli.rs` pins all three),
   build-command caching (run only),
   and full doctor parity (no installed-root/examples rows, no arch in
   `platform`, smoke compiles but does not capture child output). Imported
@@ -1885,9 +2046,17 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   in-repo pattern for dynamic values. (argv landed in v0.42.0 鈥?`argc()` /
   `arg(i)`, see the language rules above 鈥?so `sys`/`argparse` are unblocked;
   the test runner landed as `aoxn test`, see `docs/stdlib-todo.md` 搂0.7.)
-  And **there is no `inf`/`nan` literal and float division by zero is emitted
-  raw** (`Div => "/"`), so every numeric library must ship a guarded `fdiv`
-  and synthesize NaN via `log(-1.0)`.
+  **`inf`/`nan` float literals and `to_bits`/`from_bits` landed (unreleased,
+  D4)**, and **division is defined for every input (unreleased, D3)**: int
+  `/`/`%` go through `ax_idiv`/`ax_imod` (zero divisor RAISES `division by
+  zero` / `modulo by zero` through the error slot, `MIN / -1` wraps), float
+  `/` goes through `ax_fdiv` (IEEE inf/NaN on zero), and clang gets `-fwrapv`
+  so signed overflow wraps. The helpers are emitted only when a division
+  appears, so a program without one emits unchanged C — but note that
+  `expr_may_raise` now counts `/`/`%` as raising (selfhost
+  `scan_raise_expr`/`expr_may_raise` too), and `compute_fn_raises` registers a
+  generic instance's BASE name as well as its mangled name (call sites spell
+  the base name; without this the two emitters disagreed on `stdlib_use`).
 - **`docs/language-gaps.md` is the "why" behind that "what"** 鈥?every
   missing language feature with what it blocks, which files a change must
   touch, its cost, and a ranked order for closing them. Read it before
@@ -1895,9 +2064,10 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   the price of a feature predictable (a feature that emits NEW C text also
   has to be mirrored in `selfhost/codegen.ax`, so it costs ~2x). Two
   entries there correct easy-to-misread facts: **threads are NOT blocked**
-  (`extern def` rejects an fn-pointer parameter, but its own error message
-  says "pass its address as an int" 鈥?`CreateThread(0,0,to_int(f),0,0,0)`
-  is ABI-fine on x64), and **`dict` DOES preserve insertion order** 鈥?the
+  (`extern def` now also accepts a real `fn(...) -> ...` C function-pointer
+  parameter (unreleased, C1), and the old raw-address crossing
+  `CreateThread(0,0,to_int(f),0,0,0)` still works on x64), and **`dict` DOES
+  preserve insertion order** 鈥?the
   ordered key/value arrays ARE the iteration order, and an open-addressing
   index (FNV-1a, linear probing) beside them makes lookup O(1) average
   (`ax_dict_find_T`); `dict_del` still shifts and reindexes.

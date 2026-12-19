@@ -119,6 +119,9 @@ long long abi_positions(long long a, double b, int c, char *d,
            i == -17179869187LL && j == 8.125 && k == 1 && l[0] == 'C';
 }
 long long abi_zero(void) { return -8589934593LL; }
+/* an extern that TAKES a function pointer (the C-callback shape) */
+long long abi_call_cb(long long (*cb)(long long), long long x) { return cb(x); }
+double abi_call_cb_f(double (*cb)(double), double x) { return cb(x); }
 double (*abi_factory(int enabled))(double) {
     return enabled ? abi_float : (double (*)(double))0;
 }
@@ -271,13 +274,45 @@ def main() -> int:
 }
 
 #[test]
+fn extern_callback_parameters_and_qsort() {
+    run_native(r#"
+extern def abi_call_cb(cb: fn(int) -> int, x: int) -> int
+extern def abi_call_cb_f(cb: fn(float) -> float, x: float) -> float
+extern def qsort(base: int, n: int, size: int, cmp: fn(int, int) -> int) -> void
+
+def twice_cb(x: int) -> int:
+    return x * 2
+
+def scale_cb(x: float) -> float:
+    return x * 3.0
+
+def cmp_longs(a: int, b: int) -> int:
+    x = load_i64(a)
+    y = load_i64(b)
+    if x < y:
+        return -1
+    if x > y:
+        return 1
+    return 0
+
+def main() -> int:
+    assert(abi_call_cb(twice_cb, 21) == 42)
+    assert(abi_call_cb_f(scale_cb, 1.5) == 4.5)
+    xs: [int; 5] = [30, 10, 50, 20, 40]
+    qsort(addr_of(xs), 5, 8, cmp_longs)
+    assert(xs[0] == 10 and xs[1] == 20 and xs[2] == 30 and xs[3] == 40 and xs[4] == 50)
+    print("PASS extern-callbacks")
+    return 0
+"#, Some(C_HELPER), "PASS extern-callbacks");
+}
+
+#[test]
 fn illegal_extern_signatures_are_type_diagnostics_without_clang() {
     // Check only restrictions actually enforced by this revision. In particular,
     // do not claim that all aggregate externs are rejected: they currently aren't.
     let cases = [
         ("extern def main() -> int\n", "'main' cannot be declared extern"),
         ("extern def bad(x: void) -> int\n", "cannot have type void"),
-        ("extern def bad(cb: fn(int) -> int) -> int\n", "cannot take a function-pointer parameter"),
         ("extern def bad(x: int = 3) -> int\n", "cannot have a default parameter value"),
         ("extern def bad[T](x: T) -> T\n", "extern functions cannot be generic"),
     ];

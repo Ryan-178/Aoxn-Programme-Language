@@ -34,6 +34,25 @@ impl StructInfo {
 
 pub type StructTable = HashMap<String, StructInfo, FastBuild>;
 
+/// one `enum` declaration's resolved shape (unreleased, language-gaps B1):
+/// the variant names in declaration order, each with its positional fields.
+/// An enum's TYPE is `Type::Struct(name)`, and this table is what tells the
+/// checker that a `Type::Struct` name is a tagged union rather than a plain
+/// struct (so `Shape.Circle(1.5)` constructs a variant and `match` can
+/// exhaust over the variants).
+#[derive(Debug, Clone)]
+pub struct EnumInfo {
+    pub variants: Vec<(String, Vec<(String, Type)>)>,
+}
+
+impl EnumInfo {
+    pub fn variant(&self, name: &str) -> Option<&(String, Vec<(String, Type)>)> {
+        self.variants.iter().find(|(n, _)| n == name)
+    }
+}
+
+pub type EnumTable = HashMap<String, EnumInfo, FastBuild>;
+
 /// internal maps keyed by short identifiers use the fast hasher
 /// (see hashing.rs); their iteration order is never observable
 type SigMap = HashMap<String, FnSig, FastBuild>;
@@ -54,6 +73,9 @@ pub struct FnSig {
 pub struct Tc<'a> {
     pub sigs: SigMap,
     pub structs: &'a StructTable,
+    /// `enum` declarations (unreleased, language-gaps B1): name -> variants.
+    /// An enum's type is `Type::Struct(name)`; this table distinguishes it.
+    pub enums: &'a EnumTable,
     pub generics: &'a GenMap,
     /// file whose function body is currently being checked
     pub cur_file: u32,
@@ -92,6 +114,7 @@ pub struct Tc<'a> {
 
 pub struct CheckOutput {
     pub structs: StructTable,
+    pub enums: EnumTable,
     pub sigs: SigMap,
     pub instances: Vec<FnDecl>,
     pub call_map: HashMap<usize, String>,
@@ -101,7 +124,8 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     // a fresh compile owns the warning channel (warnings cannot ride the
     // `Result`, so they are collected thread-locally and drained by the caller)
     crate::clear_warnings();
-    let structs = collect_structs(&program.structs)?;
+    let structs = collect_structs_with_enums(&program.structs, &program.enums)?;
+    let enums = collect_enums(&program.enums, &structs)?;
     let mut sigs: SigMap = HashMap::default();
     let mut generics: GenMap = HashMap::default();
 
@@ -175,20 +199,14 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     format!("parameter '{}' is a reference and cannot have a default value: every call must name the object it refers to", p.name),
                 ));
             }
-            // v0.40.0: an `extern def` is a C declaration, and the surface has
-            // no way to spell a C function-pointer parameter. Function
-            // pointers live in Aoxn values; cross the FFI boundary through
-            // `to_int` + `store_i64` instead.
+            // an `extern def` is a C declaration. A `fn(...) -> ...`
+            // parameter is a REAL C function pointer now (unreleased gaps
+            // batch): the C prototype spells it with the parenthesised
+            // declarator and a call passes the function's address, so a C
+            // API that takes a callback (qsort, a Win32 handler, libcurl's
+            // write callback) needs no `to_int` cast. The old escape hatch
+            // (pass the address as an `int`) still works.
             if f.is_extern {
-                if let Type::FnPtr { .. } = p.ty {
-                    return Err(Diag::at(
-                        "type",
-                        p.pos.file,
-                        p.pos.line,
-                        p.pos.col,
-                        format!("extern function '{}' cannot take a function-pointer parameter; pass its address as an int", f.name),
-                    ));
-                }
                 // A `ref` parameter is an Aoxn calling convention (unreleased,
                 // A1): the CALLER is forced to spell `ref x`. A C function
                 // has no such rule, and a C out-parameter has whatever width
@@ -317,6 +335,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     let mut tc = Tc {
         sigs,
         structs: &structs,
+        enums: &enums,
         generics: &generics,
         cur_file: 0,
         call_map: HashMap::new(),
@@ -352,6 +371,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
 
     Ok(CheckOutput {
         structs,
+        enums,
         sigs,
         instances,
         call_map,
@@ -514,10 +534,29 @@ impl<'a> Tc<'a> {
                 // one case that needs it is resolved here.
                 let t = match (expr, ty.as_ref()) {
                     (Expr::DictLit { entries, .. }, Some(Type::Dict(v))) if entries.is_empty() => Type::Dict(v.clone()),
+                    // `{}` under a `set[T]` annotation is the EMPTY SET
+                    // (unreleased, E7) — the same "{} needs an annotation"
+                    // rule as the empty dict, resolved in the one place that
+                    // sees the annotation. The element type is validated here
+                    // too: an annotation is the one place `set[T]` can be
+                    // spelled without an initializer to disagree with it.
+                    (Expr::DictLit { entries, .. }, Some(Type::Set(v))) if entries.is_empty() => {
+                        resolve_set_elem(v).map_err(|m| self.err(pos.line, pos.col, m))?;
+                        Type::Set(v.clone())
+                    }
                     _ => self.check_expr(expr, scopes)?,
                 };
                 if t == Type::Void {
                     return Err(self.err(pos.line, pos.col, format!("cannot bind a void expression to '{name}'")));
+                }
+                // an annotation that names a `set[T]` is checked here too:
+                // a non-empty literal or a handle assignment would be caught
+                // by assignability, but `s: set[Point] = {...}` with a handle
+                // of the same shape could slip through otherwise
+                if let Some(ann) = ty {
+                    if let Type::Set(elem) = ann {
+                        resolve_set_elem(elem).map_err(|m| self.err(pos.line, pos.col, m))?;
+                    }
                 }
                 // `p = e` on a reference variable writes THROUGH it
                 // (unreleased, A1): the object it names takes the value and
@@ -778,6 +817,9 @@ impl<'a> Tc<'a> {
                             // iterating a dict walks its KEYS, in insertion
                             // order (v0.40.0)
                             Type::Dict(_) => Type::Str,
+                            // iterating a set walks its ELEMENTS in insertion
+                            // order (unreleased, E7)
+                            Type::Set(elem) => *elem,
                             // iterating a string walks its BYTES, one one-byte
                             // string each (v0.51.2) — the same byte-wise
                             // contract `len(s)` and `s[i]` already have.
@@ -855,6 +897,151 @@ impl<'a> Tc<'a> {
                 let r = self.check_block(handler, f, scopes, loop_depth, try_depth);
                 self.ref_bound = bound_before;
                 r?;
+                Ok(())
+            }
+            Stmt::With { expr, name, body, pos } => {
+                // `with <resource> as <name>: <body>` (unreleased, language-gaps
+                // C6). The resource must be a struct whose type declares a
+                // `close` method taking the value by value:
+                // `def File.close(self: File)`. The release is emitted by
+                // codegen on every exit path (normal end, return, raise,
+                // break/continue); the checker's job is to prove such a
+                // method exists and to bind the fresh local `name`.
+                let t = self.check_expr(expr, scopes)?;
+                let Type::Struct(s) = &t else {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "a `with` resource must be a struct type with a `close` method, found {t}"
+                    )));
+                };
+                let mname = format!("{s}.close");
+                let sig = match self.sigs.get(&mname).cloned() {
+                    Some(sig) => sig,
+                    None => {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "type {t} has no `close` method: declare `def {s}.close(self: {s})` to use it with `with`"
+                        )))
+                    }
+                };
+                if sig.params.len() != 1 || sig.params[0] != t {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "`with` calls `{mname}` as the release: it must take exactly one parameter of type {t} (a `ref` receiver cannot be spelled at this call)"
+                    )));
+                }
+                if scopes.contains_key(name) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "the `with` binding '{name}' is already declared: a `with` target must be a fresh name"
+                    )));
+                }
+                scopes.insert(name.clone(), t);
+                self.local_decls.push((name.clone(), pos.line, pos.col));
+                // a reference bound inside the body does not survive the `with`
+                // (a raise or a loop exit may skip the rest of the body): the
+                // same conservative rule a loop body follows
+                let bound_before = self.ref_bound.clone();
+                let r = self.check_block(body, f, scopes, loop_depth, try_depth);
+                self.ref_bound = bound_before;
+                r?;
+                Ok(())
+            }
+            Stmt::Match { scrutinee, arms, pos } => {
+                // `match <scrutinee>:` with `case Variant(b):` arms
+                // (unreleased, language-gaps B1). The scrutinee must be an
+                // `enum` value; each arm names one of its variants with
+                // exactly as many bindings as the variant has fields, and
+                // every variant must be covered (EXHAUSTIVE) — the value
+                // model has no fallthrough or default arm.
+                let st = self.check_expr(scrutinee, scopes)?;
+                let Type::Struct(ename) = st.clone() else {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "a `match` scrutinee must be an enum value, found {st}"
+                    )));
+                };
+                let einfo = match self.enums.get(&ename) {
+                    Some(e) => e.clone(),
+                    None => {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "a `match` scrutinee must be an enum value, found struct {ename}"
+                        )))
+                    }
+                };
+                let bound_before = self.ref_bound.clone();
+                let mut seen: Vec<String> = Vec::new();
+                let mut all_exit = true;
+                for arm in arms {
+                    // the arm may name the variant bare (`Circle`) or
+                    // qualified (`Shape.Circle`); the last segment is the name
+                    let vname = arm.variant.rsplit('.').next().unwrap_or(&arm.variant).to_string();
+                    if let Some(prefix) = arm.variant.rsplit_once('.').map(|(p, _)| p) {
+                        if prefix != ename {
+                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                                "case '{}' names type '{prefix}', but the scrutinee is enum '{ename}'",
+                                arm.variant
+                            )));
+                        }
+                    }
+                    let Some((_, fields)) = einfo.variant(&vname).cloned() else {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            "enum '{ename}' has no variant '{vname}'"
+                        )));
+                    };
+                    if seen.contains(&vname) {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            "variant '{vname}' is already matched by an earlier case"
+                        )));
+                    }
+                    if arm.bindings.len() != fields.len() {
+                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            "variant '{vname}' has {} field(s), but this case binds {} name(s)",
+                            fields.len(),
+                            arm.bindings.len()
+                        )));
+                    }
+                    seen.push(vname.clone());
+                    // each arm sees its own bindings; a binding is a fresh
+                    // local of the variant field's type
+                    let mut arm_scope = scopes.clone();
+                    for (i, b) in arm.bindings.iter().enumerate() {
+                        if arm_scope.contains_key(b) && !scopes.contains_key(b) {
+                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                                "duplicate binding '{b}' in this case"
+                            )));
+                        }
+                        if scopes.contains_key(b) {
+                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                                "the `match` binding '{b}' is already declared: a case binding must be a fresh name"
+                            )));
+                        }
+                        arm_scope.insert(b.clone(), fields[i].1.clone());
+                        self.local_decls.push((b.clone(), arm.pos.line, arm.pos.col));
+                    }
+                    let r = self.check_block(&arm.body, f, &mut arm_scope, loop_depth, try_depth);
+                    // merge the arm's bindings into the function scope (Aoxn
+                    // bindings are function-scoped) so a later statement sees
+                    // them the way the emitter's flat slots do
+                    for (i, b) in arm.bindings.iter().enumerate() {
+                        scopes.insert(b.clone(), fields[i].1.clone());
+                    }
+                    r?;
+                    if !block_returns_all(&arm.body) {
+                        all_exit = false;
+                    }
+                }
+                // exhaustiveness: every variant of the enum must be covered
+                let missing: Vec<String> = einfo
+                    .variants
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .filter(|n| !seen.contains(n))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "match on enum '{ename}' is not exhaustive: missing case(s) for {}",
+                        missing.join(", ")
+                    )));
+                }
+                // a reference bound inside an arm does not survive the match
+                self.ref_bound = bound_before;
+                let _ = all_exit;
                 Ok(())
             }
             Stmt::Pass => Ok(()),
@@ -954,6 +1141,7 @@ impl<'a> Tc<'a> {
                     // codegen from turning it into an `internal` error.
                     Type::Str => Err(self.err(pos.line, pos.col, "cannot assign into a string: it is immutable, so s[i] is a read")),
                     Type::Tuple(_) => Err(self.err(pos.line, pos.col, "cannot assign into a tuple: its elements are read-only")),
+                    Type::Set(_) => Err(self.err(pos.line, pos.col, "cannot assign into a set: it has no index (use set_add(s, x) / set_del(s, x))")),
                     other => Err(self.err(pos.line, pos.col, format!("cannot index a value of type {other}"))),
                 }
             }
@@ -1113,6 +1301,9 @@ impl<'a> Tc<'a> {
                         }
                         Ok(*val)
                     }
+                    // a set has no index at all (unreleased, E7): membership is
+                    // `x in s`, insertion is `set_add(s, x)`
+                    Type::Set(_) => Err(self.err(pos.line, pos.col, "cannot index a set: it has no positions (test membership with `x in s`, add with `set_add(s, x)`)" )),
                     // `s[i]` on a string is ONE BYTE as a string (v0.51.2),
                     // the same byte-wise contract `len(s)` already has.
                     Type::Str => {
@@ -1331,6 +1522,35 @@ impl<'a> Tc<'a> {
                     None => Err(self.err(pos.line, pos.col, "an empty dict literal needs an annotation: d: dict[int] = {}")),
                 }
             }
+            Expr::SetLit { elems, pos, .. } => {
+                // set literal (unreleased, language-gaps E7): one comparable
+                // element type (int / float / bool / string). `{a, b}` and
+                // `{a}` are sets; `{}` reaches this arm only without an
+                // annotation, where the element type is unknowable.
+                if elems.is_empty() {
+                    return Err(self.err(pos.line, pos.col, "an empty set literal needs an annotation: s: set[int] = {}"));
+                }
+                let first = self.check_expr(&elems[0], scopes)?;
+                let comparable = matches!(first, Type::Int | Type::Float | Type::Bool | Type::Str);
+                if !comparable {
+                    return Err(self.err(
+                        elems[0].pos().line,
+                        elems[0].pos().col,
+                        format!("a set element must be int, float, bool or string, found {first}"),
+                    ));
+                }
+                for e in &elems[1..] {
+                    let t = self.check_expr(e, scopes)?;
+                    if t != first {
+                        return Err(self.err(
+                            e.pos().line,
+                            e.pos().col,
+                            format!("set literal elements must share one type: found {first} and {t}"),
+                        ));
+                    }
+                }
+                Ok(Type::Set(Box::new(first)))
+            }
             Expr::StructLit { name, fields, pos, .. } => {
                 let layout = self.structs.get(name).ok_or_else(|| self.err(pos.line, pos.col, format!("unknown struct '{name}'")))?;
                 // every field exactly once (any order), types must match
@@ -1371,7 +1591,140 @@ impl<'a> Tc<'a> {
                 }
                 Ok(Type::Struct(name.clone()))
             }
+            // `p.norm(args)` — a METHOD CALL (unreleased, language-gaps C4).
+            // A method is a top-level function declared `def Point.norm(
+            // self: Point, ...)`; the receiver's struct type picks the
+            // function `Point.norm`. The receiver is an ORDINARY value
+            // argument (value semantics stay the default): `self` is the
+            // first parameter, passed by value, and a method that must write
+            // to the caller's object returns the new value or works on a heap
+            // handle — the same rules as every other function. A `ref`
+            // receiver is refused by name (see the `ref` check in pass 1):
+            // `f(ref x)` spells the word at the call, and `p.m()` does not.
+            Expr::MethodCall { recv, name, args, pos, .. } => {
+                // enum variant construction (unreleased, language-gaps B1):
+                // `Shape.Circle(1.5)` parses as a method call on the bare name
+                // `Shape` — when that names an enum in scope (not a local
+                // variable), it is a VARIANT construction, not a method call.
+                if let Expr::Var { name: rname, .. } = recv.as_ref() {
+                    if !scopes.contains_key(rname) {
+                        if let Some(einfo) = self.enums.get(rname).cloned() {
+                            let Some((_, fields)) = einfo.variant(name) else {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "enum '{rname}' has no variant '{name}'"
+                                )));
+                            };
+                            if args.iter().any(|a| a.name.is_some()) {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "enum variant '{rname}.{name}' takes positional arguments only"
+                                )));
+                            }
+                            if args.len() != fields.len() {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "variant '{rname}.{name}' expects {} argument(s), found {}",
+                                    fields.len(),
+                                    args.len()
+                                )));
+                            }
+                            for (i, a) in args.iter().enumerate() {
+                                let want = fields[i].1.clone();
+                                self.check_arg_against(&a.value, &want, i, &format!("{rname}.{name}"), scopes)?;
+                            }
+                            return Ok(Type::Struct(rname.clone()));
+                        }
+                    }
+                }
+                let rt = self.check_expr(recv, scopes)?;
+                let mname = match &rt {
+                    Type::Struct(s) => format!("{s}.{name}"),
+                    other => {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "cannot call method '{name}' on a value of type {other}: methods are declared on a struct type (`def Type.{name}(self: Type, ...)`)"
+                        )))
+                    }
+                };
+                let ret = self.check_method_call(&mname, &rt, name, recv, args, pos, scopes)?;
+                // the emitter needs the resolved flat name (the receiver's
+                // type may not be spelled in the call itself) — the same
+                // address-keyed table generic calls use
+                self.call_map.insert(expr as *const Expr as usize, mname);
+                Ok(ret)
+            }
             Expr::Call { name, args, pos, .. } => {
+                // enum variant construction (unreleased, language-gaps B1):
+                // `Shape.Circle(1.5)` — a dotted name `Enum.Variant` whose
+                // first segment is an enum in the table. Variant fields are
+                // POSITIONAL at construction.
+                if let Some((ename, vname)) = name.split_once('.') {
+                    if let Some(einfo) = self.enums.get(ename).cloned() {
+                        let Some((_, fields)) = einfo.variant(vname) else {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "enum '{ename}' has no variant '{vname}'"
+                            )));
+                        };
+                        if args.iter().any(|a| a.name.is_some()) {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "enum variant '{ename}.{vname}' takes positional arguments only"
+                            )));
+                        }
+                        if args.len() != fields.len() {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "variant '{ename}.{vname}' expects {} argument(s), found {}",
+                                fields.len(),
+                                args.len()
+                            )));
+                        }
+                        for (i, a) in args.iter().enumerate() {
+                            let want = fields[i].1.clone();
+                            self.check_arg_against(&a.value, &want, i, name, scopes)?;
+                        }
+                        return Ok(Type::Struct(ename.to_string()));
+                    }
+                }
+                // `Any` builtins (unreleased, language-gaps B1): a boxed
+                // runtime-tagged scalar.
+                if name == "any_wrap" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, "any_wrap expects exactly 1 positional argument (a scalar value)"));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if !t.is_printable() {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "any_wrap takes an int, float, bool or string, found {t}"
+                        )));
+                    }
+                    return Ok(Type::Any);
+                }
+                if name == "any_tag" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, "any_tag expects exactly 1 positional argument (an Any)"));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if t != Type::Any {
+                        return Err(self.err(pos.line, pos.col, format!("any_tag expects Any, found {t}")));
+                    }
+                    // "int" / "float" / "bool" / "string"
+                    return Ok(Type::Str);
+                }
+                if name == "any_int" || name == "any_float" || name == "any_bool" || name == "any_str" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (an Any)")));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if t != Type::Any {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects Any, found {t}")));
+                    }
+                    let ret = if name == "any_int" {
+                        Type::Int
+                    } else if name == "any_float" {
+                        Type::Float
+                    } else if name == "any_bool" {
+                        Type::Bool
+                    } else {
+                        Type::Str
+                    };
+                    return Ok(ret);
+                }
                 // builtins first (they are not in the function table)
                 // assert / exit / command-line arguments (v0.42.0)
                 if name == "assert" {
@@ -1439,10 +1792,63 @@ impl<'a> Tc<'a> {
                         return Err(self.err(pos.line, pos.col, "len expects exactly 1 positional argument"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
-                    if !matches!(t, Type::Array { .. } | Type::Str | Type::Dict(_)) {
-                        return Err(self.err(pos.line, pos.col, format!("len requires an array, string, or dict, found {t}")));
+                    if !matches!(t, Type::Array { .. } | Type::Str | Type::Dict(_) | Type::Set(_)) {
+                        return Err(self.err(pos.line, pos.col, format!("len requires an array, string, dict or set, found {t}")));
                     }
                     return Ok(Type::Int);
+                }
+                // set operations (unreleased, language-gaps E7): one element
+                // type, all comparable — the same comparability the `in`
+                // operator uses.
+                if name == "set_add" || name == "set_has" || name == "set_del" {
+                    let ok_args = args.len() == 2 && args.iter().all(|a| a.name.is_none());
+                    if !ok_args {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects (set, element)")));
+                    }
+                    let st = self.check_expr(&args[0].value, scopes)?;
+                    let et = self.check_expr(&args[1].value, scopes)?;
+                    let Type::Set(elem) = st.clone() else {
+                        return Err(self.err(pos.line, pos.col, format!("{name} requires a set, found {st}")));
+                    };
+                    if et != *elem {
+                        return Err(self.err(pos.line, pos.col, format!("{name} element must be {}, found {et}", elem)));
+                    }
+                    if name == "set_add" || name == "set_del" {
+                        return Ok(Type::Bool);
+                    }
+                    return Ok(Type::Bool);
+                }
+                if name == "set_len" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, "set_len expects exactly 1 positional argument (s: set)"));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if !matches!(t, Type::Set(_)) {
+                        return Err(self.err(pos.line, pos.col, format!("set_len requires a set, found {t}")));
+                    }
+                    return Ok(Type::Int);
+                }
+                if name == "set_clear" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, "set_clear expects exactly 1 positional argument (s: set)"));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    if !matches!(t, Type::Set(_)) {
+                        return Err(self.err(pos.line, pos.col, format!("set_clear requires a set, found {t}")));
+                    }
+                    return Ok(Type::Void);
+                }
+                if name == "set_union" || name == "set_intersect" || name == "set_diff" {
+                    let ok_args = args.len() == 2 && args.iter().all(|a| a.name.is_none());
+                    if !ok_args {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects (set, set)")));
+                    }
+                    let a = self.check_expr(&args[0].value, scopes)?;
+                    let b = self.check_expr(&args[1].value, scopes)?;
+                    if a != b || !matches!(a, Type::Set(_)) {
+                        return Err(self.err(pos.line, pos.col, format!("{name} requires two sets of the same element type, found {a} and {b}")));
+                    }
+                    return Ok(a);
                 }
                 // dict membership / deletion (v0.40.0)
                 if name == "dict_has" || name == "dict_del" {
@@ -1523,6 +1929,24 @@ impl<'a> Tc<'a> {
                         return Err(self.err(pos.line, pos.col, format!("{name}() requires int, float, or bool, found {t}")));
                     }
                     return Ok(if name == "to_int" { Type::Int } else { Type::Float });
+                }
+                // float <-> IEEE-754 bit pattern (unreleased, language-gaps
+                // D4). `to_bits(float) -> int` is the sign/exponent/mantissa
+                // word; `from_bits(int) -> float` reinterprets any 64 bits as
+                // a double. This is the missing half of the numeric library
+                // story: with `inf`/`nan` literals and these two, a program
+                // can build and inspect any IEEE value (subnormals included)
+                // without an extern.
+                if name == "to_bits" || name == "from_bits" {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument")));
+                    }
+                    let t = self.check_expr(&args[0].value, scopes)?;
+                    let want = if name == "to_bits" { Type::Float } else { Type::Int };
+                    if t != want {
+                        return Err(self.err(pos.line, pos.col, format!("{name}() requires {want}, found {t}")));
+                    }
+                    return Ok(if name == "to_bits" { Type::Int } else { Type::Float });
                 }
                 // raw memory primitives (the self-hosting escape hatch):
                 // addresses are plain `int` (pointer-sized); use with care
@@ -1737,8 +2161,32 @@ impl<'a> Tc<'a> {
                 }
                 Ok(self.sigs[name].ret.clone())
             }
-            Expr::Unary { op, expr, pos } => {
-                let t = self.check_expr(expr, scopes)?;
+            Expr::Unary { op, expr: inner, pos } => {
+                let t = self.check_expr(inner, scopes)?;
+                // `-p` / `~p` / `not p` on a struct (unreleased, language-gaps
+                // C5): an operator method `def Point.op_neg(self: Point) ->
+                // Point` makes the operator mean that function. With no
+                // method the builtin error below fires unchanged.
+                if let Type::Struct(s) = &t {
+                    if let Some(proto) = op.overload_method() {
+                        let mname = format!("{s}.{proto}");
+                        if let Some(sig) = self.sigs.get(&mname).cloned() {
+                            if sig.params.len() != 1 || sig.params[0] != t {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' must take exactly one parameter of type {t} (the value the operator applies to)"
+                                )));
+                            }
+                            if matches!(op, UnOp::Not) && sig.ret != Type::Bool {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' for `not` must return bool, found {}",
+                                    sig.ret
+                                )));
+                            }
+                            self.call_map.insert(expr as *const Expr as usize, mname);
+                            return Ok(sig.ret);
+                        }
+                    }
+                }
                 match (op, t) {
                     (UnOp::Not, Type::Bool) => Ok(Type::Bool),
                     (UnOp::Not, other) => Err(self.err(pos.line, pos.col, format!("'!' requires bool, found {other}"))),
@@ -1765,6 +2213,48 @@ impl<'a> Tc<'a> {
                     }
                 }
                 use BinOp::*;
+                // Operator overloading (unreleased, language-gaps C5): a
+                // STRUCT left operand opts an operator in by declaring the
+                // protocol method `def T.op_<name>(self: T, other: <the right
+                // operand type>) -> R`. The LEFT operand's type is the only
+                // one consulted (no reflected `__radd__`: `1 + p` stays a
+                // named error). Builtin types never overload: `1 + 2.0` is
+                // still a type error, because a builtin type has no methods
+                // and an implicit conversion is exactly the determinism the
+                // language refuses. `is` / `is not` / `in` / `not in` / `and`
+                // / `or` are never overloadable.
+                if let Some(proto) = op.overload_method() {
+                    if let Type::Struct(s) = &lt {
+                        let mname = format!("{s}.{proto}");
+                        if let Some(sig) = self.sigs.get(&mname).cloned() {
+                            if sig.params.len() != 2 {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' must take two parameters (self and the other operand)"
+                                )));
+                            }
+                            if sig.params[0] != lt {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' must take its receiver type {lt} first, found {}",
+                                    sig.params[0]
+                                )));
+                            }
+                            if !assignable(&sig.params[1], &rt) {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "'{}' on {lt} calls '{mname}', which expects a {} as its right operand, found {rt}",
+                                    op_str(*op), sig.params[1]
+                                )));
+                            }
+                            if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) && sig.ret != Type::Bool {
+                                return Err(self.err(pos.line, pos.col, format!(
+                                    "operator method '{mname}' for '{}' must return bool, found {}",
+                                    op_str(*op), sig.ret
+                                )));
+                            }
+                            self.call_map.insert(expr as *const Expr as usize, mname);
+                            return Ok(sig.ret);
+                        }
+                    }
+                }
                 match op {
                     // `is` / `is not` exist for the nullable test (v0.40.0):
                     // one side must be the `None` literal. Anything else is a
@@ -1798,6 +2288,8 @@ impl<'a> Tc<'a> {
                             Type::Str if lt == Type::Str => Ok(Type::Bool),
                             Type::Array { elem, .. } if comparable(elem) && lt == **elem => Ok(Type::Bool),
                             Type::Dict(_) if lt == Type::Str => Ok(Type::Bool),
+                            // `x in s` on a set (unreleased, E7): membership
+                            Type::Set(elem) if comparable(elem) && lt == **elem => Ok(Type::Bool),
                             other => Err(self.err(pos.line, pos.col, format!(
                                     "'{}' cannot test a {lt} against {other}: a string is searched for the substring, \
                                      an array for the element, a dict for the key",
@@ -2056,6 +2548,69 @@ impl<'a> Tc<'a> {
         Ok(tt)
     }
 
+    /// `p.name(args)` — resolve the method `Type.name` on the receiver's
+    /// struct type (unreleased, language-gaps C4). The method's FIRST
+    /// parameter is the receiver (conventionally `self`), so argument i of
+    /// the call checks against parameter i+1. A `ref` receiver is refused by
+    /// name: the `ref` spelling belongs at a call site, and `p.m()` has no
+    /// place to say it; `Point.m(ref p)` is the verifiable spelling.
+    ///
+    /// Generic methods are not supported: a method name is `<Type>.<name>`
+    /// in the flat table, and the monomorphizer keys instances by a plain
+    /// base name. Declare a free generic function instead.
+    #[allow(clippy::too_many_arguments)]
+    fn check_method_call(
+        &mut self,
+        mname: &str,
+        rt: &Type,
+        name: &str,
+        recv: &Expr,
+        args: &[Arg],
+        pos: &Pos,
+        scopes: &mut Scopes,
+    ) -> Result<Type, Diag> {
+        if self.generics.contains_key(mname) {
+            return Err(self.err(pos.line, pos.col, format!(
+                "generic method '{mname}' is not supported: declare a free generic function and call it as a function"
+            )));
+        }
+        let sig = match self.sigs.get(mname).cloned() {
+            Some(s) => s,
+            None => {
+                return Err(self.err(pos.line, pos.col, format!(
+                    "type {rt} has no method '{name}' (declare it as `def {rt}.{name}(self: {rt}, ...)`)"
+                )))
+            }
+        };
+        if let Some(Type::Ref(inner)) = sig.params.first() {
+            return Err(self.err(pos.line, pos.col, format!(
+                "method '{name}' of {rt} takes its receiver by reference (`self: ref {inner}`): a `ref` call must spell `ref` at the call site, and `p.{name}()` does not — declare `def {rt}.{name}(self: {rt})` or call the function by name"
+            )));
+        }
+        // the receiver is argument 0, the explicit args are 1..
+        let total = 1 + args.len();
+        if total < sig.required || total > sig.params.len() {
+            return Err(self.err(pos.line, pos.col, format!(
+                "method '{name}' of {rt} expects {} argument(s), found {}",
+                if sig.required == sig.params.len() {
+                    format!("{}", sig.params.len().saturating_sub(1))
+                } else {
+                    format!("{} to {}", sig.required.saturating_sub(1), sig.params.len().saturating_sub(1))
+                },
+                args.len()
+            )));
+        }
+        if args.iter().any(|a| a.name.is_some()) {
+            return Err(self.err(pos.line, pos.col, format!("method '{name}' takes positional arguments only")));
+        }
+        self.check_arg_against(recv, &sig.params[0].clone(), 0, mname, scopes)?;
+        for (i, a) in args.iter().enumerate() {
+            let want = sig.params[i + 1].clone();
+            self.check_arg_against(&a.value, &want, i + 1, mname, scopes)?;
+        }
+        Ok(sig.ret)
+    }
+
     /// unify arguments against the generic declaration, create/reuse the
     /// monomorphized instance, and route codegen to it via call_map
     fn instantiate_call(
@@ -2091,7 +2646,9 @@ impl<'a> Tc<'a> {
             arg_types.push(t);
         }
         let mut subst_t: HashMap<String, Type> = HashMap::new();
-        let mut n: Option<usize> = None;
+        // length-parameter sentinel index -> concrete length, one entry per
+        // `[T; N]`-style parameter actually inferred at the call site
+        let mut len_subst: HashMap<usize, usize> = HashMap::new();
         for (i, at) in arg_types.iter().enumerate() {
             let g = &self.generics[name];
             // `ref x` handed to a VALUE parameter (unreleased, A1): the word
@@ -2103,7 +2660,7 @@ impl<'a> Tc<'a> {
                     name
                 )));
             }
-            if !unify(&g.params[i].ty, at, &g.type_params, &mut subst_t, &mut n) {
+            if !unify(&g.params[i].ty, at, &g.type_params, &mut subst_t, &mut len_subst) {
                 // the one mismatch worth naming: a value handed to a `ref`
                 // parameter is missing the word, not the type
                 if matches!(g.params[i].ty, Type::Ref(_)) && !matches!(at, Type::Ref(_)) {
@@ -2123,16 +2680,26 @@ impl<'a> Tc<'a> {
                 )));
             }
         }
-        let ret = subst_type(&self.generics[name].ret, &subst_t, n).map_err(|m| self.err(pos.line, pos.col, m))?;
-        let key = mangle(name, &self.generics[name].type_params, &subst_t, n);
+        let ret = subst_type(&self.generics[name].ret, &subst_t, &len_subst).map_err(|m| self.err(pos.line, pos.col, m))?;
+        let key = mangle(name, &self.generics[name].type_params, &subst_t, &len_subst, &self.generics[name].len_params);
         self.call_map.insert(call_expr as *const Expr as usize, key.clone());
         if !self.done.contains(&key) {
+            // `where` constraints (unreleased, language-gaps B5): check the
+            // concrete type bound to each constrained parameter
+            for (tp, cap) in &self.generics[name].constraints {
+                if let Some(actual) = subst_t.get(tp) {
+                    check_constraint(actual, cap, &self.sigs, self.structs).map_err(|m| self.err(pos.line, pos.col, format!(
+                        "constraint `{tp}: {cap}` of '{name}' is not satisfied by {actual}: {m}"
+                    )))?;
+                }
+            }
             self.done.insert(key.clone());
             let mut inst = self.generics[name].clone();
             inst.name = key;
             inst.type_params = Vec::new();
+            inst.constraints = Vec::new();
             for p in &mut inst.params {
-                p.ty = subst_type(&p.ty, &subst_t, n).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
+                p.ty = subst_type(&p.ty, &subst_t, &len_subst).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
                 // `ref T` is legal as a declaration; the instantiated type
                 // still has to be one a reference can name (`ref int | None`,
                 // `ref dict[int]` and `ref fn(..)` are not)
@@ -2141,8 +2708,8 @@ impl<'a> Tc<'a> {
                 }
             }
             inst.ret = ret.clone();
-            let lp = self.generics[name].len_param.clone();
-            subst_block_types(&mut inst.body, &subst_t, n, lp.as_deref()).map_err(|m| self.err(pos.line, pos.col, m))?;
+            let lps = self.generics[name].len_params.clone();
+            subst_block_types(&mut inst.body, &subst_t, &len_subst, &lps).map_err(|m| self.err(pos.line, pos.col, m))?;
             // checked in pass 4 as the same object codegen will emit
             self.queue.push_back(inst);
         }
@@ -2206,19 +2773,21 @@ impl<'a> Tc<'a> {
 // ---- generic helpers ----
 
 /// unify a declared (possibly generic) type against a concrete type;
-/// T-params fill subst_t, the length param fills n. Returns false on mismatch.
+/// T-params fill subst_t, each length-parameter sentinel fills its own
+/// entry in `len_subst` (keyed by the parameter's index — unreleased,
+/// language-gaps B5). Returns false on mismatch.
 fn unify(
     declared: &Type,
     actual: &Type,
     params: &[String],
     subst_t: &mut HashMap<String, Type>,
-    n: &mut Option<usize>,
+    len_subst: &mut HashMap<usize, usize>,
 ) -> bool {
     match declared {
         // a `ref` unifies with a `ref` only, element-wise (unreleased, A1):
         // `def swap[T](a: ref T, b: ref T)` binds T to the object type
         Type::Ref(de) => match actual {
-            Type::Ref(ae) => unify(de, ae, params, subst_t, n),
+            Type::Ref(ae) => unify(de, ae, params, subst_t, len_subst),
             _ => false,
         },
         // a type parameter binds to a VALUE type: `def f[T](x: T)` is never
@@ -2232,21 +2801,25 @@ fn unify(
                 true
             }
         },
-        Type::Array { elem: de, len: GENERIC_LEN } => match actual {
+        Type::Array { elem: de, len: dl } if is_generic_len(*dl) => match actual {
             Type::Array { elem: ae, len: al } => {
-                if let Some(prev) = *n {
-                    if prev != *al {
-                        return false;
+                let idx = generic_len_index(*dl).unwrap_or(0);
+                match len_subst.get(&idx) {
+                    Some(&prev) => {
+                        if prev != *al {
+                            return false;
+                        }
                     }
-                } else {
-                    *n = Some(*al);
+                    None => {
+                        len_subst.insert(idx, *al);
+                    }
                 }
-                unify(de, ae, params, subst_t, n)
+                unify(de, ae, params, subst_t, len_subst)
             }
             _ => false,
         },
         Type::Array { elem: de, len: dl } => match actual {
-            Type::Array { elem: ae, len: al } if dl == al => unify(de, ae, params, subst_t, n),
+            Type::Array { elem: ae, len: al } if dl == al => unify(de, ae, params, subst_t, len_subst),
             _ => false,
         },
         // a generic parameter may sit inside a tuple: `def f[T](p: (T, int))`
@@ -2254,24 +2827,37 @@ fn unify(
             Type::Tuple(aelems) if delems.len() == aelems.len() => delems
                 .iter()
                 .zip(aelems)
-                .all(|(d, a)| unify(d, a, params, subst_t, n)),
+                .all(|(d, a)| unify(d, a, params, subst_t, len_subst)),
+            _ => false,
+        },
+        // `def f[T](s: set[T])` binds T to the ELEMENT type (unreleased, E7)
+        Type::Set(de) => match actual {
+            Type::Set(ae) => unify(de, ae, params, subst_t, len_subst),
             _ => false,
         },
         _ => declared == actual,
     }
 }
 
-/// substitute type params (T) and the length param (GENERIC_LEN sentinel)
-fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, n: Option<usize>) -> Result<Type, String> {
+/// substitute type params (T) and every length-parameter sentinel.
+/// `len_subst` maps a length parameter's INDEX to its concrete length
+/// (unreleased, language-gaps B5: more than one length parameter).
+fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, len_subst: &HashMap<usize, usize>) -> Result<Type, String> {
     match t {
         Type::Struct(d) => Ok(subst_t.get(d).cloned().unwrap_or_else(|| t.clone())),
-        Type::Ref(inner) => Ok(Type::Ref(Box::new(subst_type(inner, subst_t, n)?))),
+        Type::Ref(inner) => Ok(Type::Ref(Box::new(subst_type(inner, subst_t, len_subst)?))),
         Type::Array { elem, len } => {
-            let e = subst_type(elem, subst_t, n)?;
-            let l = if *len == GENERIC_LEN {
-                match n {
-                    Some(v) => v,
-                    None => return Err("cannot infer array length N (use it in a parameter)".into()),
+            let e = subst_type(elem, subst_t, len_subst)?;
+            let l = if is_generic_len(*len) {
+                let idx = generic_len_index(*len).unwrap_or(0);
+                match len_subst.get(&idx) {
+                    Some(&v) => v,
+                    None => {
+                        return Err(match idx {
+                            0 => "cannot infer array length N (use it in a parameter)".into(),
+                            i => format!("cannot infer array length {} (use it in a parameter)", generic_len_name(i)),
+                        })
+                    }
                 }
             } else {
                 *len
@@ -2281,12 +2867,67 @@ fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, n: Option<usize>) -> Re
         Type::Tuple(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for e in elems {
-                out.push(subst_type(e, subst_t, n)?);
+                out.push(subst_type(e, subst_t, len_subst)?);
             }
             Ok(Type::Tuple(out))
         }
+        Type::Set(inner) => Ok(Type::Set(Box::new(subst_type(inner, subst_t, len_subst)?))),
+        Type::Dict(inner) => Ok(Type::Dict(Box::new(subst_type(inner, subst_t, len_subst)?))),
         other => Ok(other.clone()),
     }
+}
+
+/// the display name of a length-parameter index: N, M, N2, N3 ... (mirrors
+/// `Type`'s Display so diagnostics and resolved bodies agree)
+fn generic_len_name(idx: usize) -> String {
+    match idx {
+        0 => "N".to_string(),
+        1 => "M".to_string(),
+        i => format!("N{i}"),
+    }
+}
+
+/// Check one `where` capability (`Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`,
+/// `Mod`, `Neg`, `Print`) against a concrete type (unreleased, language-gaps
+/// B5). A builtin type satisfies it from its own operators; a struct
+/// satisfies an operator capability through its protocol method (`op_eq`,
+/// `op_lt`, ... — unreleased C5) declared in `sigs`.
+fn check_constraint(
+    t: &Type,
+    cap: &str,
+    sigs: &SigMap,
+    structs: &StructTable,
+) -> Result<(), String> {
+    let ok = match cap {
+        "Eq" => matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str | Type::Set(_)),
+        "Ord" => matches!(t, Type::Int | Type::Float | Type::Str),
+        "Add" | "Sub" | "Mul" | "Div" | "Neg" => matches!(t, Type::Int | Type::Float),
+        "Mod" => matches!(t, Type::Int),
+        "Print" => t.is_printable(),
+        other => return Err(format!("unknown capability '{other}'")),
+    };
+    if ok {
+        return Ok(());
+    }
+    if let Type::Struct(s) = t {
+        let proto = match cap {
+            "Eq" => Some("op_eq"),
+            "Ord" => Some("op_lt"),
+            "Add" => Some("op_add"),
+            "Sub" => Some("op_sub"),
+            "Mul" => Some("op_mul"),
+            "Div" => Some("op_div"),
+            "Mod" => Some("op_mod"),
+            "Neg" => Some("op_neg"),
+            _ => None,
+        };
+        if let Some(proto) = proto {
+            if structs.contains_key(s) && sigs.contains_key(&format!("{s}.{proto}")) {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!("{t} does not satisfy `{cap}`"))
 }
 
 /// may a value of type `actual` be stored where `declared` is expected?
@@ -2331,9 +2972,10 @@ fn narrow_target(cond: &Expr, scopes: &Scopes) -> Option<(String, Type, Type)> {
 
 fn has_generic_len(t: &Type) -> bool {
     match t {
-        Type::Array { elem, len } => *len == GENERIC_LEN || has_generic_len(elem),
+        Type::Array { elem, len } => is_generic_len(*len) || has_generic_len(elem),
         Type::Tuple(elems) => elems.iter().any(has_generic_len),
         Type::Ref(inner) => has_generic_len(inner),
+        Type::Set(inner) | Type::Dict(inner) | Type::Opt(inner) => has_generic_len(inner),
         _ => false,
     }
 }
@@ -2349,6 +2991,7 @@ fn is_refable(t: &Type) -> bool {
 fn unrefable_why(t: &Type) -> &'static str {
     match t {
         Type::Dict(_) => "a dict is already a shared handle (every copy sees the same entries), so passing it by value already shares it",
+        Type::Set(_) => "a set is already a shared handle (every copy sees the same elements), so passing it by value already shares it",
         Type::Opt(_) | Type::None => "a nullable slot is a tagged carrier, not the value — bind the value to a plain local first (`v = x` inside an `is not None` branch)",
         Type::FnPtr { .. } => "a function pointer is a plain value (its raw address is to_int(f))",
         Type::Void => "void has no value to name",
@@ -2362,7 +3005,7 @@ fn unrefable_why(t: &Type) -> &'static str {
 fn contains_ref(t: &Type) -> bool {
     match t {
         Type::Ref(_) => true,
-        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) => contains_ref(elem),
+        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) | Type::Set(elem) => contains_ref(elem),
         Type::Tuple(elems) => elems.iter().any(contains_ref),
         Type::FnPtr { ret, params } => contains_ref(ret) || params.iter().any(contains_ref),
         _ => false,
@@ -2409,140 +3052,189 @@ fn first_var_naming(e: &Expr, is_forbidden: &dyn Fn(&str) -> bool) -> Option<Str
         Expr::DictLit { entries, .. } => entries
             .iter()
             .find_map(|(k, v)| first_var_naming(k, is_forbidden).or_else(|| first_var_naming(v, is_forbidden))),
+        Expr::SetLit { elems, .. } => elems.iter().find_map(|e| first_var_naming(e, is_forbidden)),
         Expr::StructLit { fields, .. } => fields.iter().find_map(|(_, v)| first_var_naming(v, is_forbidden)),
         Expr::Call { args, .. } => args.iter().find_map(|a| first_var_naming(&a.value, is_forbidden)),
+        // `p.norm(x)`: the receiver and the explicit arguments; the method
+        // name is a type member, never a variable
+        Expr::MethodCall { recv, args, .. } => first_var_naming(recv, is_forbidden)
+            .or_else(|| args.iter().find_map(|a| first_var_naming(&a.value, is_forbidden))),
         Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::SizeOf { .. } => None,
     }
 }
 
-fn subst_block_types(block: &mut Block, subst_t: &HashMap<String, Type>, n: Option<usize>, len_param: Option<&str>) -> Result<(), String> {
+fn subst_block_types(
+    block: &mut Block,
+    subst_t: &HashMap<String, Type>,
+    len_subst: &HashMap<usize, usize>,
+    len_params: &[String],
+) -> Result<(), String> {
     for stmt in &mut block.stmts {
-        subst_stmt_types(stmt, subst_t, n, len_param)?;
+        subst_stmt_types(stmt, subst_t, len_subst, len_params)?;
     }
     Ok(())
 }
 
-fn subst_stmt_types(stmt: &mut Stmt, subst_t: &HashMap<String, Type>, n: Option<usize>, len_param: Option<&str>) -> Result<(), String> {
+fn subst_stmt_types(
+    stmt: &mut Stmt,
+    subst_t: &HashMap<String, Type>,
+    len_subst: &HashMap<usize, usize>,
+    len_params: &[String],
+) -> Result<(), String> {
     match stmt {
         Stmt::Let { ty: Some(t), expr, .. } => {
-            *t = subst_type(t, subst_t, n)?;
-            subst_expr(expr, subst_t, n, len_param)
+            *t = subst_type(t, subst_t, len_subst)?;
+            subst_expr(expr, subst_t, len_subst, len_params)
         }
         Stmt::Let { expr, .. } => {
-            subst_expr(expr, subst_t, n, len_param)
+            subst_expr(expr, subst_t, len_subst, len_params)
         }
         Stmt::Assign { target, expr, .. } => {
-            subst_expr(target, subst_t, n, len_param)?;
-            subst_expr(expr, subst_t, n, len_param)
+            subst_expr(target, subst_t, len_subst, len_params)?;
+            subst_expr(expr, subst_t, len_subst, len_params)
         }
         Stmt::If { cond, then_block, else_block, .. } => {
-            subst_expr(cond, subst_t, n, len_param)?;
-            subst_block_types(then_block, subst_t, n, len_param)?;
+            subst_expr(cond, subst_t, len_subst, len_params)?;
+            subst_block_types(then_block, subst_t, len_subst, len_params)?;
             if let Some(eb) = else_block {
-                subst_block_types(eb, subst_t, n, len_param)?;
+                subst_block_types(eb, subst_t, len_subst, len_params)?;
             }
             Ok(())
         }
         Stmt::While { cond, body, .. } => {
-            subst_expr(cond, subst_t, n, len_param)?;
-            subst_block_types(body, subst_t, n, len_param)
+            subst_expr(cond, subst_t, len_subst, len_params)?;
+            subst_block_types(body, subst_t, len_subst, len_params)
         }
         Stmt::For { iter, body, .. } => {
             match iter {
                 ForIter::Range(args) => {
                     for a in args {
-                        subst_expr(a, subst_t, n, len_param)?;
+                        subst_expr(a, subst_t, len_subst, len_params)?;
                     }
                 }
-                ForIter::Array(e) | ForIter::Dict(e) => subst_expr(e, subst_t, n, len_param)?,
+                ForIter::Array(e) | ForIter::Dict(e) => subst_expr(e, subst_t, len_subst, len_params)?,
             }
-            subst_block_types(body, subst_t, n, len_param)
+            subst_block_types(body, subst_t, len_subst, len_params)
         }
         Stmt::Return { expr: Some(e), .. } => {
-            subst_expr(e, subst_t, n, len_param)
+            subst_expr(e, subst_t, len_subst, len_params)
         }
         Stmt::ExprStmt { expr } => {
-            subst_expr(expr, subst_t, n, len_param)
+            subst_expr(expr, subst_t, len_subst, len_params)
+        }
+        Stmt::With { expr, body, .. } => {
+            subst_expr(expr, subst_t, len_subst, len_params)?;
+            subst_block_types(body, subst_t, len_subst, len_params)
         }
         _ => Ok(()),
     }
 }
 
-/// replace the length parameter with its concrete int constant in expressions,
-/// and a `sizeof(T)` operand with its instantiated type (unreleased)
-fn subst_expr(e: &mut Expr, subst_t: &HashMap<String, Type>, n: Option<usize>, len_param: Option<&str>) -> Result<(), String> {
+/// replace every length parameter with its concrete int constant in
+/// expressions, and a `sizeof(T)` operand with its instantiated type
+/// (unreleased). `len_params` maps each length parameter NAME to its index
+/// into `len_subst` (unreleased, language-gaps B5).
+fn subst_expr(
+    e: &mut Expr,
+    subst_t: &HashMap<String, Type>,
+    len_subst: &HashMap<usize, usize>,
+    len_params: &[String],
+) -> Result<(), String> {
     if let Expr::SizeOf { ty, .. } = e {
-        *ty = subst_type(ty, subst_t, n)?;
+        *ty = subst_type(ty, subst_t, len_subst)?;
         return Ok(());
     }
     match e {
-        Expr::Var { name, .. } if Some(name.as_str()) == len_param && n.is_some() => {
-            *e = Expr::Int(n.unwrap() as i64, Pos { line: 0, col: 0, file: u32::MAX });
+        Expr::Var { name, .. } => {
+            if let Some(idx) = len_params.iter().position(|p| p == name) {
+                if let Some(&v) = len_subst.get(&idx) {
+                    *e = Expr::Int(v as i64, Pos { line: 0, col: 0, file: u32::MAX });
+                }
+            }
         }
-        Expr::Unary { expr, .. } | Expr::RefOf { expr, .. } => subst_expr(expr, subst_t, n, len_param)?,
+        Expr::Unary { expr, .. } | Expr::RefOf { expr, .. } => subst_expr(expr, subst_t, len_subst, len_params)?,
         Expr::Binary { lhs, rhs, .. } => {
-            subst_expr(lhs, subst_t, n, len_param)?;
-            subst_expr(rhs, subst_t, n, len_param)?;
+            subst_expr(lhs, subst_t, len_subst, len_params)?;
+            subst_expr(rhs, subst_t, len_subst, len_params)?;
         }
         Expr::Index { arr, idx, .. } => {
-            subst_expr(arr, subst_t, n, len_param)?;
-            subst_expr(idx, subst_t, n, len_param)?;
+            subst_expr(arr, subst_t, len_subst, len_params)?;
+            subst_expr(idx, subst_t, len_subst, len_params)?;
         }
         Expr::Slice { base, from, to, .. } => {
-            subst_expr(base, subst_t, n, len_param)?;
+            subst_expr(base, subst_t, len_subst, len_params)?;
             if let Some(f) = from {
-                subst_expr(f, subst_t, n, len_param)?;
+                subst_expr(f, subst_t, len_subst, len_params)?;
             }
             if let Some(t) = to {
-                subst_expr(t, subst_t, n, len_param)?;
+                subst_expr(t, subst_t, len_subst, len_params)?;
             }
         }
         Expr::IfExp { then_expr, cond, else_expr, .. } => {
-            subst_expr(cond, subst_t, n, len_param)?;
-            subst_expr(then_expr, subst_t, n, len_param)?;
-            subst_expr(else_expr, subst_t, n, len_param)?;
+            subst_expr(cond, subst_t, len_subst, len_params)?;
+            subst_expr(then_expr, subst_t, len_subst, len_params)?;
+            subst_expr(else_expr, subst_t, len_subst, len_params)?;
         }
-        Expr::Field { obj, .. } => subst_expr(obj, subst_t, n, len_param)?,
+        Expr::Field { obj, .. } => subst_expr(obj, subst_t, len_subst, len_params)?,
         Expr::ArrayLit { elems, .. } => {
             for x in elems {
-                subst_expr(x, subst_t, n, len_param)?;
+                subst_expr(x, subst_t, len_subst, len_params)?;
             }
         }
-        Expr::ArrayRep { elem, .. } => subst_expr(elem, subst_t, n, len_param)?,
+        Expr::ArrayRep { elem, .. } => subst_expr(elem, subst_t, len_subst, len_params)?,
         Expr::Comp { key, expr, iter, cond, .. } => {
-            subst_expr(iter, subst_t, n, len_param)?;
+            subst_expr(iter, subst_t, len_subst, len_params)?;
             if let Some(k) = key {
-                subst_expr(k, subst_t, n, len_param)?;
+                subst_expr(k, subst_t, len_subst, len_params)?;
             }
-            subst_expr(expr, subst_t, n, len_param)?;
+            subst_expr(expr, subst_t, len_subst, len_params)?;
             if let Some(c) = cond {
-                subst_expr(c, subst_t, n, len_param)?;
+                subst_expr(c, subst_t, len_subst, len_params)?;
             }
         }
         Expr::DictLit { entries, .. } => {
             for (k, v) in entries {
-                subst_expr(k, subst_t, n, len_param)?;
-                subst_expr(v, subst_t, n, len_param)?;
+                subst_expr(k, subst_t, len_subst, len_params)?;
+                subst_expr(v, subst_t, len_subst, len_params)?;
+            }
+        }
+        Expr::SetLit { elems, .. } => {
+            for e in elems {
+                subst_expr(e, subst_t, len_subst, len_params)?;
             }
         }
         Expr::Call { args, .. } => {
             for a in args {
-                subst_expr(&mut a.value, subst_t, n, len_param)?;
+                subst_expr(&mut a.value, subst_t, len_subst, len_params)?;
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            subst_expr(recv, subst_t, len_subst, len_params)?;
+            for a in args {
+                subst_expr(&mut a.value, subst_t, len_subst, len_params)?;
             }
         }
         Expr::StructLit { fields, .. } => {
             for (_, fe) in fields {
-                subst_expr(fe, subst_t, n, len_param)?;
+                subst_expr(fe, subst_t, len_subst, len_params)?;
             }
         }
-        Expr::Cast { expr, .. } => subst_expr(expr, subst_t, n, len_param)?,
+        Expr::Cast { expr, .. } => subst_expr(expr, subst_t, len_subst, len_params)?,
         _ => {}
     }
     Ok(())
 }
 
-/// deterministic mangled name for an instance: `name.<slug>.<len>`
-fn mangle(name: &str, params: &[String], subst_t: &HashMap<String, Type>, n: Option<usize>) -> String {
+/// deterministic mangled name for an instance: `name.<slug>...<len0>...<lenK>`
+/// — the length suffixes are in length-parameter order (unreleased B5; a
+/// single length parameter keeps the one-suffix spelling exactly).
+fn mangle(
+    name: &str,
+    params: &[String],
+    subst_t: &HashMap<String, Type>,
+    len_subst: &HashMap<usize, usize>,
+    len_params: &[String],
+) -> String {
     let mut key = String::from(name);
     for p in params {
         match subst_t.get(p) {
@@ -2556,9 +3248,11 @@ fn mangle(name: &str, params: &[String], subst_t: &HashMap<String, Type>, n: Opt
             }
         }
     }
-    if let Some(len) = n {
-        key.push('.');
-        key.push_str(&len.to_string());
+    for (idx, _) in len_params.iter().enumerate() {
+        if let Some(len) = len_subst.get(&idx) {
+            key.push('.');
+            key.push_str(&len.to_string());
+        }
     }
     key
 }
@@ -2573,11 +3267,14 @@ fn type_slug(t: &Type) -> String {
         Type::None => "z".into(),
         Type::Opt(inner) => format!("n{}", type_slug(inner)),
         Type::Dict(inner) => format!("d{}", type_slug(inner)),
+        Type::Set(inner) => format!("e{}", type_slug(inner)),
         // a reference to T is `r` + T's slug: `swap[T](a: ref T)` and a
         // by-value twin never share an instance name
         Type::Ref(inner) => format!("r{}", type_slug(inner)),
         Type::Array { elem, len } => format!("a{}x{}", type_slug(elem), len),
         Type::Struct(n) => format!("s_{n}"),
+        // `Any` has one runtime representation for every element type
+        Type::Any => "y".into(),
         // two structurally equal tuples ARE the same type, so the slug has to
         // be built from the element slugs
         Type::Tuple(elems) => {
@@ -2604,6 +3301,46 @@ fn type_slug(t: &Type) -> String {
 
 // ---- struct table construction ----
 
+/// Collect the `enum` declarations into an `EnumTable` (unreleased,
+/// language-gaps B1). A variant's fields are positional; their declared
+/// names are kept for diagnostics. An enum may refer to itself or to sibling
+/// enums: the value is a HEAP HANDLE, so recursion has no size penalty and is
+/// allowed (unlike a struct's by-value fields).
+fn collect_enums(decls: &[EnumDecl], structs: &StructTable) -> Result<EnumTable, Diag> {
+    let mut table: EnumTable = HashMap::default();
+    for e in decls {
+        if table.contains_key(&e.name) {
+            return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("enum '{}' is defined more than once", e.name)));
+        }
+        let mut variants: Vec<(String, Vec<(String, Type)>)> = Vec::new();
+        for v in &e.variants {
+            if variants.iter().any(|(n, _)| n == &v.name) {
+                return Err(Diag::at("type", v.pos.file, v.pos.line, v.pos.col, format!("duplicate variant '{}' in enum '{}'", v.name, e.name)));
+            }
+            let mut fields: Vec<(String, Type)> = Vec::new();
+            for (i, f) in v.fields.iter().enumerate() {
+                if v.fields[..i].iter().any(|q| q.name == f.name) {
+                    return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("duplicate field '{}' in variant '{}'", f.name, v.name)));
+                }
+                resolve_ty(&f.ty, structs).map_err(|m| Diag::at("type", f.pos.file, f.pos.line, f.pos.col, m))?;
+                if contains_ref(&f.ty) {
+                    return Err(Diag::at(
+                        "type",
+                        f.pos.file,
+                        f.pos.line,
+                        f.pos.col,
+                        format!("variant field '{}' cannot hold a reference: {REF_NOT_STORED}", f.name),
+                    ));
+                }
+                fields.push((f.name.clone(), f.ty.clone()));
+            }
+            variants.push((v.name.clone(), fields));
+        }
+        table.insert(e.name.clone(), EnumInfo { variants });
+    }
+    Ok(table)
+}
+
 // Test-only observation of actual DFS expansion, isolated per test thread.
 // Both the counter and its increment compile out of non-test builds.
 #[cfg(test)]
@@ -2611,15 +3348,24 @@ std::thread_local! {
     static STRUCT_CYCLE_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
+fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl]) -> Result<StructTable, Diag> {
     let mut table: StructTable = HashMap::default();
 
-    // pass 1: reserve all names (allows forward references between structs)
+    // pass 1: reserve all names (allows forward references between structs).
+    // An enum name shares the type-name space: it is reserved here too as an
+    // EMPTY entry (an enum value is a heap handle, so it never appears as a
+    // by-value struct field and the cycle pass leaves it alone).
     for s in decls {
         if table.contains_key(&s.name) {
             return Err(Diag::at("type", s.pos.file, s.pos.line, s.pos.col, format!("struct '{}' is defined more than once", s.name)));
         }
         table.insert(s.name.clone(), StructInfo::new(Vec::new()));
+    }
+    for e in enum_decls {
+        if table.contains_key(&e.name) {
+            return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("'{}' is already defined as a struct or enum", e.name)));
+        }
+        table.insert(e.name.clone(), StructInfo::new(Vec::new()));
     }
 
     // pass 2: resolve field types
@@ -2700,6 +3446,11 @@ fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
 #[cfg(test)]
 mod struct_cycle_tests {
     use super::*;
+
+    /// the cycle tests predate `enum` declarations and only build structs
+    fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
+        collect_structs_with_enums(decls, &[])
+    }
 
     fn declarations(edges: &[Vec<usize>], order: &[usize]) -> Vec<StructDecl> {
         let mut source = String::new();
@@ -2809,6 +3560,16 @@ fn resolve_ty(ty: &Type, structs: &StructTable) -> Result<(), String> {
     resolve_ty_at(ty, structs, true)
 }
 
+/// The element of a `set[T]` must be one of the comparable scalar types
+/// (unreleased, language-gaps E7). Shared by annotations, literals and the
+/// `set_*` builtins so every path gives the same sentence.
+fn resolve_set_elem(t: &Type) -> Result<(), String> {
+    match t {
+        Type::Int | Type::Float | Type::Bool | Type::Str => Ok(()),
+        other => Err(format!("a set element must be int, float, bool or string, found {other}")),
+    }
+}
+
 /// `resolve_ty` with the one bit of context a `ref` needs (unreleased, A1):
 /// `ref_ok` says whether a `ref` may stand at THIS node. It is true only for
 /// the whole type of a parameter or of an annotated binding. Inside an
@@ -2826,7 +3587,9 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
             }
             resolve_ty_at(inner, structs, false)
         }
-        Type::Int | Type::Float | Type::Bool | Type::Str | Type::Void | Type::None => Ok(()),
+        Type::Int | Type::Float | Type::Bool | Type::Str | Type::Void | Type::None | Type::Any => Ok(()),
+        // an enum name shares the struct table (it is reserved there empty),
+        // so a `Type::Struct(enum_name)` resolves the same way
         Type::Array { elem, .. } => resolve_ty_at(elem, structs, false),
         Type::Tuple(elems) => {
             for e in elems {
@@ -2847,6 +3610,15 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
         Type::Dict(inner) => {
             if **inner == Type::Void {
                 Err("void cannot be a dict value type".into())
+            } else {
+                resolve_ty_at(inner, structs, false)
+            }
+        }
+        Type::Set(inner) => {
+            if **inner == Type::Void {
+                Err("void cannot be a set element type".into())
+            } else if !matches!(**inner, Type::Int | Type::Float | Type::Bool | Type::Str) {
+                Err(format!("set element type must be int, float, bool or string, found {inner}"))
             } else {
                 resolve_ty_at(inner, structs, false)
             }
@@ -2887,6 +3659,12 @@ fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
         // a `try` and whose `else` bound `r = ref x` was followed by an
         // accepted write through an unbound reference.
         Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_returns_all(handler),
+        // a `with` body always runs, and its release runs before the `with`
+        // completes; so the `with` leaves exactly when its body does
+        Stmt::With { body, .. } => block_returns_all(body),
+        // a `match` is exhaustive (the checker proved it), so every value
+        // takes one arm — the statement leaves iff every arm leaves
+        Stmt::Match { arms, .. } => arms.iter().all(|a| block_returns_all(&a.body)),
         _ => false,
     }
 }
@@ -2918,11 +3696,13 @@ fn stmt_ends_in_exit(stmt: &Stmt) -> bool {
                 && else_block.as_ref().map(|e| block_ends_in_exit(e)).unwrap_or(false)
         }
         Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_ends_in_exit(handler),
+        Stmt::With { body, .. } => block_ends_in_exit(body),
+        Stmt::Match { arms, .. } => arms.iter().all(|a| block_ends_in_exit(&a.body)),
         _ => false,
     }
 }
 
-fn stmt_pos(s: &Stmt) -> Pos {
+pub(crate) fn stmt_pos(s: &Stmt) -> Pos {
     match s {
         Stmt::Let { pos, .. }
         | Stmt::Assign { pos, .. }
@@ -2934,6 +3714,8 @@ fn stmt_pos(s: &Stmt) -> Pos {
         | Stmt::Continue { pos }
         | Stmt::Raise { pos, .. }
         | Stmt::Try { pos, .. }
+        | Stmt::With { pos, .. }
+        | Stmt::Match { pos, .. }
         | Stmt::Return { pos, .. } => *pos,
         Stmt::Pass => Pos { line: 0, col: 0, file: u32::MAX },
         Stmt::ExprStmt { expr } => expr.pos(),

@@ -337,6 +337,31 @@ def pk2(p: PState) -> int:
         n = p.st.kinds.len - 1
     return tk_kind(p.st, n)
 
+# Is the current token a `{` whose literal has a depth-0 `:` before its
+# matching `}`? A dict literal (and its comprehension) does; a set literal
+# does not. Pure token scan from the cursor (the cursor is ON the `{`).
+def brace_has_top_colon(p: PState) -> int:
+    i = p.idx + 1
+    depth = 0
+    while i < p.st.kinds.len:
+        k = tk_kind(p.st, i)
+        if k == TK_EOF():
+            return 0
+        if k == TK_LPAREN() or k == TK_LBRACKET() or k == TK_LBRACE():
+            depth = depth + 1
+        elif k == TK_RPAREN() or k == TK_RBRACKET():
+            if depth == 0:
+                return 0
+            depth = depth - 1
+        elif k == TK_RBRACE():
+            if depth == 0:
+                return 0
+            depth = depth - 1
+        elif k == TK_COLON() and depth == 0:
+            return 1
+        i = i + 1
+    return 0
+
 def ppos_line(p: PState) -> int:
     return tk_line(p.st, p.idx)
 
@@ -445,6 +470,12 @@ def parse_program(p: PState) -> PState:
             p = parse_fn(p, 1)
         elif k == TK_STRUCT():
             p = parse_struct(p)
+        elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "enum":
+            # `enum` / `match` / `case` are not keywords in the stage-2 lexer
+            # (unreleased, language-gaps B1): the Rust lexer makes them
+            # keywords. Refuse BY NAME so stage 2 cannot read `enum E:` as an
+            # expression statement about a variable called `enum`.
+            return perr(p, "`enum` declarations are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         else:
             p = perr(p, "expected 'import', 'def' or 'struct' at top level")
             break
@@ -587,6 +618,12 @@ def parse_fn(p: PState, is_extern: int) -> PState:
     else:
         p = perr(p, "expected function name")
         return p
+    # `def Type.method(...)` (unreleased, language-gaps C4/C5): the method
+    # and operator-overload spellings are Rust-compiler-only. Refuse the
+    # dotted declaration BY NAME so stage 2 never reads `def P.m` as an
+    # ordinary function named `P` followed by junk.
+    if pk(p) == TK_DOT():
+        return perr(p, "methods (`def Type.name(...)`) and operator overloading are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
     p = new_node(p, tag, name, is_extern)
     n = p.res_node
     vec_set(p.n_line, n, decl_line)
@@ -668,6 +705,13 @@ def parse_fn(p: PState, is_extern: int) -> PState:
         ret = p.res_node
     p = append_child(p, n, ret)
 
+    # `where T: Ord` (unreleased, language-gaps B5) is Rust-compiler-only:
+    # the stage-2 parser has no constraint layer. Refuse BY NAME so stage 2
+    # cannot read `where` as the start of the body or a variable.
+    if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "where":
+        p.res_node = n
+        return perr(p, "`where` constraints are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+
     if is_extern == 1:
         p.res_node = n
         return p
@@ -744,6 +788,13 @@ def parse_struct(p: PState) -> PState:
 def REF_UNSUPPORTED() -> string:
     return "references (`ref`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
 
+# non-finite float literals (unreleased, language-gaps D4): the Rust lexer
+# makes `inf` and `nan` float literals; the self-hosted lexer keeps them
+# identifiers. Refuse them by name so stage 2 cannot accept a program that
+# declares a variable called `inf`/`nan` while stage 1 rejects it.
+def NONFINITE_UNSUPPORTED() -> string:
+    return "non-finite float literals (`inf` / `nan`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
+
 # the sval of the token after the current one, clamped like pk2
 def pk2_sval(p: PState) -> string:
     n = p.idx + 1
@@ -789,6 +840,10 @@ def parse_ty(p: PState) -> PState:
         return perr(p, REF_UNSUPPORTED())
     k = pk(p)
     base = -1
+    if k == TK_IDENT() and tk_sval(p.st, p.idx) == "set" and pk2(p) == TK_LBRACKET():
+        # `set[T]` (unreleased, language-gaps E7): refused by name so stage 2
+        # never reads it as a struct named `set` with an array suffix
+        return perr(p, "the `set` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
     if k == TK_IDENT() and tk_sval(p.st, p.idx) == "dict" and pk2(p) == TK_LBRACKET():
         p = pbump(p)
         p = pbump(p)
@@ -856,6 +911,10 @@ def parse_ty(p: PState) -> PState:
         base = p.res_node
     elif k == TK_IDENT():
         name = tk_sval(p.st, p.idx)
+        # `Any` (unreleased, language-gaps B1) is Rust-compiler-only: the
+        # stage-2 type checker has no runtime-tagged box. Refuse BY NAME.
+        if name == "Any":
+            return perr(p, "the `Any` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         p = pbump(p)
         p = new_node(p, N_TYSTRUCT(), name, 0)
         base = p.res_node
@@ -885,6 +944,13 @@ def parse_ty(p: PState) -> PState:
                 i = i + 1
             if found == 0:
                 return perr(p, "unknown array length '" + nname + "'")
+            # more than one array length parameter (unreleased, language-gaps
+            # B5) is Rust-compiler-only: stage 2 carries ONE length per
+            # function, so a second distinct name would be silently collapsed
+            # into the first. Refuse it BY NAME.
+            if p.cur_len_param != "" and p.cur_len_param != nname:
+                return perr(p, "more than one array length parameter is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+            p.cur_len_param = nname
             ln = -1
             lname = nname
             p = pbump(p)
@@ -1041,6 +1107,17 @@ def parse_stmt(p: PState) -> PState:
         p.res_node = n
         return p
     if k == TK_IDENT():
+        if tk_sval(p.st, p.idx) == "with":
+            # `with <expr> as <name>:` (unreleased, language-gaps C6): the
+            # Rust lexer makes `with` a keyword. Refuse BY NAME so stage 2
+            # never reads `with e as h:` as an expression statement about a
+            # variable called `with`.
+            return perr(p, "`with` statements are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        if tk_sval(p.st, p.idx) == "match":
+            # `match` (unreleased, language-gaps B1): the Rust lexer makes it a
+            # keyword; stage 2 refuses BY NAME so `match x:` is never read as
+            # `match` times `x`.
+            return perr(p, "`match` statements are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         if pk2(p) == TK_COLON():
             # annotated binding: x: t = e
             name = tk_sval(p.st, p.idx)
@@ -1571,6 +1648,11 @@ def parse_postfix(p: PState) -> PState:
             if node_tag(p, e) == N_VAR():
                 name = node_sval(p, e)
             else:
+                # `p.m(...)` (unreleased, language-gaps C4): a method call on
+                # a struct value is Rust-compiler-only. Refuse BY NAME so
+                # stage 2 cannot read `p.m()` as a field access plus junk.
+                if node_tag(p, e) == N_FIELDACCESS():
+                    return perr(p, "method calls (`x.name(...)`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
                 return perr(p, "only named functions can be called")
             source_line = vec_get(p.n_line, e)
             p = pbump(p)
@@ -1692,7 +1774,14 @@ def parse_primary(p: PState) -> PState:
         p = pbump(p)
         return new_node(p, N_NONE(), "None", 0)
     if k == TK_LBRACE():
-        # dict literal: {"k": v, ...}; `{}` is the empty one
+        # dict literal: {"k": v, ...}; `{}` is the empty one.
+        # A brace literal that has elements but NO top-level colon is a set
+        # literal on the Rust compiler (unreleased, E7); refuse it by name
+        # here so stage 2 never reads `{1, 2}` as a dict and emits a
+        # different program. Detection is a pure token scan: every dict
+        # literal (including the dict comprehension) has a depth-0 `:`.
+        if brace_has_top_colon(p) == 0 and pk2(p) != TK_RBRACE():
+            return perr(p, "set literals (`{a, b}`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         p = pbump(p)
         p = new_node(p, N_DICTLIT(), "", 0)
         d = p.res_node
@@ -1726,6 +1815,8 @@ def parse_primary(p: PState) -> PState:
         return p
     if k == TK_IDENT():
         name = tk_sval(p.st, p.idx)
+        if name == "inf" or name == "nan":
+            return perr(p, NONFINITE_UNSUPPORTED())
         source_line = ppos_line(p)
         p = pbump(p)
         p = new_node(p, N_VAR(), name, 0)

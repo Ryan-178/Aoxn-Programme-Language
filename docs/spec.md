@@ -34,17 +34,27 @@ the deviation is called out explicitly below.
 | `[T; N]` | fixed-size array, N > 0  | C struct wrapping `T data[N]` |
 | `(T1, T2, ...)` | fixed tuple, two or more elements (unreleased) | generated C struct (`ax_tuple_<tokens>`) |
 | `dict[V]`| string-keyed map of V (v0.40.0) | heap handle (`struct ax_dict_V*`) |
+| `set[T]` | insertion-ordered set of int/float/bool/string (unreleased) | heap handle (`struct ax_set_T*`) |
 | `T \| None` | nullable T; the only union form (v0.40.0) | carrier struct (value + tag) |
 | `fn(A, ...) -> R` | function pointer (v0.40.0) | raw address |
 | `ref T` | non-escaping reference to one live `T` (unreleased) | C `T*` — a parameter or a local binding only |
+| `Any` | runtime-tagged scalar box: int/float/bool/string (unreleased) | heap handle (`struct ax_any*`) |
 | `Name`   | struct (see below)       | generated C struct |
+| `enum Name` | tagged union of variants (unreleased; declared with `enum`) | heap handle (`struct ax_enum_Name*`) |
 
 No implicit conversions. `int` and `float` never mix silently; `%` is
 int-only, and so are the bitwise/shift operators (`&`, `|`, `^`, `~`, `<<`,
 `>>`).
-Integer division by zero is undefined (native crash, no runtime check - speed
-first, matching C/C++). Signed integer overflow is undefined as well, since
-`int` arithmetic lowers to plain C `long long` arithmetic.
+**Division is defined for every input (unreleased).** Integer `/` and `%` with
+a zero divisor raise `division by zero` / `modulo by zero` through the ordinary
+error slot, so `try`/`except` catches it and an uncaught one is one report +
+exit 1 (never a hardware fault); `MIN / -1` wraps to `MIN` and `MIN % -1` is
+0. Float `/` with a zero divisor answers IEEE-754 `inf` (sign from the
+operands' sign bits) or `NaN` for `0.0 / 0.0`. The checked helpers
+(`ax_idiv`/`ax_imod`/`ax_fdiv`) are emitted only when a division appears, so a
+program without one emits unchanged C. **Signed integer overflow wraps**
+(two's-complement, via clang `-fwrapv`), so a wrapping counter or hash is a
+specified program rather than undefined behaviour.
 Array indexing is **unchecked** (C-style).
 
 ## Arrays
@@ -164,7 +174,7 @@ print(f"braces: {{literal}}")             # braces: {literal}
 ## Generic functions
 
 ```Aoxn
-def sort[T, N](arr: [T; N]) -> [T; N]:
+def sort[T, N](arr: [T; N]) -> [T; N] where T: Ord:
     result = arr
     for i in range(N):
         for j in range(N - 1 - i):
@@ -174,26 +184,50 @@ def sort[T, N](arr: [T; N]) -> [T; N]:
                 result[j + 1] = t
     return result
 
+# several array lengths in one signature (unreleased, language-gaps B5)
+def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int:
+    return N + M
+
 sort([3, 1, 2])       # T = int,   N = 3
 sort([1.5, 0.5])      # T = float, N = 2
 sort(["b", "a"])      # T = string, N = 2
+zip_sum([1, 2], [3, 4, 5])   # N = 2, M = 3 -> 5
 ```
 
 - Type parameters (`T`) and array-length parameters (`N`) are declared in
-  `[...]` after the function name. At most one length parameter per function.
+  `[...]` after the function name. **More than one length parameter is
+  allowed** (`def zip_sum[T, N, M](a: [T; N], b: [T; M])`) since the
+  unreleased B5 batch: each `[T; N]` names its own length, and the two
+  lengths are inferred independently from the arguments (so `[1, 2]` and
+  `[3, 4, 5]` may differ in length in one call). A length parameter is any
+  type parameter that appears in a `[T; N]` position; up to 16 per function.
+- **`where` constraints** (unreleased, language-gaps B5):
+  `def sort[T, N](arr: [T; N]) -> [T; N] where T: Ord` requires a capability
+  on a type parameter. Supported capabilities: `Eq` (int/float/bool/string,
+  or a struct with `op_eq`), `Ord` (int/float/string, or a struct with
+  `op_lt`), `Add` `Sub` `Mul` `Div` `Neg` (int/float, or a struct with the
+  matching `op_*` protocol method), `Mod` (int, or `op_mod`), `Print`
+  (int/float/bool/string). A constraint is checked at every instantiation
+  against the concrete type bound to the parameter; an unsatisfied one is a
+  `type` error naming the constraint, the parameter and the type. The body
+  is checked as before (the constraint does not by itself change operator
+  resolution; it is a caller-side promise the body's own checking verifies).
 - Monomorphization: every distinct (type, length) combination at a call site
   produces a dedicated instance at compile time; arguments are unified
   against the declared parameter types (inferred 闂?no explicit type
-  arguments).
-- The length parameter is a compile-time `int` constant inside the body
-  (`range(N)`, `N - 1`).
+  arguments). The instance name suffixes are the type slugs then one length
+  per length parameter, in order (`zip_sum.i.2.3`).
+- Each length parameter is a compile-time `int` constant inside the body
+  (`range(N)`, `N - 1`, `M`).
 - Operations on `T` are checked per instance: `sort` requires `<` on `T`
-  (int, float, string work; structs do not).
+  (int, float, string work; structs do not — unless they declare `op_lt`).
 - Generic functions cannot be `main` or `extern`.
 - A `ref T` parameter (unreleased, see
   [References](#references-unreleased)) unifies `T` with the **object** type:
   `def swap[T](a: ref T, b: ref T)` is one body for every type. `T` itself
   never binds to a reference — `id(ref x)` for `def id[T](x: T)` is an error.
+- Stage 2 refuses a second array length parameter and any `where` clause
+  **by name** (Rust-compiler-only; `tests/selfhost_cli.rs`).
 
 ## Value semantics (arrays and structs)
 
@@ -231,11 +265,15 @@ def main() -> int:
 
 - `extern def` declares a bodyless function resolved at link time from default
   or explicitly linked libraries. Externs cannot be named `main`, be generic,
-  take void/function-pointer parameters, or have default parameters. Supported
-  scalar mappings are documented under C interoperability below; function-pointer
-  returns are covered by native tests. The checker does not uniformly reject
-  aggregate extern signatures, but acceptance is **not** a guarantee of matching
-  arbitrary C struct-by-value ABI. No header importer or variadic ABI is provided.
+  take void or `ref` parameters, or have default parameters. A `fn(...) -> ...`
+  parameter is a real C function-pointer parameter (unreleased): the C
+  prototype spells it with the parenthesised declarator and a call passes the
+  function's address, so `qsort` and other callback-taking C APIs need no
+  `to_int` cast. Supported scalar mappings are documented under C
+  interoperability below; function-pointer returns are covered by native tests.
+  The checker does not uniformly reject aggregate extern signatures, but
+  acceptance is **not** a guarantee of matching arbitrary C struct-by-value
+  ABI. No header importer or variadic ABI is provided.
 - **Imports** load another file and decide what of it enters scope. The
   Python spellings and the Aoxn-native ones are interchangeable:
   ```Aoxn
@@ -578,6 +616,18 @@ in hexadecimal literal`) instead of lexing `0` plus an identifier, and an
 out-of-range value is rejected with the maximum spelled in its own radix.
 `int` is signed 64-bit, so `0xFFFFFFFFFFFFFFFF` does not fit.
 
+**Non-finite float literals (unreleased)**: `inf` and `nan` denote positive
+infinity and a quiet NaN, and `-inf` is the unary minus on `inf`. They lower to
+`__builtin_inf()` / `__builtin_nan("")` (no header). Only the lowercase
+spellings are literals; `Inf`/`NaN` stay ordinary identifiers (the stdlib
+defines functions under those names), and no program in the repository used
+`inf`/`nan` as a variable. Together with `to_bits`/`from_bits` (see Builtins)
+these are the missing primitives the numeric libraries needed: the language
+now builds and inspects any IEEE-754 value without an `extern def`. The
+self-hosted compiler refuses both words **by name** (`NONFINITE_UNSUPPORTED`
+in `selfhost/parser.ax`), so stage 2 never disagrees with stage 1 about what
+they mean.
+
 - `and`/`or`/`not` and `&&`/`||`/`!` are synonyms. `and`/`or` short-circuit.
 - `True`/`False` and `true`/`false` are synonyms.
 - **Bitwise and shift operators (v0.37.0)**: `&`, `|`, `^`, `~`, `<<`, `>>`.
@@ -585,8 +635,9 @@ out-of-range value is rejected with the maximum spelled in its own radix.
   `&&`/`||` 闁?and they are **int-only**, like `%`: there is no promotion to
   float, because Aoxn has no implicit int/float conversion at all. `<<` and
   `>>` shift by the right operand's value; a count of 64 or more, or a
-  negative count, is undefined behaviour, exactly like signed overflow. There
-  are no augmented bitwise forms (`&=`, `<<=`, 闁?: write `x = x & y`.
+  negative count, is undefined behaviour. (Signed overflow used to be listed
+  here too; since the unreleased D3 work it WRAPS — see above.) There
+  are no augmented bitwise forms (`&=`, `<<=`, …): write `x = x & y`.
   A single `&` or `|` is now the bitwise operator rather than a lex error;
   `&&` and `||` are unchanged.
 - **Chained comparison** (Python): `a < b <= c` means `(a < b) and (b <= c)`
@@ -637,8 +688,18 @@ out-of-range value is rejected with the maximum spelled in its own radix.
   `dict_del(d: dict[V], k: string) -> bool` (v0.40.0) 闂?membership and
   removal; `dict_del` is `False` when the key was absent. Both mutate
   through the dict's handle.
+- `set_add(s, x) -> bool` / `set_has(s, x) -> bool` / `set_del(s, x) -> bool`
+  (unreleased) — insert / membership / removal on `set[T]`; `set_len(s)` and
+  `len(s)` give the count; `set_clear(s)` empties it; `set_union`,
+  `set_intersect`, `set_diff` answer new sets. `x in s` is `set_has`.
 - `to_int(f)` on a function value (v0.40.0) is its raw address; `f = addr as
   fn(...) -> ...` converts back. The FFI escape hatch.
+- `to_bits(x: float) -> int` / `from_bits(bits: int) -> float` (unreleased) —
+  the IEEE-754 bit pattern of a double, and back. `to_bits(1.0)` is
+  `4607182418800017408`; `from_bits` reinterprets any 64-bit word. Together
+  with the `inf` / `nan` literals (see Expressions) they let a program build
+  and inspect any IEEE value — subnormals and signed zero included — without
+  an `extern def`.
 - `sizeof(T) -> int` / `addr_of(x) -> int` (unreleased) -- see Raw memory.
   `sizeof` takes a TYPE argument; `addr_of` takes an lvalue.
 - `assert(cond)` / `assert(cond, message)` (v0.42.0) 闁?see Statements.
@@ -983,6 +1044,116 @@ for k in d:                 # walks KEYS, in insertion order
   iteration order, growth doubles, and `dict_del` keeps its shift (so a
   re-inserted key lands at the end and a delete reindexes the table).
 
+## Enums: tagged unions and `match` (unreleased)
+
+An `enum` is a tagged union: one of several named **variants**, each
+carrying its own positional **fields**. The value is a heap handle, so an
+enum may contain itself (directly or through another variant) without
+infinite size.
+
+```Aoxn
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Point
+
+def area(s: Shape) -> float:
+    match s:
+        case Shape.Circle(r):
+            return 3.0 * r * r
+        case Shape.Rect(w, h):
+            return w * h
+        case Shape.Point:
+            return 0.0
+```
+
+- **Declaration**: `enum Name:` followed by an indented block of variants,
+  one per line: `Variant(field: T, ...)` or a bare `Variant` for a
+  zero-field variant. At least one variant. Variant names are unique within
+  the enum; field names are unique within a variant. An enum name shares the
+  type-name space with structs (a struct and an enum cannot share a name).
+- **Values**: `Shape.Circle(1.5)` (positional, exactly as many arguments as
+  the variant's fields). A zero-field variant is `Shape.Point()`.
+  A value is a HANDLE: assignment/parameter/return copies the handle, and
+  the tagged payload is shared.
+- **`match <scrutinee>:`** with `case Variant(binding, ...):` arms. The
+  scrutinee must be an enum. An arm names its variant bare (`Circle`) or
+  qualified (`Shape.Circle`), binds exactly as many fresh names as the
+  variant has fields (positionally, in declaration order), and has an
+  indented body. Each variant is matched by at most one arm, and **every
+  variant must be covered** (EXHAUSTIVE) — there is no default arm, no
+  fallthrough, and an incomplete match is a `type` error naming the missing
+  variants. An arm that always leaves (returns / raises) contributes to the
+  enclosing function's all-paths-return.
+- **Not allowed**: indexing an enum, field access on it (`s.x`), comparing
+  two enums with `==` (no structural equality), printing it. Inspect a value
+  only through `match`.
+- Representation: `struct ax_enum_<Name>*` with a tag word and a union of
+  per-variant payload structs; one generated factory `ax_enum_<Name>_<Var>`
+  per variant. The tags are the declaration-order indices.
+- Stage 2 has no `enum`/`match`/`case` keywords and refuses all three
+  **by name** (`tests/selfhost_cli.rs`). A program without enums emits
+  byte-identical C.
+
+## `Any`: a runtime-tagged box (unreleased)
+
+`Any` is a heap handle holding ONE scalar — `int`, `float`, `bool` or
+`string` — with a runtime tag saying which.
+
+```Aoxn
+a: Any = any_wrap(42)        # or any_wrap(3.5) / any_wrap(True) / any_wrap("hi")
+print(any_tag(a))            # "int" | "float" | "bool" | "string"
+print(any_int(a))            # unboxes; a wrong tag raises (catchable)
+```
+
+- `any_wrap(x) -> Any` accepts an `int` / `float` / `bool` / `string`.
+- `any_tag(a) -> string` answers the tag NAME; `any_int` / `any_float` /
+  `any_bool` / `any_str` unbox, and reading the wrong tag raises through
+  the ordinary error machinery (catchable with `try`/`except`).
+- Array/dict/struct values are NOT `Any`: the box carries a scalar only.
+  Pass an `Any` around in an array (`[Any; N]`), a dict (`dict[Any]`), or a
+  struct field; it is a handle like every other heap value.
+- Representation: `struct ax_any*` (tag + union payload); the helpers are
+  emitted only when an `Any` appears, so a program without `Any` emits
+  byte-identical C. Stage 2 refuses the `Any` type **by name**.
+
+## Sets (unreleased)
+
+`set[T]` is an insertion-ordered set of values of one **comparable** type:
+`int`, `float`, `bool` or `string`. It is a heap handle, like `dict[V]`.
+
+```Aoxn
+s: set[int] = {}             # the empty set needs the annotation
+a = {10, 20, 30}             # a set literal: braces with NO colon
+print(set_add(s, 3))         # True when inserted, False when already present
+print(3 in s, 2 in s)        # membership; `not in` works too
+print(len(s))                # element count
+for x in s:                  # walks ELEMENTS, in insertion order
+    print(x)
+print(set_del(s, 3))         # remove; False when it was absent
+b = {20, 30, 40}
+u = set_union(a, b)          # new set {10, 20, 30, 40}
+i = set_intersect(a, b)      # new set {20, 30}
+d = set_diff(a, b)           # new set {10}; all three keep insertion order
+```
+
+- `{a, b}` and `{a}` are set literals; a dict entry always carries `:`, so the
+  two forms cannot be confused. `{}` alone is the empty dict literal, so an
+  empty set is written with its annotation (`s: set[int] = {}`).
+- The element type must be one of `int`, `float`, `bool`, `string`; the
+  checker rejects any other (`a set element must be int, float, bool or
+  string`).
+- Builtins: `set_add(s, x) -> bool`, `set_has(s, x) -> bool`,
+  `set_del(s, x) -> bool`, `len(s)` / `set_len(s) -> int`, `set_clear(s)`,
+  `set_union(a, b)`, `set_intersect(a, b)`, `set_diff(a, b)`. A set is not
+  indexable and nothing is assignable into one.
+- Like the dict it is a **heap handle** (`struct ax_set_T*`): copying the
+  handle shares the set. Lookup is O(1) average through a per-type
+  open-addressing index; insertion order is the iteration order.
+- Every runtime helper (`ax_set_*`) is emitted only when a set appears, so a
+  program without one emits byte-identical C. The self-hosted compiler
+  refuses `set[` and set literals **by name**.
+
 ## Tuples (unreleased)
 
 Tuples exist to return several values from one function. They are fixed-size,
@@ -1177,6 +1348,160 @@ def main() -> int:
   their own message instead. `tests/selfhost_cli.rs` pins the refusal in both
   stages, and a program that merely uses the word as a name compiles to the
   same C in both compilers.
+
+## Methods (unreleased)
+
+A **method** is an ordinary top-level function whose name is `Type.name`
+(dotted): the first parameter is the receiver `self`, and a call
+`p.name(args)` on a value whose type is `Type` resolves to it. There is no
+class, no inheritance and no dynamic dispatch — C4's struct-method half, the
+shape the toolkit already used by hand (`TableModel` + get/set functions).
+
+```Aoxn
+struct Point:
+    x: int
+    y: int
+
+def Point.norm2(self: Point) -> int:
+    return self.x * self.x + self.y * self.y
+
+def Point.scaled(self: Point, k: int) -> Point:
+    return Point(x=self.x * k, y=self.y * k)
+
+def main() -> int:
+    p = Point(x=3, y=4)
+    print(p.norm2())          # 25
+    q = p.scaled(2)           # 6 8
+    return 0
+```
+
+- **The receiver is an ordinary value parameter** (value semantics stay the
+  default): a method that must change the caller's object returns the new
+  value, or the struct holds a heap handle (`dict[V]`, `set[T]`, `TVec`) whose
+  mutators the caller sees. A `self: ref Point` method is refused by name: the
+  `ref` spelling belongs at the call, and `p.m()` has nowhere to say it —
+  call such a function by name (`Point.add(ref p)`).
+- **The receiver may be any expression** (`p.scaled(10).norm2()`); the
+  checker resolves the method from the expression's static type. A method
+  must be unique per `(Type, name)`; a struct type is the only namespace.
+- **No generic methods**: a generic method's monomorphized instance name
+  would have to carry the receiver type too. Declare a free generic function
+  (`def scale[T](p: T, k: int) -> T`) instead; a call to a generic method
+  name is a named error.
+- **`for` / `if` / `with` and every other statement are unaffected**: a
+  method call is an expression, and `m.f(args)` on a module is still the
+  module-qualified call (the resolver tells them apart: a receiver that is a
+  local or an expression is a method; a bare module name is a namespace).
+- Lowering: the checker records the resolved flat name `<Type>.<name>` on the
+  call node (the same address-keyed `call_map` generic instances use); codegen
+  emits an ordinary call with the receiver as argument 0 (coerced, `ref`
+  eligible, omitted trailing defaults filled). No new runtime, no helper, and a
+  program without methods emits byte-identical C.
+- The selfhost parser refuses `def Type.name` and `p.name(...)` **by name**
+  (stage 2 has no method layer; `tests/selfhost_cli.rs` pins both refusals and
+  that Rust accepts the same source).
+
+## Operator overloading (unreleased)
+
+A struct type opts an operator in by declaring the protocol method
+`def T.op_<name>(self: T, other: <right operand type>) -> R` (unary ones take
+only `self`). The LEFT operand's struct type picks the method; builtin types
+never overload, and an implicit conversion is still a type error.
+
+```Aoxn
+struct Vec2:
+    x: int
+    y: int
+
+def Vec2.op_add(self: Vec2, other: Vec2) -> Vec2:
+    return Vec2(x=self.x + other.x, y=self.y + other.y)
+
+def Vec2.op_eq(self: Vec2, other: Vec2) -> bool:
+    return self.x == other.x and self.y == other.y
+
+def Vec2.op_neg(self: Vec2) -> Vec2:
+    return Vec2(x=0 - self.x, y=0 - self.y)
+
+def main() -> int:
+    a = Vec2(x=1, y=2)
+    b = Vec2(x=3, y=4)
+    c = a + b                  # 4 6
+    print(a == Vec2(x=1, y=2)) # true
+    print(a == b)              # false
+    f = -a                     # (-1, -2)
+    return 0
+```
+
+- **Protocol names**: `op_add` `op_sub` `op_mul` `op_div` `op_mod` `op_pow`
+  `op_shl` `op_shr` `op_and` `op_or` `op_xor` (binary, `self` + one other) and
+  `op_eq` `op_ne` `op_lt` `op_le` `op_gt` `op_ge` (comparisons, MUST return
+  `bool`) plus the unary `op_neg` `op_invert` `op_not` (`op_not` returns
+  `bool`). `is` / `is not` / `in` / `not in` / `and` / `or` are NEVER
+  overloadable.
+- **The left operand decides**; there is no reflected method (`1 + p` is a
+  named error, not a call to `P.op_add`).
+- **The trigger is strict**: only a `Type::Struct` receiver whose type
+  declares the method. An `int + float` stays a type error (`'+' requires
+  two int or two float operands`), because builtin types have no methods and
+  the language refuses implicit conversion — the "weakens verifiability"
+  concern is answered by the strict trigger, not by loosening the rule.
+- **Arity and return are checked**: a binary protocol method takes exactly two
+  parameters with `self: T` first; an ordering protocol must return `bool`
+  (a struct result would be usable as a condition only by accident).
+- The checker records the protocol method's flat name on the operator node;
+  codegen emits a plain call (`emit_binary` / the unary arm consult the same
+  `call_map`). `compute_fn_raises` records a `#op_<name>` wildcard for every
+  overloaded operator so a raising implementation still propagates; a program
+  that uses no overload emits byte-identical C.
+- Stage 2 refuses operator methods by name (they are dotted `def` methods,
+  same refusal as Methods).
+
+## `with` statements (unreleased)
+
+`with <resource> as <name>: <body>` acquires a resource, binds it to a fresh
+local `name`, and calls `def Type.close(self: Type)` when the block is left —
+deterministically, on every exit path. This is C6's answer to "no RAII": the
+release is emitted by the compiler, so it cannot be forgotten and it also
+runs while an exception unwinds.
+
+```Aoxn
+struct Res:
+    id: int
+
+def Res.close(self: Res):
+    print("close", self.id)
+
+def main() -> int:
+    with Res(id=1) as a:
+        with Res(id=2) as b:
+            print("nested", a.id, b.id)
+    return 0
+# nested 1 2 / close 2 / close 1
+```
+
+- **The resource must be a struct type with a `close` method** taking it by
+  value (`def T.close(self: T)`). A file/socket can be a struct wrapping its
+  handle; the method is the release. A `close` that takes its receiver by
+  `ref` is refused by name (the call site has no `ref` word).
+- **`name` must be a fresh local** (the body must be able to name the
+  resource); it is an ordinary local of the function (a struct **value**, or a
+  heap handle whose close frees the block). Re-assigning `name` in the body
+  does not change what gets closed: the emitter captures the acquired value in
+  a hidden slot at entry and releases THAT.
+- **Released on every exit path, innermost first**: normal completion,
+  `return` (the result expression is evaluated first), `raise` and the pending
+  error propagation checks, `break` and `continue` out of an enclosing loop,
+  and a raise in the resource expression itself (the body and release do not
+  run — the resource was never acquired). A `try`/`except` whose `with` raises
+  releases the `with` before the handler runs.
+- Lowering: the checker resolves the release method (`<Type>.close`) and
+  validates the resource type; codegen emits the acquire into a hidden slot
+  plus the release call at each exit site. A `with` body that always leaves
+  contributes that verdict to the enclosing function's all-paths-return /
+  unreachable-statement checks. No runtime helper; a program without `with`
+  emits byte-identical C.
+- Stage 2 has no `with` keyword (its lexer keeps `with` an identifier) and
+  refuses a statement that begins with `with` **by name** (`tests/selfhost_cli.rs`).
 
 ## Platform query
 

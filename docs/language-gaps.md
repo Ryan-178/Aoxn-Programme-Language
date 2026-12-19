@@ -20,23 +20,23 @@
 | **A2** ~~没有 `sizeof`、不能取结构体地址~~ —— **unreleased 已落地**（`sizeof(T)` + `addr_of(x)` + `stdlib/tvec` 的 `TVec`） | 容器只能装 8 字节槽 | 所有非槽位类型的容器（结构体 / 元组 / 嵌套列表） |
 | **A3** 没有 GC，拼接与 dict 泄漏 | 只增不减 | 长驻进程（web 框架） |
 | **A4** 没有反射 | 无法在运行期问「这是什么」 | pickle、ORM、fixture 注入 |
-| **B1** 没有 `enum` / 可标记联合 / `Any` | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
+| **B1** ~~没有 `enum` / 可标记联合 / `Any`~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
 | **B2** ~~`dict[V]` 单值类型 + **O(n) 查找**~~ —— **unreleased 已落地**（每类型开放寻址索引；单值类型不变） | 「一个设置表，不是一个数据库」 | 大规模映射（会话、路由表、词表） |
-| **B3** 没有元组 / 多返回值 | `def f() -> int` 只能返回一个 | 大量自然的 API 形态 |
+| **B3** ~~没有元组 / 多返回值~~ —— **unreleased 已落地**（Rust 编译器；`(A, B)` 类型、`a, b = f()` 解构） | `def f() -> int` 只能返回一个 | 大量自然的 API 形态 |
 | **B4** 没有命名空间，`import` 全部合并 | 重名是**硬错误** | 46 个模块的规模化（**v0.43.0 已解决**） |
-| **B5** 泛型只按 (类型, 长度) 单态化，无约束 | 长度是类型的一部分 | 通用容器、numpy 分发 |
-| **C1** extern 拒绝 fn-ptr 参数 | **但有逃生口**（见 §3） | ~~线程~~ ——实际不挡 |
+| **B5** ~~泛型只按 (类型, 长度) 单态化，无约束~~ —— **unreleased 已落地**（多长度参数 `[T; N]`/`[T; M]` + `where T: Ord` 约束） | 长度是类型的一部分 | 通用容器、numpy 分发 |
+| **C1** ~~extern 拒绝 fn-ptr 参数~~ —— **unreleased 已闭合**（`fn(...) -> ...` 参数就是真正的 C 函数指针） | ~~但有逃生口（见 §3）~~ | ~~线程~~ ——实际不挡；`qsort` 等回调 C API 直接可调 |
 | **C2** 没有闭包 / lambda | 函数指针只指顶层函数 | 回调生态、装饰器 |
 | **C3** 没有 `yield` / 生成器 | | itertools 惰性、游标 |
-| **C4** 没有类 / 方法 / 接口 | | unittest fixture、ORM 实体、多态 |
-| **C5** 没有运算符重载 | | `a + b` 的形状语法、BigInt |
-| **C6** 没有 `with` | | 确定性资源释放 |
+| **C4** ~~没有类 / 方法 / 接口~~ —— **unreleased 落地了方法（struct 方法）**；trait/接口未做（Rust 编译器专有） | | unittest fixture、ORM 实体、多态 |
+| **C5** ~~没有运算符重载~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | | `a + b` 的形状语法、BigInt |
+| **C6** ~~没有 `with`~~ —— **unreleased 已落地**（`with <res> as <name>:` + `def T.close(self: T)`，每条出口都 release） | | 确定性资源释放 |
 | **D1** ~~argv 缺失~~ **v0.42.0 已闭合** | `argc()` / `arg(i)`，`main` 签名校验 | sys、argparse、CLI（pytest 还差一个运行器，见 stdlib-todo §0.7） |
-| **D2** 没有线程/同步原语 | 见 §3，线程本身可行 | 线程池、锁、条件变量 |
-| **D3** 浮点与整数除零都是 UB，无检查 | 原生崩溃 | 所有数值库 |
-| **D4** 没有 `inf`/`nan` 字面量，位运算 int-only | 戳不进 float 的 IEEE 位 | 所有数值库 |
+| **D2** ~~没有线程/同步原语~~ —— **unreleased 已闭合**（`stdlib/threading` + `stdlib/futures`：`thread_spawn/join`、mutex、`fut_parallel`） | 见 §3，线程本身可行 | 线程池、锁、条件变量 |
+| **D3** ~~浮点与整数除零都是 UB，无检查~~ —— **unreleased 已闭合**（`ax_idiv`/`ax_imod` 除零 raise、`ax_fdiv` IEEE、`-fwrapv` 溢出回绕） | ~~原生崩溃~~ | 所有数值库 |
+| **D4** ~~没有 `inf`/`nan` 字面量，位运算 int-only~~ —— **unreleased 已闭合**（`inf`/`nan` 字面量 + `to_bits`/`from_bits` IEEE 位重解释） | 戳不进 float 的 IEEE 位 | 所有数值库 |
 | **D5** ~~float 只能 `%f` 6 位小数~~ **unreleased 已闭合** | f-string 格式说明符 `{x:.2f}` / `{x:g}` / `{n:08x}` / `{n:b}`，selfhost 同步 | 科学计数法、刻度标签已可用 |
-| **E1–E8** 语法糖 | 见 §5 | 零散但面广 |
+| **E1–E8** 语法糖 | 见 §5（E1–E7 均已落地，E8 索引无边界检查按设计保留） | 零散但面广 |
 
 ---
 
@@ -280,10 +280,37 @@ pytest 的 fixture 按参数名注入、任何「把对象转成 JSON」或
 
 ## B. 类型系统
 
-### B1 没有 `enum`、没有可运行时标记的联合、没有 `Any`
+### B1 没有 `enum`、没有可运行时标记的联合、没有 `Any` —— **unreleased 已落地（`enum` + `match` + `Any`）**
 
-**缺什么**　v0.40.0 的唯一联合形式是 `T | None`（`docs/spec.md:36`），
-且 `dict[V]` 的**值类型只有一个**（`docs/spec.md:637`）。
+**unreleased 的实现**　三件事都已落地（Rust 编译器）：
+
+- **`enum` 可标记联合**。`enum Shape:` 下每个缩进行是一个 VARIANT
+  （`Circle(r: float)` / `Rect(w: float, h: float)` / 无字段的 `Point`）。
+  值用**堆句柄** `struct ax_enum_<Name>*`（首字是声明序的 tag，后接各变体的
+  union）表示，因此**可以递归**（`enum Tree: Leaf(v: int), Node(l: Tree,
+  r: Tree)`）而不需要无限大小。构造是 `Shape.Circle(1.5)`（位置参数，按字段
+  声明序）；零字段变体是 `Shape.Point()`。变体字段的**名字**只出现在诊断，
+  构造与解构都是位置式的。
+- **`match <scrutinee>:`**，`case Variant(a, b):` 臂。scrutinee 必须是 enum；
+  臂可写裸名（`Circle`）或带类型前缀（`Shape.Circle`），绑定数必须正好等于
+  变体字段数，绑定的名字都是新局部名。**穷尽性检查**：每个变体必须被某个臂
+  覆盖（没有 default 臂、没有 fallthrough），漏掉就报 `type` 错误并点名缺失
+  的变体；同一变体不能匹配两次。全退出（return/raise）的 `match` 计入所在
+  函数的全路径返回。`enum` 值不支持索引、字段访问、`==`、`print`——只能用
+  `match` 看。
+- **`Any` 运行时标记的标量盒**。`any_wrap(x)` 打包 `int`/`float`/`bool`/
+  `string` 之一为 `struct ax_any*`（tag + union）；`any_tag(a)` 返回类型名
+  字符串（`"int"` 等），`any_int`/`any_float`/`any_bool`/`any_str` 拆箱，
+  标签不匹配时通过普通错误槽 raise（可 `try/except` 捕获）。`Any` 是句柄，
+  可以放进数组 `[Any; N]`、字典 `dict[Any]`、结构体字段。数组/字典/结构体
+  值本身不能装进 `Any`（只装标量）。
+- **自举边界**：stage-2 的词法器没有 `enum`/`match`/`case` 关键字（它们作为
+  标识符保留给旧程序），解析器在出现这三个词时**按名拒绝**；`Any` 同样按名
+  拒绝（`selfhost/parser.ax`，`tests/selfhost_cli.rs` 钉住三处拒绝且 Rust 接受
+  同一源码）。不用这些的程序 C 逐字节不变。
+
+**原缺口记录（历史）**　v0.40.0 的唯一联合形式是 `T | None`，且 `dict[V]` 的
+**值类型只有一个**。
 
 **挡住了什么**　**异构记录在语言层面无法表达**：
 
@@ -294,14 +321,15 @@ pytest 的 fixture 按参数名注入、任何「把对象转成 JSON」或
 
 **现成的正确范式就在仓库里**：`stdlib/json.ax` 用一个
 **带 tag 的 slab**（kind / i64 / f64 / ptrA / ptrB）表达「JSON 值可以是
-任意类型」。它绕开了这个问题，代价是访问要走 accessor、类型检查从静态
-掉到运行期。**要动态值的库都该抄这个设计**——包括 pandas 的降级版。
+任意类型」。落地后的 `Any` 正是这个 slab 的语言级形态（单标量 + tag），而
+`enum` 是静态、可穷尽检查的带 tag 联合。
 
 **要动哪里**　`src/ast.rs`（新的类型节点）、`src/typecheck.rs`（tag 分支
 收窄，与 `is None` 收窄同机制）、`src/codegen_c.rs`（tag 发射）、
-自举镜像三件套、`docs/spec.md`。
-
-**代价　大**　但它是 pandas 与 ORM 的**唯一出路**。
+自举镜像三件套、`docs/spec.md`。—— 实际改动：`EnumDecl`/`EnumVariant`/
+`Stmt::Match`/`Type::Any` 加进 AST，enum 表在 checker 和 emitter 各一份，
+`match` 的穷尽性在检查器里；**没有**做「tag 分支收窄」——`enum` 的检查走
+穷尽 match 而不是 `is Variant` 窄化。自举镜像没有做（按名拒绝）。
 
 ### B2 `dict[V]` 是单值类型，且查找是**线性扫描** —— **unreleased 已落地（哈希索引）**
 
@@ -400,11 +428,33 @@ stdlib 每加一个模块都在给未来的自己挖坑**。
 stage-2 自举编译器只有语法镜像、没有绑定层——选择性导入在 stage-2 **报错**
 而不是静默合并，见 `selfhost/parser.ax` 的注释。
 
-### B5 泛型只按 (类型, 长度) 单态化，且无约束
+### B5 泛型只按 (类型, 长度) 单态化，且无约束 —— **unreleased 已落地多长度参数 + `where` 约束**
 
-**缺什么**　`docs/spec.md:158`：「**At most one length parameter per
-function**」。长度是**类型的一部分**（`[T; N]`），泛型按 (类型, 长度)
-各编一份（`docs/spec.md:161`）。
+**unreleased 的实现**　两件事都已落地（Rust 编译器）：
+
+- **多个数组长度参数**。`def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int`
+  里 `[T; N]` 与 `[T; M]` 各自推自己的长度，互不要求相等（`[1, 2]` 和
+  `[3, 4, 5]` 可以在同一次调用里出现）。实现方式是 `Type::Array.len` 沿用
+  哨兵值但带索引：第 i 个长度参数是 `GENERIC_LEN - i`（第 0 个仍是
+  `GENERIC_LEN`，所以所有单长度泛型的哨兵、实例名与发射的 C 都逐字节不变）；
+  `FnDecl.len_params: Vec<String>`、`unify`/`subst_type`/`subst_expr`/`mangle`
+  都按这个索引各自保存与替换（`len_subst: HashMap<usize, usize>`），上限
+  `MAX_LEN_PARAMS = 16`。`_` 下不要把它和 `len_param: Option<String>` 搞混——
+  后者已删。
+- **`where` 约束**。`def comb[T](a: T, b: T) -> int where T: Ord, T: Print`
+  要求在**每次实例化**时具体类型满足能力：`Eq`（int/float/bool/string 或声明
+  了 `op_eq` 的 struct）、`Ord`（int/float/string 或 `op_lt`）、`Add` `Sub`
+  `Mul` `Div` `Neg`（int/float 或对应 `op_*` 协议方法）、`Mod`（int 或
+  `op_mod`）、`Print`（int/float/bool/string）。不满足是 `type` 错误并点名
+  约束、参数与类型。约束是**调用方承诺**，不改变 body 内的运算符解析；body
+  仍由自己的检查逐实例验证。
+- **自举边界**：stage-2 解析器按名拒绝「第二个不同的数组长度参数」与
+  `where` 约束（`selfhost/parser.ax`，`tests/selfhost_cli.rs` 钉住拒绝且
+  Rust 接受同一源码）。
+
+**原缺口记录（历史）**　`docs/spec.md:158` 的「At most one length parameter
+per function」；长度是类型的一部分、泛型按 (类型, 长度) 各编一份；长度参数
+只能出现在 header 里。挡住的东西与代价原文如下。
 
 **挡住了什么**
 
@@ -416,7 +466,11 @@ function**」。长度是**类型的一部分**（`[T; N]`），泛型按 (类�
   结果取决于实例化**。numpy 的 dtype 分发要落地，只能按 dtype 各一个类型
   （`f64arr` / `i64arr`），靠单态化让同一份算法为每种类型各编一遍。
 
-**代价　大**（约束泛型要重写实例化算法和所有调用点的推断）。
+**代价　大**（约束泛型要重写实例化算法和所有调用点的推断）。—— 落地后的
+实际改动在 `src/ast.rs`（`len_params`、`constraints`、`generic_len` 哨兵）、
+`src/parser.rs`、`src/typecheck.rs`（`unify`/`subst_*`/`mangle`/
+`check_constraint`）、`src/testcmd.rs`、`src/resolve.rs` 等；没有改 call site
+的推断算法，但约束检查确实接在了实例化处。
 
 ---
 
@@ -458,46 +512,58 @@ codegen 的环境布局、自举镜像。闭包会引入**共享可变状态**�
 
 **代价　大**（需要改调用约定、栈帧结构、codegen 全面）。
 
-### C4 没有类 / 方法 / 接口（trait）
+### C4 没有类 / 方法 / 接口（trait）—— **unreleased 已落地方法（struct 方法）**
 
-**缺什么**　只有 `struct`（纯数据，字段只能按值读写）和自由函数。
+**unreleased 的实现**　`def Type.name(self: Type, ...)` 是顶层函数，名字带
+到点号（`Point.norm`）；`p.norm(args)` 按 receiver 的静态类型解析到该函数，
+receiver 作为第 0 个参数照常传值（值语义不变；要改调用方对象就返回新值或
+用堆句柄）。没有类、没有继承、没有动态分派；generic method 点名拒绝（发射
+独立泛型函数）。同名方法按类型唯一。`resolve` 把「receiver 是纯模块路径」
+的 `m.f(...)` 仍还原成模块限定调用。下层冗余：checker 把 `<Type>.<name>` 写
+进 call_map，codegen 发射普通调用，无运行时；不用方法的程序 C 逐字节不变。
+stage-2 按名拒绝 `def Type.name` 和 `p.m(...)`（`tests/selfhost_cli.rs`）。
 
-**挡住了什么**
+**仍然没有的**（不属于已实现的方法）　`trait` / 接口（同一族类型各自实现
+一个行为的静态多态）、继承、默认方法。现在只用「指针 struct + 函数指针」
+手工搭。
 
-- `unittest` 的 fixture 组织、pytest 的 fixture 参数注入
-- ORM 实体与多态
-- 任何「同一族类型各自实现一个行为」
+**原缺口记录（历史）**　只有 `struct` 和自由函数；`TableModel`/`TreeModel`
+是指针 struct + get/set 函数的对冲形状。
 
-**现有的对冲**　**指针 struct + get/set 函数**：`TableModel`/`TreeModel`
-就是这个形状（AGENTS.md 的「Model/view without interfaces」）。
-可行但笨：没有方法分派、没有继承、每个「虚调用」是一根函数指针。
+### C5 没有运算符重载 —— **unreleased 已落地（协议方法 `op_*`）**
 
-**代价　大**（类型系统要加方法解析和 trait 求解）。
+**unreleased 的实现**　结构体类型声明协议方法 `def T.op_<name>(self: T,
+other: ...) -> R` 后，该类型的左操作数上的运算符就调用它：
+二元 `op_add op_sub op_mul op_div op_mod op_pow op_shl op_shr op_and op_or
+op_xor`（取 `self` + 另一个操作数）；比较 `op_eq op_ne op_lt op_le op_gt
+op_ge`（必须返回 `bool`）；一元 `op_neg op_invert op_not`（`op_not` 必须
+返回 `bool`）。**只有 STRUCT 左操作数触发**（无反射方法：`1 + p` 仍是报
+错）；内建类型永不重载（`1 + 2.0` 仍是类型错误）。`is/is not/in/not in/
+and/or` 永不可重载。checker 把协议方法平坦名写进运算符节点的 call_map，
+codegen 发射普通调用；`compute_fn_raises` 为每个被重载的运算符记一个
+`#op_<name>` 通配，实现里 raise 仍能展开；不用重载的程序 C 逐字节不变。
+stage-2 按名拒绝（方法声明本身就是点号 `def`）。
 
-### C5 没有运算符重载
+**原缺口记录（历史）**　`+` 等按语法固定语义；曾担心削弱可验证性——用
+「触发条件严格」而非「放松规则」回应：只有显式声明了协议方法的 struct 才
+触发。
 
-**缺什么**　`+` 等按**语法**固定语义，不查用户函数。
+### C6 没有 `with` / 确定性析构 —— **unreleased 已落地（`with` 语句）**
 
-**挡住了什么**
+**unreleased 的实现**　`with <resource> as <name>: <body>`：资源必须是带
+`def T.close(self: T)` 的结构体类型，`name` 是新局部名（资源的值）。清理
+在每一条出口发射、由内到外：正常走完、`return`（先求结果、存临时、再清理、
+再返回）、`raise` 与 pending 错误传播检查、跳出循环的 `break`/`continue`；
+资源表达式自己 raise 时（未获得资源）只传播、不跑 body 也不 release；`with`
+在 `try` 内 raise 时先 release 再进 handler。`name` 在 body 里被重新赋值也
+不影响 release——发射器在进入时把获得的资源存进隐藏槽、关闭的是那个槽。
+checker 解析并验证 `close`；`with` body 的全路径退出判定参与外周函数的
+all-paths-return / unreachable 检查。无运行时助手；不用 `with` 的程序 C 逐
+字节不变。stage-2 词法器没有 `with` 关键字，遇到以 `with` 开头的语句按名
+拒绝（`tests/selfhost_cli.rs`）。
 
-- numpy 的 `a + b`（只能写成 `add(a, b)`，可读性损失）
-- BigInt / 任意精度数
-- 矩阵运算的直觉写法
-
-**要动哪里**　typechecker 里每个运算符节点要接入函数查找；
-codegen 侧把 `a + b` 改写成 `op_add(a, b)`。
-
-**代价　中**　—— 出奇地便宜，但会**削弱「严格、无隐式转换」的可验证性**
-（一个 `+` 可能意味着完全不同的东西）。要仔细限制触发条件。
-
-### C6 没有 `with` / 确定性析构
-
-**缺什么**　roadmap 第 9 条。**没有 RAII。**
-
-**挡住了什么**　文件、socket、锁的确定性释放。**而且 v0.40.0 引入了
-`raise` 之后这个需求变强了**——异常展开时资源不释放是真实泄漏路径。
-
-**代价　中**　—— 主要是 codegen 里的展开期清理表，以及 selfhost 镜像。
+**原缺口记录（历史）**　roadmap 第 9 条，没有 RAII——加了 `raise` 之后异常
+展开期的资源释放是真实泄漏路径；解法是编译器发射清理表。
 
 ---
 
@@ -532,17 +598,39 @@ def main():
 **解锁**　`sys.argv`（§2 #24）、`argparse`（#25）、CLI 工具。`pytest`
 的用例发现还需要一个语言内测试运行器（见下文新增的 G 节）。
 
-### D2 没有线程与同步原语
+### D2 没有线程与同步原语 —— **unreleased 已闭合（`stdlib/threading` + `stdlib/futures`）**
 
-**缺什么**　语言层没有 thread / mutex / condition / atomic。
-**但这一点被普遍误解了**——见 §3。
+**unreleased 的实现**　语言层本身（线程、mutex、原子）不新增关键字或类型构造
+以外的东西；线程能力以标准库形式落地：`stdlib/threading.ax` 提供
+`thread_spawn(f: fn(int) -> int, arg)` / `thread_join`（结果经写回，`Thread.result`）、
+`mutex_new/lock/unlock/free`、`thread_sleep_ms`；`stdlib/futures.ax` 提供
+`fut_submit/fut_wait/fut_result` 与 `fut_parallel(f, args: Vec) -> FutResults`
+（最多 `FUT_MAX_THREADS()` 个工作线程，溢出内联执行）。跨平台：Windows 走
+`CreateThread` 系列，Linux 走 `pthread` 系列（extern 声明在各自分支）。测试：
+`tests/threading.rs`（`threading_and_futures`，spawn/join 返回值、互斥、并行结果）。
 
-**代价**：需要 Win32 extern（`CreateThread`、`CreateMutex`、
-`WaitForSingleObject`、`SRWLock`、`Interlocked*`）。
+**原缺口记录（历史）**　语言层没有 thread / mutex / condition / atomic；
+需要 Win32 extern（`CreateThread`、`CreateMutex`、`WaitForSingleObject`、
+`SRWLock`、`Interlocked*`）。
 
-### D3 除零与溢出都是未定义行为，没有运行时检查
+### D3 除零与溢出都是未定义行为 —— **unreleased 已闭合（除零检查 + `-fwrapv`）**
 
-**缺什么**　`docs/spec.md:43`：「Integer division by zero is undefined
+**unreleased 的实现**　整数 `/` 与 `%` 发射为检查过的助手 `ax_idiv` / `ax_imod`：
+除数为 0 时置错误槽（`ax_err_msg = "division by zero"` / `"modulo by zero"`、
+`ax_err_pending = 1`，返回 0），所以能被 `try`/`except` 捕获，未捕获则走普通的
+未捕获异常报告 + exit 1（不再硬件崩溃）；`MIN / -1` 回绕为 `MIN`、`MIN % -1` 为 0。
+浮点 `/` 发射为 `ax_fdiv`：除数为 0 时给出 IEEE-754 结果（符号取两操作数符号位、
+`0.0/0.0` 为 NaN），NaN 透传。三个助手都只在程序里出现除法时才发射，所以**不用
+除法的程序 C 逐字节不变**。有符号溢出用 clang `-fwrapv` 定义为二补码回绕（Rust
+侧 `generate_to_object` 与 selfhost `gen_emit_object` 都传该旗标）。自举侧
+`selfhost/codegen.ax` 同步（`used_div`/`used_fdiv` 旗标、同样的助手文本、
+`scan_raise_expr`/`expr_may_raise` 把 `OP_DIV`/`OP_MOD` 记为可抛），
+`tests/c_emitter_parity.rs` 覆盖含除法的 `stdlib_use` 时仍然逐字节一致。
+测试：`tests/pipeline.rs` 的 `division_by_zero_raises_and_float_division_is_ieee`、
+`uncaught_division_by_zero_is_a_clean_exit_one`、`signed_overflow_wraps_deterministically`、
+`division_helpers_are_emitted_only_when_used`。
+
+**原缺口记录（历史）**　`docs/spec.md:43`：「Integer division by zero is undefined
 (native crash, **no runtime check** — speed first, matching C/C++)」，
 有符号溢出同理。浮点侧：`src/codegen_c.rs:2153` 把 `Div` 原样发射成
 `"/"`，而 C 里 `0.0/0.0` 是**未定义行为**（不是保证给 NaN）。
@@ -551,19 +639,37 @@ def main():
 归一化、插值、积分、坐标轴缩放都要考虑除零。数组索引也是无检查的
 （`docs/spec.md:60`），所以数值代码还要自己防越界。
 
-**当前库层状态**：[`stdlib/math.ax`](../stdlib/math.ax) 已提供 `fdiv`、
+**当前库层状态**：[`stdlib/math.ax`](../stdlib/math.ax) 仍提供 `fdiv`、
 `NaN`/`Inf`/`NInf` 和 `is_nan`/`is_inf`/`is_fin`（测试见
-[`tests/math.rs`](../tests/math.rs)）。数值库应复用这些 helper；这项库层
-前置已完成，但原生 `/` 的除零契约没有改变，不表示语言新增了运行时检查。
+[`tests/math.rs`](../tests/math.rs)）；库层 helper 保留，但原生 `/` 的除零契约
+现在也是定义好的。数组索引的无检查状态不在本项内（见 E8）。
 
-### D4 没有 `inf` / `nan` 字面量
+### D4 没有 `inf` / `nan` 字面量 —— **unreleased 已闭合（字面量 + `to_bits`/`from_bits`）**
 
-**缺什么**　`src/lexer.rs:403` 的 `scan_number` 只接受 `数字 [. 数字]`。
+**unreleased 的实现**　`src/lexer.rs` 的 `scan_word` 把两个小写词 `inf` / `nan`
+直接词法成浮点字面量（`Tok::Float(f64::INFINITY)` / `f64::NAN`）；`-inf` 是
+一元负号作用于 `inf`。大写 `Inf` / `NaN` 仍是普通标识符（`stdlib/math.ax` 用
+它们命名函数），仓库里没有程序把 `inf`/`nan` 当变量名。发射走无头文件的
+clang 内建：`(__builtin_inf())` / `(__builtin_nan(""))`，`-inf` 即
+`-(__builtin_inf())`。**位重解释**由两个新内建给出：
+`to_bits(x: float) -> int`（IEEE-754 64 位字，`to_bits(1.0)` =
+`4607182418800017408`）与 `from_bits(bits: int) -> float`，发射为 union
+pun 助手 `ax_f2bits` / `ax_bits2f`（C99 6.5.2.3p3，无 UB、无头文件），
+NaN/payload 与 `-0.0` 的位都原样往返。配合 `stdlib/math.ax` 已有的
+`fdiv`/`NaN`/`Inf`/`is_nan`/`is_inf`，数值库现在能自己构造和检查任何 IEEE
+值，不再需要 `extern def`。**自举边界**：stage-2 词法器不认这两个字面量，
+`selfhost/parser.ax` 的 `parse_primary` 对 `inf`/`nan` 标识**点名拒绝**
+（`NONFINITE_UNSUPPORTED`），所以不会出现 stage-2 把 `inf` 当变量名接受、
+stage-1 当字面量拒绝的分歧。测试：`tests/pipeline.rs` 的
+`inf_nan_literals_and_float_bit_puns`、`bit_pun_builtins_check_their_argument_type`，
+`tests/math.rs` 的 `inf-nan-literals`，`tests/selfhost_cli.rs` 的两个拒绝用例。
+
+**原缺口记录（历史）**　`src/lexer.rs:403` 的 `scan_number` 只接受 `数字 [. 数字]`。
 `src/codegen_c.rs:537` 那个 `s.contains("inf")` 是 Rust 侧**打印** f64
 常量时的分支，**不是词法支持**。又因为 v0.38.0 的 `& | ^ ~ << >>`
 与 `%` 一样**是 int-only**，也**戳不进 float 的 IEEE 位**。
 
-**绕法（都实测可写）**
+**绕法（历史，仍可用）**
 
 | 目标 | 写法 |
 |---|---|
@@ -571,10 +677,7 @@ def main():
 | `-inf` | `log(0.0)` |
 | `+inf` | `-log(0.0)` |
 
-**要动哪里**　`src/lexer.rs` 加两个字面量 + `src/parser.rs` 的 primary；
-`selfhost/lexer.ax` 镜像。**也可以不加**，用上面的绕法。
-
-**代价　小**（加）或**零**（用绕法）。
+**代价　小**（已付出：lexer 2 行 + 发射 2 个内建 + selfhost 点名拒绝 + 测试）。
 
 ### D5 float 只能按 `%f` 打印 6 位小数 — **unreleased 已闭合**
 
@@ -603,8 +706,26 @@ roadmap 第 1–5 条已经列了，这里补上它们各自**挡了什么**：
 | **E4** ~~没有默认参数值~~ | **v0.51.0 已落地**（由调用点物化） | — |
 | **E5** ~~没有字符串索引 / 迭代~~ | **v0.51.2 已落地**，但**没有 `char` 类型**，也没有计划有 | — |
 | **E6** ~~没有推导式（list/dict comprehension）~~ | **unreleased 已落地**（Rust 编译器；selfhost 干净拒绝 `for`） | — |
-| **E7** 没有 set 字面量 / set 类型 | 去重、集合运算 | 中 |
+| **E7** ~~没有 set 字面量 / set 类型~~ —— **unreleased 已落地**（`set[T]`、`{a, b}`、`set_add/has/del/len/clear/union/intersect/diff`；Rust 编译器；selfhost 点名拒绝） | ~~去重、集合运算~~ | ~~中~~ |
 | **E8** 数组索引无边界检查 | 与 D3 同源，安全靠纪律 | 语言层的检查会让每个循环变慢 |
+
+### E7 没有 set 字面量 / set 类型 —— **unreleased 已落地**
+
+**unreleased 的实现**　`set[T]` 是插入序的堆句柄（和 `dict[V]` 同构：元素数组 +
+开放寻址索引，FNV-1a / mix64、线性探测、装载率 ≤ 1/2），`T` 只能是
+int/float/bool/string（`resolve_set_elem`，检查器具名拒绝其它类型）。
+`{a, b}` 与 `{a}` 是集合字面量（dict 条目必须带 `:`，所以无歧义）；
+`s: set[int] = {}` 是空集合（和空 dict 一样需要注解）。`x in s` 测成员，
+`for x in s` 按插入序遍历。内建：`set_add(s, x) -> bool`（新增返回 true，
+已存在返回 false）、`set_has(s, x) -> bool`、`set_del(s, x) -> bool`、
+`len(s)`、`set_len(s)`、`set_clear(s)`、`set_union/intersect/diff(a, b)`（都
+返回新集合）。`ref` 拒绝 `set`（它本来就是共享句柄）。C 表示 `struct ax_set_<tok>*`，
+辅助函数只在程序里出现 `set` 时才发射，**不用 set 的程序 C 逐字节不变**。
+**自举边界**：`selfhost/parser.ax` 在 `parse_ty` 对 `set[` 点名拒绝，并对
+无顶层 `:` 的 `{...}`（`brace_has_top_colon`）点名拒绝集合字面量。
+测试：`tests/pipeline.rs` 的 `set_literals_membership_and_operations`、
+`set_works_in_generics_and_as_a_handle`、`set_rules_are_named_type_errors`，
+`tests/selfhost_cli.rs` 的两个拒绝用例。
 
 ### E5 的三个结论：`char` 不会有，字节就是单位
 
@@ -661,10 +782,17 @@ v0.0 就是 `strlen`，`"中"` 的 `len` 是 3。一个 `char` 类型会和这�
 
 ---
 
-## 3. 澄清：`extern` 拒绝 fn-ptr 参数 ≠ 线程做不了
+## 3. 澄清：`extern` 函数指针参数 —— **unreleased 起直接可写**
 
-`docs/spec.md:619` 和 `src/typecheck.rs:112` 都会告诉你
-「`extern def` 拒绝函数指针参数」。
+**更新（unreleased）**　`extern def f(cmp: fn(int, int) -> int) -> int` 现在是
+合法的 C 函数指针参数：C 原型用带括号的声明符拼出
+`long long (*cmp)(long long, long long)`，调用点直接传函数名（或 `to_int`
+还原的地址），所以 `qsort`、Win32 回调、libcurl 的 write callback 都不再需要
+`to_int` 中转。原来「用 `int` 传地址」的逃生口仍然有效（`CreateThread` 那样
+写也照常编译）。测试见 `tests/c_abi.rs` 的
+`extern_callback_parameters_and_qsort`。
+
+**历史记录**　此前 `extern def` 拒绝函数指针参数，
 
 **但错误信息本身就给了逃生口**——它原话是：
 
@@ -733,14 +861,16 @@ docs/spec.md  tests/pipeline.rs
 | ~~**6**~~ | ~~**E6 推导式**~~ —— **unreleased 已落地**（Rust 编译器；selfhost 干净拒绝） | ~~小~~ | 列表/字典推导式；结果类型由源决定（列表保持长度、字典保持键序） |
 | ~~**7**~~ | ~~`dict` 换哈希/排序数组（B2）~~ —— **unreleased 已落地**（每类型开放寻址索引，插入序与删除语义不变） | ~~中~~ | 会话、路由表、词表的规模；5000 键 20 万次读取约 10× |
 | — | ~~**显式引用 `ref T`（A1）**~~ —— **unreleased 已落地**（Rust 编译器；stage-2 点名拒绝） | ~~中~~ | 「同一对象多处可见」的非句柄形态；push 后递归的 `Vec` 助手；`swap` / out 参数。值语义仍是默认 |
-| **8** | **`enum` / 可标记联合**（B1） | 大 | pandas、ORM —— 唯一出路 |
-| **9** | 运算符重载（C5） | 中 | numpy 语法、BigInt（**但会削弱可验证性，谨慎**） |
-| **10** | 闭包（C2）/ 生成器（C3）/ 类（C4） | 大 | 回调生态、fixture、多态 |
+| ~~**8**~~ | ~~**`enum` / 可标记联合**（B1）~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | ~~大~~ | pandas、ORM —— 唯一出路 |
+| ~~**9**~~ | ~~运算符重载（C5）~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | ~~中~~ | numpy 语法、BigInt |
+| **10** | 闭包（C2）/ 生成器（C3）/ 类（C4）—— C4 的**方法**部分已落地（`def T.name(self: T, ...)` + `p.name(...)`）；类/继承/trait 未做 | 大 | 回调生态、fixture、多态 |
 
 **第 1–7 项都已落地**：前六项是「小到中」的功能改动且互相独立，第 7 项是
 字典查找性能；A1 的显式 `ref` 随后落地（它不在这张表里，因为本节当初的建议
-是「保持现状」——落地的是其中的显式形式，不是默认引用语义）。
-第 8–10 项每一个都是「改变语言性格」级别的设计，不该顺手做。
+是「保持现状」——落地的是其中的显式形式，不是默认引用语义）。随后 C4 的
+struct 方法、C5 的运算符重载、C6 的 `with`、B5 的多长度参数 + `where` 约束
+也都落地（见上文各节）；第 8 项（enum / 可标记联合 + `Any`）也已落地。
+剩余大项是第 10 项里的闭包 / 生成器 / 类 / trait 接口部分。
 
 ---
 

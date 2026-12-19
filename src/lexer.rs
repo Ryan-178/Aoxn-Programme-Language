@@ -37,6 +37,14 @@ pub enum Tok {
     Raise,
     Try,
     Except,
+    /// `with ... as ...:` — deterministic release (unreleased, C6)
+    With,
+    /// `enum Name:` — tagged union declaration (unreleased, B1)
+    Enum,
+    /// `match <expr>:` — exhaustive variant dispatch (unreleased, B1)
+    Match,
+    /// `case Variant(a, b):` — one arm of a `match` (unreleased, B1)
+    Case,
     TyInt,
     TyFloat,
     TyBool,
@@ -397,12 +405,26 @@ impl<'c> Lexer<'c> {
             "raise" => Tok::Raise,
             "try" => Tok::Try,
             "except" => Tok::Except,
+            // deterministic release (unreleased, language-gaps C6). A real
+            // keyword: no source in the tree uses `with` as a name.
+            "with" => Tok::With,
+            // tagged unions (unreleased, language-gaps B1). Real keywords:
+            // no source in the tree uses `enum`, `match` or `case` as a name.
+            "enum" => Tok::Enum,
+            "match" => Tok::Match,
+            "case" => Tok::Case,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,
             "true" | "True" => Tok::True,
             "false" | "False" => Tok::False,
             "none" | "None" => Tok::None,
+            // non-finite float literals (unreleased, language-gaps D4). Lowercase
+            // only: `Inf` / `NaN` are ordinary identifiers (stdlib/math.ax
+            // defines functions under exactly those spellings), and no program
+            // in the tree uses `inf` or `nan` as a name.
+            "inf" => Tok::Float(f64::INFINITY),
+            "nan" => Tok::Float(f64::NAN),
             "int" => Tok::TyInt,
             "float" => Tok::TyFloat,
             "bool" => Tok::TyBool,

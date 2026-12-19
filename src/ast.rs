@@ -15,6 +15,10 @@ pub enum Type {
     /// `dict[V]` — a string-keyed map with values of type V (v0.40.0).
     /// Mutating a copy mutates the original: the backing buffers are shared.
     Dict(Box<Type>),
+    /// `set[T]` — an insertion-ordered set of comparable values (unreleased,
+    /// language-gaps E7). Like `dict[V]` it is a heap handle: a copy shares
+    /// the table. The element type is one of int / float / bool / string.
+    Set(Box<Type>),
     Array { elem: Box<Type>, len: usize },
     Struct(String),
     /// `(T1, T2, ...)` — a tuple (unreleased). Structural: two spellings are
@@ -37,6 +41,14 @@ pub enum Type {
     /// reference itself is only visible where `ref e` is spelled. The C
     /// representation is `T*`.
     Ref(Box<Type>),
+    /// `Any` (unreleased, language-gaps B1) — a boxed runtime-tagged scalar:
+    /// int / float / bool / string. A heap handle (`struct ax_any*`), built
+    /// with `any_wrap(x)` and inspected with `any_tag(a)` / `any_int(a)` /
+    /// `any_float(a)` / `any_bool(a)` / `any_str(a)`. An `enum` declaration
+    /// is represented as `Type::Struct(name)` — the checker keeps a separate
+    /// enum table so the two share the type-name space without a new type
+    /// node.
+    Any,
 }
 
 impl std::fmt::Display for Type {
@@ -50,7 +62,17 @@ impl std::fmt::Display for Type {
             Type::None => write!(f, "None"),
             Type::Opt(inner) => write!(f, "{inner} | None"),
             Type::Dict(inner) => write!(f, "dict[{inner}]"),
-            Type::Array { elem, len } if *len == GENERIC_LEN => write!(f, "[{elem}; N]"),
+            Type::Set(inner) => write!(f, "set[{inner}]"),
+            Type::Array { elem, len } if is_generic_len(*len) => {
+                // the compiler does not know the user's spelling here; index
+                // 0 keeps the historical `N` so existing diagnostics are
+                // byte-identical
+                match generic_len_index(*len).unwrap_or(0) {
+                    0 => write!(f, "[{elem}; N]"),
+                    1 => write!(f, "[{elem}; M]"),
+                    i => write!(f, "[{elem}; N{i}]"),
+                }
+            }
             Type::Array { elem, len } => write!(f, "[{elem}; {len}]"),
             Type::Struct(name) => write!(f, "{name}"),
             Type::Tuple(elems) => {
@@ -74,6 +96,7 @@ impl std::fmt::Display for Type {
                 write!(f, ") -> {ret}")
             }
             Type::Ref(inner) => write!(f, "ref {inner}"),
+            Type::Any => write!(f, "Any"),
         }
     }
 }
@@ -85,7 +108,7 @@ impl Type {
     }
 
     pub fn is_compound(&self) -> bool {
-        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_))
+        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_) | Type::Any)
     }
 }
 
@@ -101,6 +124,8 @@ pub struct Pos {
 pub struct Program {
     pub imports: Vec<ImportDecl>,
     pub structs: Vec<StructDecl>,
+    /// `enum` declarations (unreleased, language-gaps B1): tagged unions.
+    pub enums: Vec<EnumDecl>,
     pub funcs: Vec<FnDecl>,
     /// CSS assets reached through `import`, bundled at load time and injected
     /// into `funcs` as the `styles()` accessors (see `crate::assets`).
@@ -111,6 +136,38 @@ pub struct Program {
     /// `funcs` as externs; this list is what the BUILD step hands to rustc
     /// (see `crate::rust`). Check/c/symbols never need rustc.
     pub rust_sources: Vec<std::path::PathBuf>,
+}
+
+/// `enum Shape:` — a tagged union (unreleased, language-gaps B1). Every
+/// variant has a name and zero or more fields (declared like struct fields);
+/// the value is a HEAP HANDLE whose tag says which variant it holds, so an
+/// enum may contain itself (directly or through another variant) without
+/// infinite size.
+#[derive(Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<Param>,
+    pub pos: Pos,
+}
+
+/// One arm of a `match` (unreleased, language-gaps B1): `case Variant(a, b):`
+/// destructures the scrutinee into fresh local names `a` and `b` (positional,
+/// matching the variant's fields in declaration order).
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    /// the variant this arm matches
+    pub variant: String,
+    /// the names to bind (empty when the variant has no fields)
+    pub bindings: Vec<String>,
+    pub body: Block,
+    pub pos: Pos,
 }
 
 #[derive(Debug)]
@@ -168,8 +225,37 @@ impl ImportedName {
 }
 
 /// sentinel array length inside a generic declaration: `[T; N]` parses to
-/// this; the monomorphizer substitutes the concrete length per instance.
+/// `GENERIC_LEN - idx`, where `idx` is the 0-based position of the length
+/// parameter in the function's `len_params` (so the FIRST length parameter is
+/// exactly `GENERIC_LEN`, the historical single-parameter value, and every
+/// single-length generic keeps its existing sentinel, mangled instance name
+/// and emitted C). The monomorphizer substitutes the concrete length per
+/// instance.
 pub const GENERIC_LEN: usize = usize::MAX;
+
+/// how many array length parameters one generic function may declare
+/// (unreleased, language-gaps B5). Bounded so the sentinel range below can
+/// never collide with a real array length.
+pub const MAX_LEN_PARAMS: usize = 16;
+
+/// the sentinel for the `idx`-th length parameter (`idx` < MAX_LEN_PARAMS)
+pub fn generic_len(idx: usize) -> usize {
+    GENERIC_LEN - idx
+}
+
+/// is this `Array.len` a generic length parameter sentinel?
+pub fn is_generic_len(len: usize) -> bool {
+    len > GENERIC_LEN - MAX_LEN_PARAMS
+}
+
+/// the 0-based length-parameter index a generic sentinel stands for
+pub fn generic_len_index(len: usize) -> Option<usize> {
+    if is_generic_len(len) {
+        Some(GENERIC_LEN - len)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug)]
 pub struct StructDecl {
@@ -184,8 +270,16 @@ pub struct FnDecl {
     /// type/length parameters: `def sort[T, N](arr: [T; N]) -> [T; N]`
     /// (empty for concrete functions; monomorphized at call sites)
     pub type_params: Vec<String>,
-    /// which type param is the array length (usable as an int constant), if any
-    pub len_param: Option<String>,
+    /// array length parameters, in order of first appearance in the
+    /// signature (`def zip[T, N, M](a: [T; N], b: [T; M])`). Each is usable
+    /// as a compile-time `int` constant in the body; empty for concrete
+    /// functions (unreleased, language-gaps B5: more than one is allowed).
+    pub len_params: Vec<String>,
+    /// `where T: Ord, U: Eq` (unreleased, language-gaps B5): operator
+    /// capabilities a type parameter must have. Checked against the concrete
+    /// type at every instantiation; names are `Eq` `Ord` `Add` `Sub` `Mul`
+    /// `Div` `Mod` `Neg` `Print`.
+    pub constraints: Vec<(String, String)>,
     pub params: Vec<Param>,
     pub ret: Type,
     pub body: Block,
@@ -290,6 +384,31 @@ pub enum Stmt {
     ExprStmt {
         expr: Expr,
     },
+    /// `with <expr> as <name>: ...` (unreleased, language-gaps C6) — a
+    /// contextual-resource statement with a DETERMINISTIC release. The
+    /// resource was declared by `def Type.close(self: Type)` (or
+    /// `def Type.close(self: ref Type)`), which is called when the body
+    /// completes, returns, raises, or breaks/continues out of an enclosing
+    /// loop. The release call is emitted at EVERY exit path, and a raise in
+    /// the body still propagates after the release runs. `name` is a fresh
+    /// local bound to the resource expression's value for the body.
+    With {
+        expr: Expr,
+        name: String,
+        body: Block,
+        pos: Pos,
+    },
+    /// `match <scrutinee>:` with `case Variant(binding, ...):` arms
+    /// (unreleased, language-gaps B1). The scrutinee must have an `enum`
+    /// type; each arm must name one of its variants with exactly as many
+    /// bindings as the variant has fields. Arms are checked in order; the
+    /// `match` must be EXHAUSTIVE (every variant covered) or the checker
+    /// rejects it — which is what makes the value-model total.
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+        pos: Pos,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +451,45 @@ pub enum UnOp {
     BitNot,
 }
 
+impl BinOp {
+    /// The operator-method protocol name (unreleased, language-gaps C5): a
+    /// struct `T` opts a binary operator in by declaring a method
+    /// `def T.op_<name>(self: T, other: ...) -> ...`. `None` for the forms
+    /// that are not overloadable (`is`, `in`, `and`, `or` stay builtin).
+    pub fn overload_method(self) -> Option<&'static str> {
+        Some(match self {
+            BinOp::Add => "op_add",
+            BinOp::Sub => "op_sub",
+            BinOp::Mul => "op_mul",
+            BinOp::Div => "op_div",
+            BinOp::Mod => "op_mod",
+            BinOp::Pow => "op_pow",
+            BinOp::Shl => "op_shl",
+            BinOp::Shr => "op_shr",
+            BinOp::BitAnd => "op_and",
+            BinOp::BitOr => "op_or",
+            BinOp::BitXor => "op_xor",
+            BinOp::Eq => "op_eq",
+            BinOp::Ne => "op_ne",
+            BinOp::Lt => "op_lt",
+            BinOp::Le => "op_le",
+            BinOp::Gt => "op_gt",
+            BinOp::Ge => "op_ge",
+            BinOp::Is | BinOp::IsNot | BinOp::In | BinOp::NotIn | BinOp::And | BinOp::Or => return None,
+        })
+    }
+}
+
+impl UnOp {
+    pub fn overload_method(self) -> Option<&'static str> {
+        Some(match self {
+            UnOp::Neg => "op_neg",
+            UnOp::BitNot => "op_invert",
+            UnOp::Not => "op_not",
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Arg {
     pub name: Option<String>,
@@ -348,6 +506,12 @@ pub enum Expr {
     NoneLit(Pos),
     Var { name: String, pos: Pos },
     Call { name: String, args: Vec<Arg>, pos: Pos, lit_id: usize },
+    /// `recv.name(args)` — a METHOD CALL (unreleased, language-gaps C4).
+    /// Methods are top-level `def Type.name(self: Type, ...)` declarations
+    /// stored under the dotted name `Type.name`; the receiver expression's
+    /// type picks the method at check time. `recv` may be any expression
+    /// (a variable, a field path, an index, or another call result).
+    MethodCall { recv: Box<Expr>, name: String, args: Vec<Arg>, pos: Pos, lit_id: usize },
     Unary { op: UnOp, expr: Box<Expr>, pos: Pos },
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr>, pos: Pos },
     Index { arr: Box<Expr>, idx: Box<Expr>, pos: Pos },
@@ -368,6 +532,10 @@ pub enum Expr {
     ArrayRep { elem: Box<Expr>, count: usize, lit_id: usize, pos: Pos },
     /// `{"k": v, ...}` — a dict literal (v0.40.0). Keys must be strings.
     DictLit { entries: Vec<(Expr, Expr)>, lit_id: usize, pos: Pos },
+    /// `{a, b, c}` — a set literal (unreleased, language-gaps E7). `{}` is
+    /// the empty dict literal, so an empty set needs an annotation
+    /// (`s: set[int] = {}`), exactly like the empty dict.
+    SetLit { elems: Vec<Expr>, lit_id: usize, pos: Pos },
     StructLit { name: String, fields: Vec<(String, Expr)>, lit_id: usize, pos: Pos },
     /// explicit scalar conversion (int <-> float) — the TS front end lowers
     /// `as`/numeric-tower promotions here; the Aoxn surface syntax never
@@ -418,6 +586,7 @@ impl Expr {
             Expr::NoneLit(p) => *p,
             Expr::Var { pos, .. }
             | Expr::Call { pos, .. }
+            | Expr::MethodCall { pos, .. }
             | Expr::Unary { pos, .. }
             | Expr::Binary { pos, .. }
             | Expr::Index { pos, .. }
@@ -427,6 +596,7 @@ impl Expr {
             | Expr::ArrayLit { pos, .. }
             | Expr::ArrayRep { pos, .. }
             | Expr::DictLit { pos, .. }
+            | Expr::SetLit { pos, .. }
             | Expr::StructLit { pos, .. }
             | Expr::Cast { pos, .. }
             | Expr::SizeOf { pos, .. }

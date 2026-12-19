@@ -49,7 +49,7 @@ pub fn collect(funcs: &[FnDecl], entry_files: &[String]) -> Result<Vec<TestFn>, 
                 f.name,
                 f.params.len()
             ))
-        } else if !f.type_params.is_empty() || f.len_param.is_some() {
+        } else if !f.type_params.is_empty() || !f.len_params.is_empty() {
             Some(format!("test function '{}' must not be generic", f.name))
         } else if f.ret != Type::Void {
             Some(format!(
@@ -129,7 +129,8 @@ mod tests {
         FnDecl {
             name: name.to_string(),
             type_params: Vec::new(),
-            len_param: None,
+            len_params: Vec::new(),
+            constraints: Vec::new(),
             params: params
                 .into_iter()
                 .map(|(n, ty)| Param { name: n.to_string(), ty, pos: pos(line, file), default: None })

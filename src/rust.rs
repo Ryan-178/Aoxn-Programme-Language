@@ -729,7 +729,8 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
     funcs.push(FnDecl {
         name: name.to_string(),
         type_params: Vec::new(),
-        len_param: None,
+        len_params: Vec::new(),
+        constraints: Vec::new(),
         params,
         ret,
         body: Block { stmts: Vec::new() },

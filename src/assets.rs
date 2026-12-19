@@ -1029,7 +1029,8 @@ pub fn inject_all(assets: &AssetSet, mut structs: Option<&mut Vec<StructDecl>>, 
             funcs.push(FnDecl {
                 name: format!("{}_module", module.stem),
                 type_params: Vec::new(),
-                len_param: None,
+                len_params: Vec::new(),
+                constraints: Vec::new(),
                 params: Vec::new(),
                 ret: Type::Struct(type_name.clone()),
                 body: Block {
@@ -1072,7 +1073,8 @@ fn const_fn(name: &str, text: String, pos: Pos) -> FnDecl {
     FnDecl {
         name: name.to_string(),
         type_params: Vec::new(),
-        len_param: None,
+        len_params: Vec::new(),
+        constraints: Vec::new(),
         params: Vec::new(),
         ret: Type::Str,
         body: Block { stmts: vec![Stmt::Return { expr: Some(Expr::Str(text, pos)), pos }] },
@@ -1104,7 +1106,8 @@ fn class_lookup_fn(name: &str, classes: &[(String, String)], pos: Pos) -> FnDecl
     FnDecl {
         name: name.to_string(),
         type_params: Vec::new(),
-        len_param: None,
+        len_params: Vec::new(),
+        constraints: Vec::new(),
         params: vec![Param { name: param, ty: Type::Str, pos, default: None }],
         ret: Type::Str,
         body: Block { stmts },

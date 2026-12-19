@@ -53,6 +53,9 @@ pub struct Module {
     /// is its canonical path.
     pub key: String,
     pub structs: Vec<StructDecl>,
+    /// `enum` declarations (unreleased, language-gaps B1): tagged unions,
+    /// flattened and mangled beside the structs.
+    pub enums: Vec<EnumDecl>,
     pub funcs: Vec<FnDecl>,
     pub imports: Vec<Import>,
     /// true when this module is a `.rs` Rust bridge: its externs are backed by
@@ -76,6 +79,7 @@ pub struct Import {
 /// symbol table about modules.
 pub struct Flattened {
     pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
     pub funcs: Vec<FnDecl>,
     /// flat global name -> the name its module declares it under
     pub source_names: HashMap<String, String>,
@@ -93,6 +97,7 @@ impl Flattened {
             Type::Struct(n) => Type::Struct(self.source_name(n)),
             Type::Opt(i) => Type::Opt(Box::new(self.source_type(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.source_type(i))),
+            Type::Set(i) => Type::Set(Box::new(self.source_type(i))),
             Type::Ref(i) => Type::Ref(Box::new(self.source_type(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.source_type(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.source_type(elem)), len: *len },
@@ -107,7 +112,7 @@ impl Flattened {
     /// A copy whose declarations are named the way their modules spell them.
     /// Bodies are dropped: the outline reads signatures, and keeping them
     /// would mean rewriting expressions too for no gain.
-    pub fn with_source_names(&self) -> (Vec<StructDecl>, Vec<FnDecl>) {
+    pub fn with_source_names(&self) -> (Vec<StructDecl>, Vec<EnumDecl>, Vec<FnDecl>) {
         let structs: Vec<StructDecl> = self
             .structs
             .iter()
@@ -121,13 +126,35 @@ impl Flattened {
                 pos: s.pos,
             })
             .collect();
+        let enums: Vec<EnumDecl> = self
+            .enums
+            .iter()
+            .map(|e| EnumDecl {
+                name: self.source_name(&e.name),
+                variants: e
+                    .variants
+                    .iter()
+                    .map(|v| EnumVariant {
+                        name: v.name.clone(),
+                        fields: v
+                            .fields
+                            .iter()
+                            .map(|f| Param { name: f.name.clone(), ty: self.source_type(&f.ty), pos: f.pos, default: None })
+                            .collect(),
+                        pos: v.pos,
+                    })
+                    .collect(),
+                pos: e.pos,
+            })
+            .collect();
         let funcs: Vec<FnDecl> = self
             .funcs
             .iter()
             .map(|f| FnDecl {
                 name: self.source_name(&f.name),
                 type_params: f.type_params.clone(),
-                len_param: f.len_param.clone(),
+                len_params: f.len_params.clone(),
+                constraints: f.constraints.clone(),
                 params: f
                     .params
                     .iter()
@@ -139,7 +166,7 @@ impl Flattened {
                 pos: f.pos,
             })
             .collect();
-        (structs, funcs)
+        (structs, enums, funcs)
     }
 }
 
@@ -212,6 +239,16 @@ fn exports(m: &Module) -> Vec<(String, bool)> {
     }
     for s in &m.structs {
         v.push((s.name.clone(), true));
+    }
+    for e in &m.enums {
+        // an enum is a TYPE name: the `is_struct` flag drives the qualified
+        // construction rewrite (`m.Point(x=1)` -> a StructLit), but an enum
+        // construction is `m.Shape.Circle(1)` (a THREE-part dotted path), so
+        // the loader only needs its name bindable — the `false` flag keeps
+        // the two-value Member honest. Enum construction is resolved by the
+        // typechecker: `Shape.Circle` parses as a dotted call name, and the
+        // 2-part `m.Shape` path is rewritten like any member reference.
+        v.push((e.name.clone(), false));
     }
     v
 }
@@ -457,6 +494,9 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
         for s in &mut m.structs {
             rewrite_struct(s, &binds[i], &members);
         }
+        for e in &mut m.enums {
+            rewrite_enum(e, &binds[i], &members);
+        }
     }
 
     // --- 4. flatten ------------------------------------------------------
@@ -508,10 +548,12 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
     }
     let mut slots: Vec<Option<Module>> = mods.into_iter().map(Some).collect();
     let mut structs = Vec::new();
+    let mut enums = Vec::new();
     let mut funcs = Vec::new();
     for &i in order {
         if let Some(m) = slots[i].take() {
             structs.extend(m.structs);
+            enums.extend(m.enums);
             for f in m.funcs {
                 if f.is_extern && skip_extern.contains(&(i, f.name.clone())) {
                     continue;
@@ -528,7 +570,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
             source_names.insert(mem.flat.clone(), orig.clone());
         }
     }
-    Ok(Flattened { structs, funcs, source_names })
+    Ok(Flattened { structs, enums, funcs, source_names })
 }
 
 fn add_binding(map: &mut HashMap<String, (usize, String)>, local: String, src: (usize, String), pos: Pos, errs: &mut Vec<Diag>) {
@@ -615,6 +657,25 @@ fn collect_locals(blk: &Block, out: &mut HashSet<String>) {
                 }
                 collect_locals(handler, out);
             }
+            // `with <expr> as <name>:` (unreleased, C6): the name is a fresh
+            // local, the resource expression is ordinary source
+            Stmt::With { expr, name, body, .. } => {
+                out.insert(name.clone());
+                collect_comp_vars(expr, out);
+                collect_locals(body, out);
+            }
+            // `match <expr>:` with `case Variant(a, b):` arms (unreleased, B1):
+            // the bindings are fresh locals, each arm's body is ordinary
+            // source, the scrutinee is an expression
+            Stmt::Match { scrutinee, arms, .. } => {
+                collect_comp_vars(scrutinee, out);
+                for arm in arms {
+                    for b in &arm.bindings {
+                        out.insert(b.clone());
+                    }
+                    collect_locals(&arm.body, out);
+                }
+            }
             Stmt::Return { expr: Some(e), .. } => collect_comp_vars(e, out),
             Stmt::Raise { expr, .. } => collect_comp_vars(expr, out),
             _ => {}
@@ -673,12 +734,26 @@ fn collect_comp_vars(e: &Expr, out: &mut HashSet<String>) {
                 collect_comp_vars(v, out);
             }
         }
+        Expr::SetLit { elems, .. } => {
+            for e in elems {
+                collect_comp_vars(e, out);
+            }
+        }
         Expr::StructLit { fields, .. } => {
             for (_, v) in fields {
                 collect_comp_vars(v, out);
             }
         }
         Expr::Call { args, .. } => {
+            for a in args {
+                collect_comp_vars(&a.value, out);
+            }
+        }
+        // `p.norm(...)`: the receiver is an ordinary expression (a local name
+        // in it must stay local, not be rewritten to a module member); the
+        // method name is a member of the receiver's TYPE, not a binding.
+        Expr::MethodCall { recv, args, .. } => {
+            collect_comp_vars(recv, out);
             for a in args {
                 collect_comp_vars(&a.value, out);
             }
@@ -696,7 +771,14 @@ fn rewrite_fn(f: &mut FnDecl, b: &Bindings, members: &[HashMap<String, Member>])
     let ctx = Ctx { b, members, locals };
     // the DECLARATION takes the flat name too — that is the whole point: two
     // modules may both define `helper`, and only the mangled pair survives
-    f.name = ctx.plain(&f.name);
+    f.name = if let Some((ty, meth)) = f.name.rsplit_once('.') {
+        // a METHOD declaration `def Point.norm(...)` (unreleased, C4): the
+        // struct half resolves like a type name (so `def m.Point.norm` and
+        // the flat `m_Point` line up), the method half stays as written.
+        format!("{}.{}", ctx.name_in(ty), meth)
+    } else {
+        ctx.plain(&f.name)
+    };
     for p in &mut f.params {
         p.ty = ctx.ty(&p.ty);
         // a default value is ordinary source: `def f(n: int = util.limit())`
@@ -717,7 +799,28 @@ fn rewrite_struct(s: &mut StructDecl, b: &Bindings, members: &[HashMap<String, M
     }
 }
 
+fn rewrite_enum(e: &mut EnumDecl, b: &Bindings, members: &[HashMap<String, Member>]) {
+    let ctx = Ctx { b, members, locals: HashSet::new() };
+    e.name = ctx.plain(&e.name);
+    for v in &mut e.variants {
+        for f in &mut v.fields {
+            f.ty = ctx.ty(&f.ty);
+        }
+    }
+}
+
 impl<'a> Ctx<'a> {
+    /// Flatten a `Var`/`Field` chain into `a.b.c` — the spelling a module
+    /// path uses. `None` for anything else (an index, a call result, a
+    /// literal): only a pure name chain can be a module qualifier.
+    fn dotted_of(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Var { name, .. } => Some(name.clone()),
+            Expr::Field { obj, name, .. } => Some(format!("{}.{}", Self::dotted_of(obj)?, name)),
+            _ => None,
+        }
+    }
+
     /// An unqualified name: a binding if there is one, otherwise left alone so
     /// typecheck reports it exactly as it always has.
     fn plain(&self, name: &str) -> String {
@@ -746,6 +849,7 @@ impl<'a> Ctx<'a> {
             Type::Struct(name) => Type::Struct(self.name_in(name)),
             Type::Opt(i) => Type::Opt(Box::new(self.ty(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.ty(i))),
+            Type::Set(i) => Type::Set(Box::new(self.ty(i))),
             Type::Ref(i) => Type::Ref(Box::new(self.ty(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.ty(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.ty(elem)), len: *len },
@@ -818,6 +922,16 @@ impl<'a> Ctx<'a> {
                 self.block(body);
                 self.block(handler);
             }
+            Stmt::With { expr, body, .. } => {
+                self.expr(expr);
+                self.block(body);
+            }
+            Stmt::Match { scrutinee, arms, .. } => {
+                self.expr(scrutinee);
+                for arm in arms.iter_mut() {
+                    self.block(&mut arm.body);
+                }
+            }
             Stmt::ExprStmt { expr } => self.expr(expr),
             Stmt::MultiLet { expr, .. } => self.expr(expr),
             Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Pass => {}
@@ -850,6 +964,55 @@ impl<'a> Ctx<'a> {
                 }
             }
             Expr::Unary { expr, .. } => self.expr(expr),
+            // `p.norm(args)` (unreleased, C4). A module-qualified call
+            // `m.f(...)` or `a.b.c.f(...)` ALSO parses as a method call (the
+            // parser cannot tell a module from a struct); when the receiver
+            // flattens to a dotted module path, rewrite it back to an ordinary
+            // Call / StructLit, exactly as the pre-C4 parser produced.
+            Expr::MethodCall { recv, name, args, pos, lit_id } => {
+                let recv_dotted = Self::dotted_of(recv);
+                if let Some(base) = &recv_dotted {
+                    let root = base.split('.').next().unwrap_or(base.as_str());
+                    if !self.locals.contains(root) {
+                        if let Some(mem) = self.qualified(&format!("{base}.{name}")) {
+                            let flat = mem.flat.clone();
+                            let is_struct = mem.is_struct;
+                            let (pos2, lit2) = (*pos, *lit_id);
+                            if is_struct {
+                                let fields: Vec<(String, Expr)> = args
+                                    .iter()
+                                    .filter_map(|a| a.name.clone().map(|n| (n, a.value.clone())))
+                                    .collect();
+                                let mut e2 = Expr::StructLit { name: flat, fields, lit_id: lit2, pos: pos2 };
+                                if let Expr::StructLit { fields, .. } = &mut e2 {
+                                    for (_, v) in fields.iter_mut() {
+                                        self.expr(v);
+                                    }
+                                }
+                                *e = e2;
+                            } else {
+                                let mut e2 = Expr::Call {
+                                    name: flat,
+                                    args: std::mem::take(args),
+                                    pos: pos2,
+                                    lit_id: lit2,
+                                };
+                                if let Expr::Call { args, .. } = &mut e2 {
+                                    for a in args.iter_mut() {
+                                        self.expr(&mut a.value);
+                                    }
+                                }
+                                *e = e2;
+                            }
+                            return;
+                        }
+                    }
+                }
+                self.expr(recv);
+                for a in args.iter_mut() {
+                    self.expr(&mut a.value);
+                }
+            }
             // `ref a.b[i]` (unreleased, A1): the path to the object is an
             // ordinary expression — `a` may name a module, the index may
             // call a module function — so it resolves like any other read
@@ -918,6 +1081,11 @@ impl<'a> Ctx<'a> {
                 for (k, v) in entries.iter_mut() {
                     self.expr(k);
                     self.expr(v);
+                }
+            }
+            Expr::SetLit { elems, .. } => {
+                for e in elems.iter_mut() {
+                    self.expr(e);
                 }
             }
             Expr::StructLit { name, fields, .. } => {

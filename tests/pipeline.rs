@@ -6892,3 +6892,773 @@ fn ref_c_text_is_the_pointer_translation() {
     // no runtime of its own
     assert!(!c.contains("ax_ref"), "{c}");
 }
+
+// ---- non-finite float literals + IEEE-754 bit puns (unreleased, gap D4) ----
+
+/// `inf` and `nan` are float literals now, and `to_bits` / `from_bits` move
+/// between a double and its 64-bit IEEE-754 word. The literals are lowered
+/// with `__builtin_inf()` / `__builtin_nan("")` (no C header); `-inf` is the
+/// unary minus on the positive literal. `to_bits` uses a union pun, so NaN
+/// payloads and negative zero survive the round trip exactly.
+#[test]
+fn inf_nan_literals_and_float_bit_puns() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            a = inf
+            b = -inf
+            c = nan
+            print(a > 0.0, b < 0.0, c != c)
+            print(a + b != a + b)
+            xs: [float; 3] = [inf, -inf, nan]
+            print(xs[0] > 100.0, xs[1] < -100.0, xs[2] != xs[2])
+            print(to_bits(1.0))
+            print(to_bits(0.5))
+            print(to_bits(0.0), to_bits(-0.0) != to_bits(0.0))
+            print(to_bits(inf) > 0, to_bits(-inf) < 0)
+            print(from_bits(to_bits(3.5)), from_bits(to_bits(-2.25)))
+            print(to_bits(nan) != to_bits(inf))
+            z = from_bits(0)
+            print(z, to_bits(z))
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "true true true\ntrue\ntrue true true\n4607182418800017408\n4602678819172646912\n0 true\ntrue true\n3.500000 -2.250000\ntrue\n0.000000 0\n"
+    );
+}
+
+/// `to_bits` / `from_bits` are strict about their argument types.
+#[test]
+fn bit_pun_builtins_check_their_argument_type() {
+    let msg = expect_compile_error("def main() -> int:\n    x = to_bits(1)\n    return 0\n");
+    assert!(msg.contains("to_bits() requires float, found int"), "{msg}");
+    let msg = expect_compile_error("def main() -> int:\n    x = from_bits(1.5)\n    return 0\n");
+    assert!(msg.contains("from_bits() requires int, found float"), "{msg}");
+}
+
+// ---- defined division and wrap-around overflow (unreleased, gap D3) ----
+
+/// Integer `/` and `%` are CHECKED: a zero divisor raises `division by zero` /
+/// `modulo by zero` through the ordinary error slot (so `try`/`except` catches
+/// it, and uncaught = one report + exit 1), and `MIN / -1` wraps instead of
+/// being UB. Float `/` answers IEEE-754 inf/NaN on a zero divisor (sign from
+/// the operands' sign bits; 0/0 = NaN). Every division is defined now.
+#[test]
+fn division_by_zero_raises_and_float_division_is_ieee() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            print(7 / 2, 7 % 2, -7 / 2, -7 % 2)
+            print(7.0 / 2.0)
+            print(1.0 / 0.0 > 0.0, -1.0 / 0.0 < 0.0)
+            z = 0.0 / 0.0
+            print(z != z)
+            print(0.0 / 0.0 != 0.0 / 0.0)
+            try:
+                q = 5 / 0
+                print("not reached", q)
+            except as e:
+                print("caught", e)
+            try:
+                r = 5 % 0
+                print("not reached", r)
+            except as e:
+                print("caught", e)
+            try:
+                print(1 / 1)
+                try:
+                    x = 1 / (1 - 1)
+                except as inner:
+                    print("inner", inner)
+            except as e:
+                print("outer", e)
+            mn = -9223372036854775807 - 1
+            print(mn / -1, mn % -1)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "3 1 -3 -1\n3.500000\ntrue true\ntrue\ntrue\ncaught division by zero\ncaught modulo by zero\n1\ninner division by zero\n-9223372036854775808 0\n"
+    );
+}
+
+/// A zero divisor that is never caught surfaces as the ordinary uncaught
+/// exception report and exit code 1 (not a crash).
+#[test]
+fn uncaught_division_by_zero_is_a_clean_exit_one() {
+    let dir = std::env::temp_dir().join(format!("aoxn-divzero-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(format!("divzero{EXE}"));
+    build_exe("def main() -> int:\n    x = 1\n    y = x - 1\n    print(x / y)\n    return 0\n", &exe, true)
+        .unwrap_or_else(|d| panic!("compile: {d:?}"));
+    let out = std::process::Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "0\nUncaught exception: division by zero\n"
+    );
+}
+
+/// Signed overflow is DEFINED as two's-complement wrap (`-fwrapv`), so a
+/// wrapping counter or hash is a specified program rather than UB.
+#[test]
+fn signed_overflow_wraps_deterministically() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            big = 9223372036854775807
+            print(big + 1)
+            print(big + 1 == -9223372036854775807 - 1)
+            small = -9223372036854775807 - 1
+            print(small - 1)
+            print(small * -1)
+            print(big * 2)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "-9223372036854775808\ntrue\n9223372036854775807\n-9223372036854775808\n-2\n"
+    );
+}
+
+/// A program with no division emits no `ax_idiv` / `ax_imod` / `ax_fdiv`
+/// helper and no error slot (the byte-identical-C property).
+#[test]
+fn division_helpers_are_emitted_only_when_used() {
+    let plain = aoxn::compile_to_c("def main() -> int:\n    print(1 + 2)\n    return 0\n", true).unwrap();
+    assert!(!plain.contains("ax_idiv") && !plain.contains("ax_imod") && !plain.contains("ax_fdiv"), "{plain}");
+    assert!(!plain.contains("ax_err_pending"), "{plain}");
+    let ints = aoxn::compile_to_c("def main() -> int:\n    print(7 / 2)\n    return 0\n", true).unwrap();
+    assert!(ints.contains("ax_idiv(7LL, 2LL)"), "{ints}");
+    assert!(!ints.contains("ax_fdiv"), "{ints}");
+    let floats = aoxn::compile_to_c("def main() -> int:\n    print(7.0 / 2.0)\n    return 0\n", true).unwrap();
+    assert!(floats.contains("ax_fdiv(7.0, 2.0)"), "{floats}");
+    assert!(!floats.contains("ax_idiv"), "{floats}");
+    let mods = aoxn::compile_to_c("def main() -> int:\n    print(7 % 2)\n    return 0\n", true).unwrap();
+    assert!(mods.contains("ax_imod(7LL, 2LL)"), "{mods}");
+}
+
+// ---- set[T] (unreleased, language-gaps E7) ----
+
+/// `set[T]` is an insertion-ordered heap-handle set over int / float / bool /
+/// string. `{a, b}` is a set literal (a dict entry needs `:`), `{}` under a
+/// `set[T]` annotation is the empty set, `x in s` tests membership, and the
+/// `set_*` builtins are the operations. Iteration walks insertion order.
+#[test]
+fn set_literals_membership_and_operations() {
+    let out = build_and_run(
+        r#"
+        def dump(tag: string, s: set[int]) -> int:
+            for x in s:
+                print(tag, x)
+            return 0
+
+        def main() -> int:
+            s: set[int] = {}
+            print(len(s))
+            # C argument evaluation order is unspecified: sequence the calls
+            r1 = set_add(s, 3)
+            r2 = set_add(s, 1)
+            r3 = set_add(s, 3)
+            print(r1, r2, r3)
+            print(len(s), 3 in s, 2 in s, 2 not in s)
+            dump("s", s)
+            d1 = set_del(s, 3)
+            print(d1, len(s), 3 in s)
+            d2 = set_del(s, 3)
+            print(d2)
+            a = {10, 20, 30}
+            b = {20, 30, 40}
+            print(len(a), len(b), 20 in a)
+            u = set_union(a, b)
+            i = set_intersect(a, b)
+            d = set_diff(a, b)
+            print(len(u), len(i), len(d))
+            dump("u", u)
+            dump("i", i)
+            dump("d", d)
+            words = {"pear", "apple", "pear"}
+            print(len(words), "apple" in words, "fig" in words)
+            for w in words:
+                print("w", w)
+            fs: set[float] = {}
+            f1 = set_add(fs, 1.5)
+            f2 = set_add(fs, 1.5)
+            f3 = set_add(fs, -0.0)
+            print(f1, f2, f3, len(fs))
+            bs = {True, False, True}
+            print(len(bs), True in bs, False in bs)
+            set_clear(s)
+            print("cleared", len(s), set_has(s, 1))
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "0\ntrue true false\n2 true false true\ns 3\ns 1\ntrue 1 false\nfalse\n3 3 true\n4 2 1\nu 10\nu 20\nu 30\nu 40\ni 20\ni 30\nd 10\n2 true false\nw pear\nw apple\ntrue false true 2\n2 true true\ncleared 0 false\n"
+    );
+}
+
+/// `set[T]` supports generic functions over the element type; the instance
+/// key uses the `e` slug (`f_i.ei` style) and shares the handle semantics.
+#[test]
+fn set_works_in_generics_and_as_a_handle() {
+    let out = build_and_run(
+        r#"
+        def add_all[T](s: set[T], x: T, n: int) -> int:
+            i = 0
+            while i < n:
+                set_add(s, x)
+                i = i + 1
+            return len(s)
+
+        def main() -> int:
+            s: set[int] = {}
+            print(add_all(s, 5, 3))
+            b: set[bool] = {}
+            print(add_all(b, True, 4))
+            w: set[string] = {}
+            print(add_all(w, "k", 2))
+            alias = s
+            set_add(alias, 9)
+            print(len(s), 9 in s, set_has(alias, 5))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "1\n1\n1\n2 true true\n");
+}
+
+/// The checker's set rules, each a named `type` diagnostic: element type,
+/// literal homogeneity, no indexing, no assignment into it, no `ref`/nullable.
+#[test]
+fn set_rules_are_named_type_errors() {
+    let cases = [
+        (
+            "def main() -> int:\n    s = {1, \"x\"}\n    return 0\n",
+            "set literal elements must share one type",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef main() -> int:\n    s: set[P] = {}\n    return 0\n",
+            "a set element must be int, float, bool or string",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    x = s[0]\n    return 0\n",
+            "cannot index a set",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    s[0] = 3\n    return 0\n",
+            "cannot assign into a set",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    r = ref s\n    print(r)\n    return 0\n",
+            "a set is already a shared handle",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    print(set_add(s, \"x\"))\n    return 0\n",
+            "set_add element must be int",
+        ),
+        (
+            "def main() -> int:\n    s = {1, 2}\n    print(set_add(s, 1) + 1.0)\n    return 0\n",
+            "'+' requires two int or two float operands, found (bool, float)",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+    // the set helpers are emitted only when a set appears
+    let plain = aoxn::compile_to_c("def main() -> int:\n    return 0\n", true).unwrap();
+    assert!(!plain.contains("ax_set_"), "{plain}");
+    let one = aoxn::compile_to_c("def main() -> int:\n    s = {1, 2}\n    print(len(s))\n    return 0\n", true).unwrap();
+    assert!(one.contains("ax_set_new_i"), "{one}");
+    assert!(one.contains("ax_set_add_i"), "{one}");
+}
+
+// ---- struct methods, operator overloading and `with` (C4 / C5 / C6) ----
+
+/// Methods are top-level `def Type.name(self: Type, ...)` declarations; the
+/// receiver's struct type picks the function. The receiver is an ordinary
+/// value parameter (value semantics stay the default).
+#[test]
+fn struct_methods_resolve_by_receiver_type() {
+    let out = build_and_run(
+        r#"
+        struct Point:
+            x: int
+            y: int
+
+        def Point.norm2(self: Point) -> int:
+            return self.x * self.x + self.y * self.y
+
+        def Point.scaled(self: Point, k: int) -> Point:
+            return Point(x=self.x * k, y=self.y * k)
+
+        def Point.plus(self: Point, other: Point) -> Point:
+            return Point(x=self.x + other.x, y=self.y + other.y)
+
+        def main() -> int:
+            p = Point(x=3, y=4)
+            print(p.norm2())
+            q = p.scaled(2)
+            print(q.x, q.y)
+            r = q.plus(p)
+            print(r.x, r.y)
+            # a receiver that is an arbitrary expression
+            print(p.scaled(10).norm2())
+            return 0
+        "#,
+    );
+    assert_eq!(out, "25\n6 8\n9 12\n2500\n");
+}
+
+#[test]
+fn method_rules_are_named_type_errors() {
+    let cases = [
+        (
+            "struct P:\n    x: int\n\ndef main() -> int:\n    p = P(x=1)\n    p.nope()\n    return 0\n",
+            "type P has no method 'nope'",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef P.bump(self: ref P):\n    self.x = self.x + 1\n\ndef main() -> int:\n    p = P(x=1)\n    p.bump()\n    return 0\n",
+            "takes its receiver by reference",
+        ),
+        (
+            "def main() -> int:\n    x = 5\n    x.foo()\n    return 0\n",
+            "cannot call method 'foo' on a value of type int",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef P.get(self: P) -> int:\n    return self.x\n\ndef ok() -> int:\n    return 1\n\ndef main() -> int:\n    p = P(x=1)\n    print(p.get(2))\n    return 0\n",
+            "expects 0 argument(s), found 1",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+/// Operator overloading via the protocol methods `def T.op_add(self: T,
+/// other: ...) -> ...`. The LEFT operand's struct type picks the method;
+/// builtin types never overload, and `is` / `in` / `and` / `or` are never
+/// overloadable.
+#[test]
+fn operator_overload_protocol_methods() {
+    let out = build_and_run(
+        r#"
+        struct Vec2:
+            x: int
+            y: int
+
+        def Vec2.op_add(self: Vec2, other: Vec2) -> Vec2:
+            return Vec2(x=self.x + other.x, y=self.y + other.y)
+
+        def Vec2.op_sub(self: Vec2, other: Vec2) -> Vec2:
+            return Vec2(x=self.x - other.x, y=self.y - other.y)
+
+        def Vec2.op_mul(self: Vec2, k: int) -> Vec2:
+            return Vec2(x=self.x * k, y=self.y * k)
+
+        def Vec2.op_eq(self: Vec2, other: Vec2) -> bool:
+            return self.x == other.x and self.y == other.y
+
+        def Vec2.op_lt(self: Vec2, other: Vec2) -> bool:
+            return self.x * self.x + self.y * self.y < other.x * other.x + other.y * other.y
+
+        def Vec2.op_neg(self: Vec2) -> Vec2:
+            return Vec2(x=0 - self.x, y=0 - self.y)
+
+        def main() -> int:
+            a = Vec2(x=1, y=2)
+            b = Vec2(x=3, y=4)
+            c = a + b
+            print(c.x, c.y)
+            d = b - a
+            print(d.x, d.y)
+            e = a * 3
+            print(e.x, e.y)
+            print(a == Vec2(x=1, y=2))
+            print(a == b)
+            print(a < b)
+            f = -a
+            print(f.x, f.y)
+            return 0
+        "#,
+    );
+    assert_eq!(out, "4 6\n2 2\n3 6\ntrue\nfalse\ntrue\n-1 -2\n");
+
+    // no structural default: a struct without the protocol method still gets
+    // the builtin error, unchanged
+    let msg = expect_compile_error(
+        "struct P:\n    x: int\n\ndef main() -> int:\n    a = P(x=1)\n    b = P(x=2)\n    if a == b:\n        return 1\n    return 0\n",
+    );
+    assert!(msg.contains("cannot compare compound type"), "{msg}");
+    // an int + float is still a type error: builtin types never overload
+    let msg = expect_compile_error("def main() -> int:\n    x = 1 + 2.0\n    return 0\n");
+    assert!(msg.contains("'+' requires two int or two float operands"), "{msg}");
+    // an operator method that returns a non-bool for an ordering operator
+    let msg = expect_compile_error(
+        "struct P:\n    x: int\n\ndef P.op_eq(self: P, other: P) -> int:\n    return 1\n\ndef main() -> int:\n    a = P(x=1)\n    b = P(x=2)\n    print(a == b)\n    return 0\n",
+    );
+    assert!(msg.contains("for '==' must return bool"), "{msg}");
+}
+
+/// `with <resource> as <name>:` (C6): `def Type.close(self: Type)` is
+/// emitted at every exit — normal completion, return, raise, break — in
+/// innermost-first order, and a raise in the body still propagates after the
+/// release runs.
+#[test]
+fn with_statement_releases_deterministically() {
+    let out = build_and_run(
+        r#"
+        struct Res:
+            id: int
+
+        def Res.close(self: Res):
+            print("close", self.id)
+
+        def work(r: Res) -> int:
+            with r as h:
+                print("in", h.id)
+            return 7
+
+        def early(r: Res) -> int:
+            with r as h:
+                print("early", h.id)
+                return 5
+
+        def nested() -> int:
+            with Res(id=1) as a:
+                with Res(id=2) as b:
+                    print("nested", a.id, b.id)
+            return 0
+
+        def loop_break() -> int:
+            i = 0
+            while i < 3:
+                with Res(id=100 + i) as h:
+                    if i == 1:
+                        break
+                    print("body", h.id)
+                i = i + 1
+            return 0
+
+        def main() -> int:
+            r = Res(id=10)
+            print("work ret", work(r))
+            print("early ret", early(r))
+            print("nested ret", nested())
+            loop_break()
+            try:
+                with Res(id=50) as h:
+                    print("try", h.id)
+                    raise "oops"
+            except as e:
+                print("caught", e)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "in 10\nclose 10\nwork ret 7\nearly 10\nclose 10\nearly ret 5\nnested 1 2\nclose 2\nclose 1\nnested ret 0\nbody 100\nclose 100\nclose 101\ntry 50\nclose 50\ncaught oops\n"
+    );
+
+    let cases = [
+        (
+            "def main() -> int:\n    with 5 as x:\n        print(x)\n    return 0\n",
+            "a `with` resource must be a struct type with a `close` method",
+        ),
+        (
+            "struct P:\n    x: int\n\ndef main() -> int:\n    with P(x=1) as h:\n        print(h.x)\n    return 0\n",
+            "has no `close` method",
+        ),
+        (
+            "struct R:\n    x: int\n\ndef R.close(self: R):\n    print(self.x)\n\ndef main() -> int:\n    with R(x=1) as h:\n        h = R(x=2)\n    return 0\n",
+            "",
+        ),
+    ];
+    for (src, needle) in cases {
+        if needle.is_empty() {
+            // a `with` binding is a normal local: re-assignment of the same
+            // type compiles (the release reads the variable at the end)
+            let s = dedent(src);
+            let c = aoxn::compile_to_c(&s, true).unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(c.contains("R_close"), "{c}");
+            continue;
+        }
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+// ---- B5: several array length parameters + `where` constraints ----
+
+/// `def f[T, N, M](a: [T; N], b: [T; M])` — two independent length
+/// parameters. Each is a compile-time int constant in the body; they do
+/// not have to be equal.
+#[test]
+fn generic_functions_take_multiple_length_parameters() {
+    let out = build_and_run(
+        r#"
+        def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int:
+            print(N, M)
+            return N + M
+
+        def both[T, N, M](a: [T; N], b: [T; M]) -> int:
+            i = 0
+            while i < N:
+                print(a[i])
+                i = i + 1
+            j = 0
+            while j < M:
+                print(b[j])
+                j = j + 1
+            return N * 10 + M
+
+        def keep[T, N, M](a: [T; N], b: [T; M]) -> [T; N]:
+            return a
+
+        def main() -> int:
+            print(zip_sum([1, 2], [3, 4, 5]))
+            print(zip_sum([1.5, 2.5], [3.0]))
+            print(both([1, 2], [9, 8, 7]))
+            r = keep([1, 2], [3, 4, 5])
+            print(len(r), r[0], r[1])
+            return 0
+        "#,
+    );
+    assert_eq!(out, "2 3\n5\n2 1\n3\n1\n2\n9\n8\n7\n23\n2 1 2\n");
+
+    // a length parameter whose name is not in the header is still refused
+    let msg = expect_compile_error("def f[T](a: [T; N]) -> int:\n    return N\n\ndef main() -> int:\n    return f([1])\n");
+    assert!(msg.contains("unknown array length 'N'"), "{msg}");
+}
+
+/// `where T: Ord, U: Eq` — capability constraints checked at every
+/// instantiation. A builtin type satisfies a capability from its own
+/// operators; a struct satisfies an operator capability through its C5
+/// protocol method (`op_eq`, `op_lt`, ...).
+#[test]
+fn where_constraints_check_capabilities() {
+    let out = build_and_run(
+        r#"
+        def comb[T](a: T, b: T) -> int where T: Ord, T: Print:
+            print(a, b)
+            if a < b:
+                return 1
+            return 0
+
+        struct Box:
+            v: int
+
+        def Box.op_eq(self: Box, o: Box) -> bool:
+            return self.v == o.v
+
+        def same[T](a: T, b: T) -> bool where T: Eq:
+            return a == b
+
+        def main() -> int:
+            print(comb(1, 2))
+            print(comb("a", "b"))
+            print(same(Box(v=1), Box(v=1)))
+            print(same(3, 4))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "1 2\n1\na b\n1\ntrue\nfalse\n");
+
+    let cases = [
+        (
+            "def m[T](a: T, b: T) -> T where T: Ord:\n    if a < b:\n        return b\n    return a\n\nstruct P:\n    v: int\n\ndef main() -> int:\n    print(m(P(v=1), P(v=2)).v)\n    return 0\n",
+            "constraint `T: Ord` of 'm' is not satisfied by P",
+        ),
+        (
+            "def m[T](a: T) -> int where T: Add:\n    return 1\n\ndef main() -> int:\n    print(m(\"x\"))\n    return 0\n",
+            "constraint `T: Add` of 'm' is not satisfied by string",
+        ),
+        (
+            "def m[T](a: T) -> int where U: Eq:\n    return 1\n\ndef main() -> int:\n    return 0\n",
+            "the `where` constraint names 'U', which is not a type parameter",
+        ),
+        (
+            "def m[T](a: T) -> int where T: Bogus:\n    return 1\n\ndef main() -> int:\n    return 0\n",
+            "unknown constraint 'Bogus'",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
+
+// ---- B1: enums (tagged unions), match, Any ----
+
+/// An `enum` is a tagged union of named variants, each with positional
+/// fields; the value is a heap handle (so an enum may recurse). Construction
+/// is `Enum.Variant(args)` and `match` dispatches exhaustively.
+#[test]
+fn enums_match_exhaustively_and_carry_payloads() {
+    let out = build_and_run(
+        r#"
+        enum Shape:
+            Circle(r: float)
+            Rect(w: float, h: float)
+            Point
+
+        def area(s: Shape) -> float:
+            match s:
+                case Shape.Circle(r):
+                    return 3.0 * r * r
+                case Shape.Rect(w, h):
+                    return w * h
+                case Shape.Point:
+                    return 0.0
+
+        def describe(s: Shape) -> int:
+            match s:
+                case Circle(r):
+                    print("circle", r)
+                case Rect(w, h):
+                    print("rect", w, h)
+                case Point:
+                    print("point")
+            return 0
+
+        def main() -> int:
+            c = Shape.Circle(2.0)
+            r = Shape.Rect(3.0, 4.0)
+            p = Shape.Point()
+            print(area(c), area(r), area(p))
+            describe(c)
+            describe(r)
+            describe(p)
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        "12.000000 12.000000 0.000000\ncircle 2.000000\nrect 3.000000 4.000000\npoint\n"
+    );
+}
+
+/// A recursive enum (a tree) works because the value is a handle, so an
+/// enum may contain itself without infinite size; `match` destructures it.
+#[test]
+fn enum_can_recurse_because_the_value_is_a_handle() {
+    let out = build_and_run(
+        r#"
+        enum Tree:
+            Leaf(v: int)
+            Node(left: Tree, right: Tree)
+
+        def sum(t: Tree) -> int:
+            match t:
+                case Leaf(v):
+                    return v
+                case Node(l, r):
+                    return sum(l) + sum(r)
+
+        def main() -> int:
+            t = Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(3)))
+            print(sum(t))
+            return 0
+        "#,
+    );
+    assert_eq!(out, "6\n");
+}
+
+/// The match/enum rules, each a named type error: a non-exhaustive match, an
+/// unknown variant, a wrong binding arity, a non-enum scrutinee, a duplicate
+/// case, and an enum cannot be used where a plain struct value is expected.
+#[test]
+fn enum_and_match_rules_are_named_type_errors() {
+    let cases = [
+        (
+            "enum S:\n    A(x: int)\n    B(y: int)\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case A(a):\n            print(a)\n    return 0\n",
+            "is not exhaustive: missing case(s) for B",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.Nope(1)\n    return 0\n",
+            "enum 'S' has no variant 'Nope'",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.A(1, 2)\n    return 0\n",
+            "variant 'S.A' expects 1 argument(s), found 2",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case A(a, b):\n            print(a)\n        case Other:\n            print(0)\n    return 0\n",
+            "has 1 field(s), but this case binds 2 name(s)",
+        ),
+        (
+            "def main() -> int:\n    x = 5\n    match x:\n        case A:\n            print(1)\n    return 0\n",
+            "a `match` scrutinee must be an enum value, found int",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case A(a):\n            print(a)\n        case A(b):\n            print(b)\n    return 0\n",
+            "variant 'A' is already matched by an earlier case",
+        ),
+        (
+            "enum S:\n    A(x: int)\n    B\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case X(a):\n            print(a)\n        case B:\n            print(0)\n    return 0\n",
+            "enum 'S' has no variant 'X'",
+        ),
+        (
+            "enum S:\n    A(x: int)\n\ndef main() -> int:\n    s = S.A(1)\n    s.x = 2\n    return 0\n",
+            "no field 'x'",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+    // an enum name and a struct name share the type-name space
+    let msg = expect_compile_error("enum S:\n    A(x: int)\n\nstruct S:\n    y: int\n\ndef main() -> int:\n    return 0\n");
+    assert!(msg.contains("already defined as a struct or enum"), "{msg}");
+}
+
+/// `Any`: a boxed runtime-tagged scalar, built with `any_wrap` and inspected
+/// with `any_tag` / `any_int` / `any_float` / `any_bool` / `any_str`.
+#[test]
+fn any_boxes_and_inspects_runtime_tagged_scalars() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            a: Any = any_wrap(42)
+            b: Any = any_wrap(3.5)
+            c: Any = any_wrap(True)
+            d: Any = any_wrap("hi")
+            print(any_tag(a), any_tag(b), any_tag(c), any_tag(d))
+            print(any_int(a), any_float(b), any_bool(c), any_str(d))
+            arr: [Any; 3] = [any_wrap(1), any_wrap("x"), any_wrap(2.5)]
+            i = 0
+            while i < 3:
+                print(any_tag(arr[i]))
+                i = i + 1
+            return 0
+        "#,
+    );
+    assert_eq!(out, "int float bool string\n42 3.500000 1 hi\nint\nstring\nfloat\n");
+
+    let cases = [
+        (
+            "def main() -> int:\n    a = any_wrap([1, 2])\n    return 0\n",
+            "any_wrap takes an int, float, bool or string",
+        ),
+        (
+            "def main() -> int:\n    print(any_int(5))\n    return 0\n",
+            "any_int expects Any, found int",
+        ),
+        (
+            "def main() -> int:\n    a: Any = 5\n    return 0\n",
+            "cannot initialize 'a: Any' with an expression of type int",
+        ),
+    ];
+    for (src, needle) in cases {
+        let msg = expect_compile_error(src);
+        assert!(msg.contains(needle), "expected {needle:?} in: {msg}\nsource:\n{src}");
+    }
+}
