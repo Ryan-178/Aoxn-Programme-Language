@@ -3,6 +3,25 @@
 Notable changes to the Aoxn compiler and language. Aoxn follows semver-ish
 minor bumps while pre-1.0: each minor version is a language milestone.
 
+## [Unreleased]
+
+### License: MITNC-1.1
+
+Project-original code and documentation are now source-available under the
+MIT + No Capture License (MITNC-1.1), replacing Apache-2.0. MITNC-1.1 is not
+an OSI-approved open-source license; it grants MIT-style rights to everyone
+except Excluded Parties defined by conduct-based rules in the license.
+Previously published releases remain under the license they shipped with;
+third-party components keep their own licenses (see
+`ide/THIRD-PARTY-NOTICES.md`). The compiler version and release tags are
+unchanged.
+
+### Documentation
+
+The English and Chinese README sections were reorganized around a quick start,
+an `enum`/`match` example, a command reference, platform notes, and clearly
+separated safety and selfhost limits.
+
 ## [0.55.0-snapshot-6] - 2026-12-19
 
 **Snapshot 6** is a pre-release tag; the compiler version stays 0.55.0. It
@@ -5719,4 +5738,3 @@ builtins, robustness) follow.
   flow, `print` builtin.
 - `Aoxn build / run / ir` CLI with `--json` diagnostics for AI agents.
 - Benchmarks: parity with `clang -O3` on identical algorithms.
-

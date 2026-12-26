@@ -3,6 +3,7 @@ name = "aoxn-ide"
 version = "0.1.0"
 description = "The Aoxn IDE — a native workbench for the Aoxn language"
 authors = ["Aoxn language"]
+license = "LicenseRef-MITNC-1.1"
 edition = "2021"
 rust-version = "1.77"
 

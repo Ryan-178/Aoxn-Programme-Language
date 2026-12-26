@@ -18,6 +18,7 @@ version = "0.55.0"
 default-run = "aoxn"
 edition = "2021"
 description = "Aoxn: AI-native compiled programming language"
+license = "LicenseRef-MITNC-1.1"
 
 # the compiler lib itself (src/) uses no external crates; this dependency is
 # linked for the `aoxn` binary only (pkg-management subcommands live in the
