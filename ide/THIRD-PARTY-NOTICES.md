@@ -1,8 +1,8 @@
 # Third-party notices — Aoxn IDE
 
-The Aoxn IDE is Apache-2.0 (see the repository `LICENSE`). Parts of its
-interface are adapted from the ZCode v3.17.2 source archive (`ZCode-main.zip`),
-which is Apache-2.0.
+Original Aoxn IDE code is source-available under MITNC-1.1 (see the repository
+`LICENSE`). Parts of its interface are adapted from the ZCode v3.17.2 source
+archive (`ZCode-main.zip`), which is Apache-2.0 and remains under that license.
 
 ## ZCode v3.17.2
 

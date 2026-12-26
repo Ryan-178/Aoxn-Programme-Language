@@ -2480,7 +2480,7 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   since v0.29.3)
 - Repo: github.com/Ryan-178/Aoxn-Programme-Language (canonical since
   2026-11-13; the old `AlonechatWorkspace/Aoxn-language` URL redirects
-  there); Apache-2.0.
+  there); MITNC-1.1 (source-available, not OSI open source).
   `ci.yml` has Windows/Linux jobs with explicit `cargo test -p aoxn --locked`
   and `cargo test -p aoxn-pkg --locked`; bare `cargo test` in this non-virtual
   workspace defaults to the root package, not the pkg member's own tests.

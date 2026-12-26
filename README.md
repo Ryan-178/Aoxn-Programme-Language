@@ -1,80 +1,106 @@
 # Aoxn
 
+**Statically typed. Python-style indentation. Compiled to native code through C.**
+
+[English](#english) · [中文](#中文)
+
 ## English
 
-**Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-6`
-(2026-12-19).** Aoxn is a statically typed
-native language with Python-style indentation. The Rust compiler emits ISO C
-and invokes external clang. The compiler library has zero external Rust crate
-or LLVM library dependencies; package-manager dependencies are locked separately.
+> **Compiler 0.55.0** · latest pre-release [`v0.55.0-snapshot-6`](https://github.com/Ryan-178/Aoxn-Programme-Language/releases/tag/v0.55.0-snapshot-6) (2026-12-19) · [MITNC-1.1](LICENSE) (source-available)
 
-The tree includes generics, value-copy structs/arrays, byte strings, dicts,
-nullable narrowing, function pointers, exceptions and namespaces. This snapshot
-includes sizeof/addr_of, a Python re subset, the closing stdlib batch
-(27 of 31 roadmap items implemented, four explicit decisions with substitutes),
-and the features accumulated since snapshot 5: f-string format specifiers
-(`f"{x:.2f}"`, `f"{n:08x}"`, `f"{n:b}"`), tuples with multiple assignment,
-list/dict comprehensions, the `aoxn test` runner, the hashed dict index, the
-deterministic fuzz suites, explicit non-escaping references (`ref T` / `ref x`,
-language-gaps A1), `TVec` (`stdlib/tvec`, A2), checked division + wrap-around
-overflow (D3), `inf`/`nan` literals + `to_bits`/`from_bits` (D4), `extern def`
-function-pointer callback parameters (C1), **`set[T]`** literals and operations
-(E7), **struct methods** (`def Type.name(self: Type, ...)` + `p.name(...)`,
-C4 method half), **operator overloading** (`def T.op_<name>(self: T, other)`
-protocol methods, C5), **`with` statements** (`with res as h:` + `def
-T.close(self: T)`, C6), **multiple array length parameters and `where`
-constraints** (B5), and **`enum` tagged unions with exhaustive `match` plus the
-`Any` runtime box** (B1). `docs/language-gaps.md` records what each closes and
-what remains (classes/traits, closures, generators, GC, reflection; array
-bounds stay unchecked by design).
-The TS front end is a subset, not a JS runtime. TOML package management, CSS
-assets, two API SDKs and a separate Tauri/Monaco IDE are included.
+Aoxn is an AI-native compiled language. It keeps Python-like indentation, `def`, `elif`, `#` comments and f-strings, adds strict static typing, and compiles through ISO C with external **clang**. The Rust compiler library has **zero external Rust crate dependencies and no LLVM dependency**; package-manager dependencies are locked separately.
 
-### Platforms and installation
+Snapshot 6 gathers the recent language work: `enum` tagged unions with exhaustive `match`, `Any`, `set[T]`, struct methods, operator overloading, `with` cleanup, multiple array-length parameters and `where` constraints, explicit non-escaping references (`ref`), `TVec`, integer division/remainder checks with wrap-around overflow, `inf`/`nan` literals, f-string format specifiers, tuples and multiple assignment, comprehensions, a hashed `dict`, and the `aoxn test` runner. See the [CHANGELOG](CHANGELOG.md) for details.
 
-Windows x86_64 is first-class; Linux compiler/portable-stdlib/X11 support dates
-to 0.46.0. **The Linux HTTP, installer, socket and doctor work is included and
-was natively validated on 2026-11-16**: PR #11 checks are green on Ubuntu
-22.04/24.04 x86_64, Ubuntu 24.04 ARM64, macOS and Windows. That run also found
-and fixed a Rust-bridge staging race (df4c3dd); a six-thread regression pins it.
-Alpine/musl, other distributions, and native Wayland remain unverified. Intel
-macOS has cross-check but no separate native evidence.
-[Platform support](docs/platform-support.md) is authoritative.
+### Quick start
 
-Windows uses the single-file Setup.exe, clang and MSVC-compatible tools;
--InstallClang explicitly enables toolchain downloads, disabled by default.
-Linux uses dist/install-linux.sh with Rust/cargo, clang and system C development
-tools. HTTP additionally needs rustc, libcurl development files and CA certificates.
-X11 requires X11/Xft/fontconfig development libraries and a display. macOS uses
-dist/install-macos.sh with Rust and Apple Command Line Tools; Cocoa/HTTP use
-opt-in Rust bridges. Linux binary archives can be built locally with
-`bash dist/package-linux.sh`; this snapshot's published artifact is the Windows
-installer. No native IDE package is claimed.
-
-From a Linux checkout (install Rust separately):
+You need Rust (stable) and clang on `PATH` (or set `AOXN_CLANG`); Windows also needs MSVC Build Tools for linking. `rustc` is optional and only needed for `.rs` imports.
 
 ```bash
-sudo apt-get install clang build-essential libcurl4-openssl-dev ca-certificates
-bash dist/install-linux.sh --prefix "$HOME/.local/aoxn"
-export PATH="$HOME/.local/aoxn/bin:$PATH"
-aoxn doctor
-aoxn run "$HOME/.local/aoxn/examples/hello.ax"
+git clone https://github.com/Ryan-178/Aoxn-Programme-Language.git
+cd Aoxn-Programme-Language
+cargo run --release -- run examples/hello.ax
+cargo run --release -- doctor
 ```
 
-The prefix must be an absolute dedicated directory. The complete stdlib tree,
-examples and installation docs are copied. --skip-build reuses target/release/aoxn
-without cargo. Profiles are untouched by default; --modify-path opts into a
-safely quoted PATH entry in ~/.profile. Doctor failure fails installation.
-No toolchain download is performed; cargo may fetch locked dependencies.
-See [installation](docs/install.md).
+A complete example, saved as `shape.ax`:
 
-### Linux HTTP and SDKs (since snapshot 5)
+```aoxn
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Point
 
-The HTTP layer dispatches Linux/macOS to net_curl_* helpers backed by system
-libcurl through the shared stdlib/net/http_macos_native.rs Rust bridge.
-Explicitly import the provider alongside the facade, raw transport or SDK:
+def area(s: Shape) -> float:
+    match s:
+        case Circle(r):
+            return 3.0 * r * r
+        case Rect(w, h):
+            return w * h
+        case Point:
+            return 0.0
 
-```python
+def main() -> int:
+    print(area(Shape.Circle(2.0)), area(Shape.Rect(3.0, 4.0)))
+    return 0
+```
+
+Run it with `cargo run --release -- run shape.ax`; it prints `12.000000 12.000000`. Once Aoxn is installed, use `aoxn` in place of `cargo run --release --`.
+
+### Language at a glance
+
+- **Values and types:** `int`, `float`, `bool`, `string` (immutable NUL-terminated bytes), fixed arrays `[T; N]`, value-copy structs and tuples, `dict[V]` (insertion-ordered, average O(1) lookup), `set[T]` (int/float/bool/string elements), `enum` tagged unions, nullable `T | None`, function pointers, and `Any` (runtime-tagged scalar boxes).
+- **Functions and generics:** annotated parameters, optional return annotation, trailing defaults, mutual recursion; monomorphized generics with type parameters, one or more array-length parameters, and `where` capability constraints (`Eq`, `Ord`, arithmetic, `Mod`, `Print`); struct methods `def Type.name(...)` and `op_*` operator overloading.
+- **Syntax:** Python-style blocks and comments; `if`/`elif`/`else`, `while`, `for`, `break`/`continue`, `match`; list, dict and set comprehensions; tuples and multiple assignment; conditional expressions; f-strings with format specifiers; `with` blocks.
+- **Strictness and errors:** no implicit `int`/`float` conversion or truthiness; bindings keep their type and cannot be shadowed; every non-void path must return; unreachable statements are rejected; `match` must be exhaustive. Errors use `raise`/`try`/`except`, `assert`, `exit`, and `Err` result values.
+- **Systems and interop:** `sizeof(T)`, `addr_of(x)`, explicit `ref` aliases; `extern def` C FFI with function-pointer callback parameters; `.rs` imports compiled with rustc; a TypeScript `.ts`/`.tsx` subset front end; and a `.css` asset pipeline.
+
+### Install and platforms
+
+- **Windows x86_64 (first-class).** Download `Aoxn-0.55.0-Setup.exe` from [Releases](https://github.com/Ryan-178/Aoxn-Programme-Language/releases) and double-click it, or pass `-Console` for a scripted install. By default it installs to `%LOCALAPPDATA%\aoxn`, adds `aoxn` to `PATH`, and finishes by running `aoxn doctor`. It downloads no toolchain by default; `-InstallClang` opts in. clang and MSVC Build Tools are still required to build and link your programs.
+- **Linux x86_64.** The compiler, portable standard library, and X11 UI backend have been supported since v0.46.0. With Rust/cargo, clang, and C development tools installed:
+
+  ```bash
+  # Debian/Ubuntu prerequisites; install Rust separately.
+  sudo apt-get install clang build-essential libcurl4-openssl-dev ca-certificates
+  bash dist/install-linux.sh --prefix "$HOME/.local/aoxn"
+  export PATH="$HOME/.local/aoxn/bin:$PATH"
+  aoxn doctor
+  aoxn run "$HOME/.local/aoxn/examples/hello.ax"
+  ```
+
+  `--prefix` must be an absolute, dedicated directory. `--skip-build` reuses `target/release/aoxn`. Shell profiles are untouched unless `--modify-path` is passed. A failed `doctor` fails the install. The installer downloads no toolchains, though cargo may fetch locked dependencies. The X11 backend additionally needs X11/Xft/fontconfig development packages and a display. The Linux HTTP, installer, socket, and doctor work was natively validated on 2026-11-16 on Ubuntu 22.04/24.04 x86_64 and Ubuntu 24.04 ARM64. See [installation](docs/install.md).
+- **macOS (source port).** Use Rust and the Xcode Command Line Tools, then run `bash dist/install-macos.sh`. The macOS core has native Apple Silicon CI validation; Intel is cross-checked only. Cocoa UI and libcurl HTTP are provided through opt-in Rust bridges. No single-file macOS installer or packaged native IDE is claimed.
+- **Not yet verified:** Alpine/musl, other Linux distributions, and native Wayland. [Platform support](docs/platform-support.md) is authoritative.
+
+### Command line
+
+| Command | What it does |
+|---|---|
+| `aoxn run <file> [-- args]` | Compile and run; shares the executable cache with `build` |
+| `aoxn build <file> -o <exe>` | Emit a native executable (`clang -O3` by default) |
+| `aoxn check <file>` | Type-check only; never invokes clang or rustc |
+| `aoxn c <file>` | Print the generated C; never invokes clang |
+| `aoxn test <path>` | Run a file's top-level `def test_*`, or every `test_*.ax` directly inside a directory; prints `SUMMARY files=N failed_suites=M` |
+| `aoxn symbols <file>` | List top-level declarations, signatures, positions, and imports; never invokes clang |
+| `aoxn doctor [--json]` | Check the toolchain and standard library, then run a smoke test |
+| `aoxn pkg <cmd>` | Package-manager commands (beta) |
+
+Use `--O0` through `--O3` for clang optimization (default `O3`), `-l`/`-L` for link inputs, and `--json` for machine-readable diagnostics (for example, `aoxn run bad.ax --json`). `check`, `c`, and `symbols` do not invoke clang or rustc. `build` and `run` need clang, plus rustc for `.rs`; `test` discovers tests without clang, then builds and runs them like `build`.
+
+Tool overrides are `AOXN_CLANG` and `AOXN_RUSTC`; `AOXN_HOME` and `AOXN_STDLIB` select paths; `AOXN_NO_CACHE=1` disables the build/run cache, and `AOXN_CACHE_DIR` relocates it.
+
+### Standard library, packages and IDE
+
+- **Standard library.** Most modules are written in Aoxn itself. Beyond the core are modules for math, time and dates; paths, files, processes and globs; JSON, CSV, regex, Base64, hashing and HMAC; containers and sequence helpers (`Vec`, `TVec`, `Deque`, `collections`, `itertools`); threads and futures; sockets, HTTP and URLs; argparse, logging and unittest; Win32/X11/Cocoa UI backends; and OpenAI and Anthropic API SDKs. See [standard library](docs/stdlib.md).
+- **Packages.** `aoxn pkg` is a beta package manager with TOML `aoxn.toml` and `aoxn.lock`, `aox_modules/`, directory/git/read-only HTTP registries, PubGrub resolution, and trust, audit, list, freeze and dependency-tree commands. See [package manager](docs/pkg-manager.md).
+- **IDE and front ends.** The separate Tauri + Monaco IDE lives under `ide/`; no packaged native app is claimed. The TypeScript `.ts`/`.tsx` front end is a subset, not a JavaScript runtime, and `.css` files go through the asset pipeline. See [IDE](docs/ide.md) and [TypeScript subset](docs/ts-m1-spec.md).
+
+### Linux HTTP provider
+
+On Linux, HTTP and SDK programs must explicitly import the libcurl provider alongside `stdlib/net`:
+
+```aoxn
 import * from "stdlib/net"
 import * from "stdlib/net/http_linux"
 
@@ -87,160 +113,197 @@ def main() -> int:
     return 0
 ```
 
-Save as app.ax; run `aoxn run app.ax` or `cargo run -- run app.ax`. Linux needs
-rustc and libcurl development/link files, **not -l winhttp**; rustc propagates
--lcurl. Missing provider imports can produce unresolved aoxn_http_* symbols at
-link time, not a guaranteed runtime error. macOS uses stdlib/net/http_macos;
-Windows retains WinHTTP and -l winhttp without either provider. The selfhost
-CLI cannot load .rs imports. See [OpenAI](docs/openai-sdk.md) and
-[Anthropic](docs/anthropic-sdk.md).
+This needs rustc, libcurl development/link files, and CA certificates. rustc propagates `-lcurl`; do not pass `-l winhttp`. Omitting the provider can produce unresolved `aoxn_http_*` symbols at link time, not a guaranteed runtime error. macOS uses `stdlib/net/http_macos`; Windows keeps WinHTTP and `-l winhttp` without an extra provider. The selfhost CLI cannot load `.rs` providers. See the [OpenAI](docs/openai-sdk.md) and [Anthropic](docs/anthropic-sdk.md) SDK docs.
 
-### Development and boundaries
+### Safety and scope
+
+- **Not a sandbox.** Compiling and running Aoxn code uses your user permissions. Imports read files, the asset pipeline writes files, `.rs` imports compile a whole Rust file, and FFI, network and threads are not isolated. Run untrusted projects inside OS or container isolation.
+- **Memory model.** There is no GC, and string concatenation leaks. Strings are NUL-terminated bytes; out-of-range indexing returns an empty string and slices clamp to bounds. Arrays and raw memory are unchecked. `addr_of` performs no lifetime checks; `TVec` element addresses expire on growth. `dict`, `set` and `enum` values are shared heap handles (`set` elements are int/float/bool/string; `Any` boxes scalars only). `ref` guarantees only non-escape and definite initialization: there is no borrow checker, and indexing through a reference is unchecked.
+- **Untrusted input and tooling.** Malformed source is expected to produce diagnostics, never a compiler panic; fixed-seed fuzz suites pin this for the lexer, resolver, checker and C emitter. Regex has no step budget. Writable caches and tool paths are trusted configuration.
+- **Self-hosting is a subset.** The Rust CLI remains the production entry point. Selfhost parity and fixed-point checks cover subsets, not full equivalence. Namespace/selective imports, defaults, `sizeof`/`addr_of`, tuples, comprehensions, `ref`, `set`, methods, operator overloading, `with`, multiple array-length parameters, `where`, `enum`/`match`, `Any`, `TVec`, `.rs`/CSS imports, and `test`/package commands are outside the selfhost surface and are clearly refused. See [selfhost notes](docs/selfhost.md).
+- **Out of scope.** Classes/inheritance/traits, closures/lambdas, generators, GC and reflection are not part of the language; array bounds remain unchecked by design. The TypeScript front end is a subset, not a JavaScript runtime.
+
+### Development and verification
 
 ```bash
-cargo build --release --locked --bin aoxn
-cargo run -- check examples/fib.ax
-cargo run -- c examples/fib.ax
-cargo run -- build examples/fib.ax -o fib
-cargo run -- test examples/test_demo.ax
-cargo run -- doctor --json
 cargo test -p aoxn --locked
+bash run_pkg_tests.sh          # Windows package suite (Smart App Control workaround)
+
+# Other platforms:
 cargo test -p aoxn-pkg --locked
+
+# IDE checks, run separately:
+pnpm --dir ide test
+pnpm --dir ide typecheck
+cargo test --manifest-path ide/src-tauri/Cargo.toml
 ```
 
-Measured on this tree (2026-12-19, Windows x86_64, clang 23.1.0):
-`cargo test -p aoxn --no-fail-fast` passed 490 tests with 0 failures (264 of
-them in `tests/pipeline.rs`), and the package suite -- `bash run_pkg_tests.sh`,
-the Smart App Control workaround -- passed 116 tests with 0 failures. That is
-one machine's run of the compiler and package crates, not a security audit,
-and it says nothing about CI. IDE checks run separately:
-`pnpm --dir ide test`, `pnpm --dir ide typecheck`, and
-`cargo test --manifest-path ide/src-tauri/Cargo.toml`.
+Snapshot 6 release validation (2026-12-19, Windows x86_64, clang 23.1.0): **490 compiler tests passed, 0 failed** (including 264 in `tests/pipeline.rs`) and **116 package-manager tests passed, 0 failed**. This is one machine's test record, not a security audit. See the [CHANGELOG](CHANGELOG.md) for CI coverage.
 
-check/c/symbols do not invoke clang/rustc; test discovers tests without clang,
-then builds and runs them like build. test also accepts a directory and runs
-each test_*.ax directly inside it (sorted, no recursion), continuing past
-failing suites and ending with SUMMARY files=N failed_suites=M. build/run need
-clang, .rs additionally
-needs rustc. --O0 through --O3 select clang optimization (default O3).
-AOXN_CLANG/AOXN_RUSTC select tools; AOXN_HOME/AOXN_STDLIB select paths;
-AOXN_NO_CACHE=1 disables the build/run cache and AOXN_CACHE_DIR relocates it.
-C externs are fixed-arity (function-pointer parameters are real C
-function pointers); int is C long long, bool is C int. Rust bindings
-accept exact scalar ABI pairs. Strings are NUL-terminated bytes; string bounds
-clamp but arrays/raw memory are unchecked. Concatenation leaks; no GC or
-sandbox exists; `addr_of` performs no lifetime checks. `addr_of` takes every
-lvalue (a string / dict / function pointer address is the slot holding the
-value; a `T | None` address is the tagged carrier; a reference variable's
-address is the object it names). `TVec` (`stdlib/tvec`) is a
-growable array of any one type: elements are `memcpy`'d in `sizeof(T)`-byte
-strides, indexing is unchecked C-style, an element address dies at the next
-growth, and a bare `None` cannot be pushed (declare a `T | None` variable).
-A `set[T]` handle shares its table across copies; its element type is int /
-float / bool / string. An `enum` value is a heap handle (a tag + a union of
-variant payloads), so an enum may recurse; `match` is exhaustive.
-`Any` is a runtime-tagged scalar box (int / float / bool / string only).
-A `ref` parameter or binding is a checked
-alias, not a safety net: the compiler guarantees exactly two things -- it
-cannot outlive the call or the function it was bound in, and a reference
-binding is proved bound at every use (no read or write goes through an
-uninitialised pointer) -- and nothing else (indexing through one is as
-unchecked as `xs[i]`, and two references to one object are the programmer's
-job -- there is no borrow checker). Selfhost parity/fixed-point checks cover
-subsets, not full equivalence. Namespace/selective imports, defaults,
-sizeof/addr_of, tuples, comprehensions, references, `set[T]`, struct methods,
-operator overloading, `with`, multiple length params, `where` constraints,
-`enum`/`match`, `Any`, .rs/CSS imports and package
-commands remain outside the selfhost surface (tuple and comprehension syntax
-are clean stage-2 parse errors; `ref`, `set`, methods, `with`, `where`, `enum`,
-`match` and `Any` are refused by name; the `stdlib/tvec` module is outside as
-a whole, since it is written with `ref`, `sizeof` and `addr_of`); the Rust CLI
-is the production entry point.
+### License
 
-References: [spec](docs/spec.md), [stdlib](docs/stdlib.md),
-[Rust interop](docs/rust-interop.md), [C compatibility](docs/c-compatibility.md),
-[package manager](docs/pkg-manager.md), [IDE](docs/ide.md),
-[security](SECURITY.md), [changelog](CHANGELOG.md). docs/ is maintained; wiki/
-is frozen historical material. License: [Apache-2.0](LICENSE).
+Aoxn's original code and documentation are source-available under the [MIT + No Capture License (MITNC-1.1)](LICENSE), not an OSI-approved open-source license. It grants MIT-style rights to use, copy, modify, distribute and sell the work, except to Excluded Parties defined by the license's conduct-based rules. The [official MITNC-1.1 text](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE) is the reference. Third-party components keep their own licenses (see [IDE third-party notices](ide/THIRD-PARTY-NOTICES.md)).
+
+### Documentation
+
+| Topic | Documents |
+|---|---|
+| Language | [Language specification](docs/spec.md) · [Language gaps and roadmap](docs/language-gaps.md) |
+| Libraries and tools | [Standard library](docs/stdlib.md) · [Package manager](docs/pkg-manager.md) · [IDE](docs/ide.md) |
+| Platforms and interop | [Installation](docs/install.md) · [Platform support](docs/platform-support.md) · [Rust interop](docs/rust-interop.md) · [C compatibility](docs/c-compatibility.md) · [Selfhost](docs/selfhost.md) |
+| Project | [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [License (MITNC-1.1)](LICENSE) |
+
+`docs/` is maintained. `wiki/` is frozen historical material.
+
+---
 
 ## 中文
 
-**编译器 0.55.0，已发布预发布标签 `v0.55.0-snapshot-6`（2026-12-19）。**
-Aoxn 使用 Python 风格
-缩进与静态类型，Rust 编译器生成 ISO C，再调用 clang。编译器库无外部 Rust crate
-或 LLVM 库依赖。语言支持泛型、值复制结构体/数组、字节字符串、字典、可空收窄、
-函数指针、异常和命名空间。本快照含 sizeof/addr_of、re 子集及标准库收尾：
-31 项中 27 项有实现，4 项明确不做并提供替代，不是完整 Python 兼容。本快照还包含
-自快照 5 以来并入的：f-string 格式化说明符
-（`f"{x:.2f}"`、`f"{n:08x}"`、`f"{n:b}"`）、元组/多返回值、列表/字典推导式、
-`aoxn test` 测试运行器、字典哈希索引、固定种子的模糊测试套件、显式且不可逃逸的引用
-（`ref T` / `ref x`，language-gaps A1）、`TVec`（`stdlib/tvec`，A2）、受检查的除法
-与回绕溢出（D3）、`inf`/`nan` 字面量与 `to_bits`/`from_bits`（D4）、`extern def`
-的真实 C 函数指针回调参数（C1）、**`set[T]`** 字面量与运算（E7）、**结构体方法**
-（`def Type.name(self: Type, ...)` + `p.name(...)`，C4 的方法部分）、**运算符重载**
-（`def T.op_<name>(self: T, other)` 协议方法，C5）、**`with` 语句**
-（`with res as h:` + `def T.close(self: T)`，C6）、**多个数组长度参数与 `where` 约束**
-（B5）、以及 **`enum` 可标记联合与穷尽的 `match` 加 `Any` 运行时盒**（B1）。
-各条闭合了什么、还剩什么（类/接口、闭包、生成器、GC、反射；数组下标按设计仍不检查）
-记在 `docs/language-gaps.md`。TS 前端为子集，另有 TOML 包管理、CSS、两个 SDK 和独立
-IDE。
+> **编译器 0.55.0** · 最新预发布 [`v0.55.0-snapshot-6`](https://github.com/Ryan-178/Aoxn-Programme-Language/releases/tag/v0.55.0-snapshot-6)（2026-12-19）· [MITNC-1.1](LICENSE)（源码可用）
 
-Windows 为一等平台，Linux 编译器/可移植标准库/X11 自 0.46.0 起受支持。
-**本批 Linux HTTP、安装器、socket、doctor 改动已包含，并于 2026-11-16 原生验证**：
-PR #11 的 Ubuntu 22.04/24.04 x86_64、Ubuntu 24.04 ARM64、macOS 与 Windows
-检查全绿；该轮运行还发现并修复了 Rust 桥暂存目录竞争（df4c3dd），并有六线程
-回归钉住。Alpine/musl、其他发行版与原生 Wayland 仍未验证；Intel macOS 仅有
-交叉检查，无独立原生证据。[平台支持](docs/platform-support.md)为准。
+Aoxn 是一门 AI 原生编译语言。它保留 Python 风格的缩进、`def`、`elif`、`#` 注释与 f-string，同时采用严格的静态类型；编译器由 Rust 编写，先生成 ISO C，再调用外部 **clang** 编译并链接。编译器库**不依赖任何外部 Rust crate，也不依赖 LLVM**；包管理器的依赖单独锁定。
 
-Windows 安装器默认不下载工具链，-InstallClang 才启用；链接需 clang/MSVC 工具。
-Linux 自备 Rust/cargo、clang、系统 C 开发环境；HTTP 另需 rustc、libcurl 开发文件
-和 CA 证书；GUI 另需 X11/Xft/fontconfig 与显示服务。macOS 使用源码安装器、Rust
-和 Apple Command Line Tools。Linux 可执行 `bash dist/package-linux.sh` 本地构建
-二进制归档；本快照发布的产物为 Windows 安装器。不声明原生 IDE 包。
+snapshot 6 汇总了近期语言工作：带穷尽 `match` 的 `enum` 可标记联合、`Any`、`set[T]`、结构体方法、运算符重载、`with` 自动清理、多数组长度参数与 `where` 约束、显式非逃逸引用（`ref`）、`TVec`、整数除法/取余检查与回绕溢出、`inf`/`nan` 字面量、f-string 格式说明符、元组与多重赋值、推导式、哈希 `dict`，以及 `aoxn test` 测试运行器。详见[变更日志](CHANGELOG.md)。
 
-执行英文节安装命令：`bash dist/install-linux.sh --prefix "$HOME/.local/aoxn"`，
-再设置 PATH 并运行 doctor。前缀须为绝对路径专用目录。复制完整标准库树/示例/文档；
---skip-build 复用 target/release/aoxn，无需 cargo；默认不改配置，--modify-path 才
-安全引用后追加 PATH 至 ~/.profile；doctor 失败即安装失败。脚本不下载工具链，cargo
-可能下载锁定依赖。[安装](docs/install.md)有完整说明。
+### 快速开始
 
-Linux HTTP 与 SDK 应用必须额外添加 `import * from "stdlib/net/http_linux"`。
-英文节有完整 app.ax，运行 `aoxn run app.ax`。公共 HTTP 层调用 net_curl_*，共享
-http_macos_native.rs 的系统 libcurl Rust 桥，需要 rustc 和 libcurl 开发/链接文件，
-不传 -l winhttp，-lcurl 由 rustc 传播。漏导入可能链接报 aoxn_http_* 未定义，不保证
-返回运行时错误。macOS 改用 stdlib/net/http_macos；Windows 仍用 WinHTTP 和
--l winhttp，无需 provider。自举 CLI 不支持 .rs 导入。
+需要 Rust（stable）以及 `PATH` 中的 clang（或设置 `AOXN_CLANG`）；Windows 还需要 MSVC Build Tools 才能链接。`rustc` 是可选项，仅 `.rs` 导入需要。
 
-本树实测（2026-12-19，Windows x86_64，clang 23.1.0）：
-`cargo test -p aoxn --no-fail-fast` 490 项全过、0 失败（其中 `tests/pipeline.rs`
-264 项）；包管理器套件（`bash run_pkg_tests.sh`，Smart App Control 规避脚本）
-116 项全过、0 失败。这是编译器与包两个 crate 在单机上的一次运行，不是安全审计，
-也不代表 CI。check/c/symbols
-不调用工具链；test 的发现阶段不需要 clang，随后像 build 一样编译并运行；build/run
-需 clang，.rs 另需 rustc。--O0 至 --O3 默认 O3；
-AOXN_CLANG/AOXN_RUSTC 指定工具，AOXN_HOME/AOXN_STDLIB 指定路径，AOXN_NO_CACHE=1
-禁用缓存，AOXN_CACHE_DIR 迁移缓存。C extern 固定参数（函数指针参数就是真正的 C
-函数指针），int 对应 C long long，bool 对应 C int；Rust 桥只接受精确标量 ABI。
-字符串是 NUL 结尾字节，字符串边界 clamp，
-数组/裸内存不检查；拼接泄漏，无 GC、无沙箱，addr_of 无生命周期检查。`addr_of`
-接受任意左值（string / dict / 函数指针取到的是装着值的槽；`T | None` 取到的是带
-tag 的载体；引用变量取到的是它所指的对象）。`TVec`（`stdlib/tvec`）是
-任意一个类型的可增长数组：元素按 `sizeof(T)` 步长 `memcpy`，下标不检查，
-元素地址在下次扩容时失效，裸 `None` 不能直接 push（先声明 `T | None` 变量）。
-`set[T]` 句柄的副本共享同一张表，元素类型为 int / float / bool / string。`enum`
-值是堆句柄（tag + 各变体载荷的 union），因此可以递归；`match` 必须穷尽。`Any`
-是运行时标记的标量盒（只装 int / float / bool / string）。
-`ref`
-参数/绑定是受检查的别名，不是安全网：编译器恰好保证两件事——它活不过那次调用或所在
-函数，且引用绑定在每个使用点都已证明绑定（不会有读写穿过未初始化的指针）——除此之外
-不保证任何事：经引用的下标与 `xs[i]` 一样不检查，指向同一对象的两个引用由程序员
-负责（没有借用检查）。自举固定点
-与直接 C 比较只覆盖测试子集；命名空间/选择性导入、默认参数、sizeof/addr_of、
-元组、推导式（stage-2 解析器给出干净的语法错误）、引用（`ref` 是上下文词，
-stage-2 解析器点名拒绝）、`set`、方法、`with`、`where`、`enum`、`match`、`Any`、
-整个 `stdlib/tvec` 模块（用 `ref`/`sizeof`/`addr_of`
-写成，只导入它也是两阶段都拒绝）、.rs/CSS 导入、`test` 和包命令
-在其范围外，生产入口仍为 Rust CLI。
+```bash
+git clone https://github.com/Ryan-178/Aoxn-Programme-Language.git
+cd Aoxn-Programme-Language
+cargo run --release -- run examples/hello.ax
+cargo run --release -- doctor
+```
 
-参阅[规范](docs/spec.md)、[标准库](docs/stdlib.md)、[安全政策](SECURITY.md)、
-[变更日志](CHANGELOG.md)。docs/ 随树更新，wiki/ 已冻结。
+一个完整示例，保存为 `shape.ax`：
+
+```aoxn
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Point
+
+def area(s: Shape) -> float:
+    match s:
+        case Circle(r):
+            return 3.0 * r * r
+        case Rect(w, h):
+            return w * h
+        case Point:
+            return 0.0
+
+def main() -> int:
+    print(area(Shape.Circle(2.0)), area(Shape.Rect(3.0, 4.0)))
+    return 0
+```
+
+运行 `cargo run --release -- run shape.ax`，输出 `12.000000 12.000000`。安装 Aoxn 后，可用 `aoxn` 替代上面的 `cargo run --release --`。
+
+### 语言速览
+
+- **值与类型：** `int`、`float`、`bool`、`string`（不可变的 NUL 结尾字节串）、定长数组 `[T; N]`、值复制的结构体与元组、保持插入顺序且平均 O(1) 查找的 `dict[V]`、`set[T]`（元素限 int/float/bool/string）、`enum` 可标记联合、可空 `T | None`、函数指针，以及只装箱运行时标量的 `Any`。
+- **函数与泛型：** 参数必须标注类型，返回类型可省略，支持尾随默认参数与相互递归；泛型单态化，支持类型参数、一个或多个数组长度参数与 `where` 能力约束（`Eq`、`Ord`、算术、`Mod`、`Print`）；支持结构体方法 `def Type.name(...)` 与 `op_*` 运算符重载。
+- **语法：** Python 风格的块与注释；`if`/`elif`/`else`、`while`、`for`、`break`/`continue`、`match`；列表、字典与集合推导式；元组与多重赋值；条件表达式；带格式说明符的 f-string；`with` 块。
+- **严格性与错误：** 不做 `int`/`float` 隐式转换，条件必须是 `bool`，没有隐式真值判断；绑定类型固定且不可遮蔽；所有非 void 路径必须返回；拒绝不可达语句；`match` 必须穷尽。错误处理使用 `raise`/`try`/`except`、`assert`、`exit` 与 `Err` 结果值。
+- **系统与互操作：** `sizeof(T)`、`addr_of(x)`、显式 `ref` 别名；`extern def` C FFI（支持函数指针回调参数）；`.rs` 导入（由 rustc 编译）；TypeScript `.ts`/`.tsx` 子集前端；`.css` 资源管道。
+
+### 安装与平台
+
+- **Windows x86_64（一等平台）：** 从 [Releases](https://github.com/Ryan-178/Aoxn-Programme-Language/releases) 下载 `Aoxn-0.55.0-Setup.exe` 并双击安装，脚本安装可传 `-Console`。默认安装到 `%LOCALAPPDATA%\aoxn`，把 `aoxn` 加入 `PATH`，最后运行 `aoxn doctor`。默认不下载工具链，`-InstallClang` 才显式启用；编译和链接程序仍需 clang 与 MSVC Build Tools。
+- **Linux x86_64：** 自 v0.46.0 起支持编译器、可移植标准库与 X11 界面后端。准备 Rust/cargo、clang 与 C 开发工具后运行：
+
+  ```bash
+  # Debian/Ubuntu 依赖；Rust 请另行安装。
+  sudo apt-get install clang build-essential libcurl4-openssl-dev ca-certificates
+  bash dist/install-linux.sh --prefix "$HOME/.local/aoxn"
+  export PATH="$HOME/.local/aoxn/bin:$PATH"
+  aoxn doctor
+  aoxn run "$HOME/.local/aoxn/examples/hello.ax"
+  ```
+
+  `--prefix` 必须是绝对路径的专用目录；`--skip-build` 复用 `target/release/aoxn`。默认不改 shell 配置，传 `--modify-path` 才会向 `~/.profile` 追加经安全引用的 PATH。`doctor` 失败会导致安装失败。安装器不下载工具链，但 cargo 仍可能拉取锁定依赖。X11 后端另需 X11/Xft/fontconfig 开发包与显示服务。Linux 的 HTTP、安装器、socket 与 doctor 改动已于 2026-11-16 在 Ubuntu 22.04/24.04 x86_64 与 Ubuntu 24.04 ARM64 上原生验证。详见[安装文档](docs/install.md)。
+- **macOS（源码移植）：** 准备 Rust 与 Xcode Command Line Tools，然后运行 `bash dist/install-macos.sh`。macOS 核心已有 Apple Silicon 原生 CI 验证，Intel 仅做交叉检查；Cocoa UI 与 libcurl HTTP 通过可选的 Rust 桥接提供。不提供单文件安装包，也不声明已打包原生 IDE。
+- **尚未验证：** Alpine/musl、其他 Linux 发行版与原生 Wayland。以[平台支持](docs/platform-support.md)为准。
+
+### 命令行
+
+| 命令 | 作用 |
+|---|---|
+| `aoxn run <file> [-- args]` | 编译并运行；与 `build` 共用可执行文件缓存 |
+| `aoxn build <file> -o <exe>` | 生成原生可执行文件（默认 `clang -O3`） |
+| `aoxn check <file>` | 仅做类型检查，不调用 clang 或 rustc |
+| `aoxn c <file>` | 打印生成的 C，不调用 clang |
+| `aoxn test <path>` | 运行文件内顶层 `def test_*`；传目录则依次运行直接子级中每个 `test_*.ax`，结束打印 `SUMMARY files=N failed_suites=M` |
+| `aoxn symbols <file>` | 列出顶层声明、签名、位置与导入，不调用 clang |
+| `aoxn doctor [--json]` | 检查工具链与标准库，并运行冒烟测试 |
+| `aoxn pkg <cmd>` | 包管理器子命令（beta） |
+
+`--O0` 到 `--O3` 选择 clang 优化级别（默认 `O3`），`-l`/`-L` 传递链接参数，`--json` 输出机器可读诊断（如 `aoxn run bad.ax --json`）。`check`、`c`、`symbols` 不调用 clang/rustc；`build`、`run` 需要 clang，`.rs` 另需 rustc；`test` 的发现阶段不需要 clang，随后像 `build` 一样编译并运行。
+
+`AOXN_CLANG`/`AOXN_RUSTC` 指定工具，`AOXN_HOME`/`AOXN_STDLIB` 指定路径，`AOXN_NO_CACHE=1` 禁用构建/运行缓存，`AOXN_CACHE_DIR` 迁移缓存目录。
+
+### 标准库、包管理与 IDE
+
+- **标准库：** 大部分模块用 Aoxn 自身编写。核心库之外还有数学、时间与日期；路径、文件、进程与 glob；JSON、CSV、正则、Base64、哈希与 HMAC；容器与序列工具（`Vec`、`TVec`、`Deque`、`collections`、`itertools`）；线程与任务（`threading`、`futures`）；socket、HTTP 与 URL；参数解析、日志与单元测试；Win32/X11/Cocoa 界面后端；以及 OpenAI 与 Anthropic API SDK。见[标准库文档](docs/stdlib.md)。
+- **包管理：** `aoxn pkg`（beta）使用 TOML 格式的 `aoxn.toml` 与 `aoxn.lock`、`aox_modules/`，支持目录/git/只读 HTTP 仓库与 PubGrub 解析，并提供信任、审计、列表、冻结和依赖树等命令。见[包管理器文档](docs/pkg-manager.md)。
+- **IDE 与前端：** 独立的 Tauri + Monaco IDE 位于 `ide/` 下，不声明已打包原生应用。TypeScript `.ts`/`.tsx` 前端是子集，不是 JavaScript 运行时；`.css` 文件走资源管道。见 [IDE 文档](docs/ide.md) 与 [TypeScript 子集](docs/ts-m1-spec.md)。
+
+### Linux HTTP 说明
+
+在 Linux 上，HTTP 与 SDK 程序必须在 `stdlib/net` 之外显式导入 libcurl provider：
+
+```aoxn
+import * from "stdlib/net"
+import * from "stdlib/net/http_linux"
+
+def main() -> int:
+    r = http_get("https://example.com")
+    if not http_ok(r):
+        print(r.errmsg)
+        return 1
+    print(r.status)
+    return 0
+```
+
+这需要 rustc、libcurl 开发与链接文件以及 CA 证书。`-lcurl` 由 rustc 自动传递，不要传 `-l winhttp`。漏导入 provider 可能在链接时留下未定义的 `aoxn_http_*` 符号，并不保证变成运行时错误。macOS 使用 `stdlib/net/http_macos`；Windows 保持 WinHTTP，无需额外 provider，仍传 `-l winhttp`。自举 CLI 无法加载 `.rs` provider。见 [OpenAI](docs/openai-sdk.md) 与 [Anthropic](docs/anthropic-sdk.md) SDK 文档。
+
+### 安全与边界
+
+- **不是沙箱。** 编译与运行 Aoxn 代码均使用当前用户权限。导入会读取文件，资源管道会写文件，`.rs` 导入会编译整个 Rust 文件，FFI、网络与线程同样不受隔离。运行不可信项目请使用操作系统沙箱或容器。
+- **内存模型。** 没有 GC，字符串拼接会泄漏。字符串是以 NUL 结尾的字节串，越界索引返回空串，切片边界会夹取；数组与裸内存不检查下标。`addr_of` 不做生命周期检查；`TVec` 元素地址在下次扩容后失效；`dict`、`set` 与 `enum` 是共享堆句柄（`set` 元素限 int/float/bool/string，`Any` 只装箱标量）。`ref` 只保证不可逃逸与必定已初始化：没有借用检查器，经引用做下标同样不检查。
+- **不可信输入与工具链。** 畸形源码应作为诊断上报，不能令编译器 panic；固定种子的模糊测试套件已覆盖词法器、解析器、类型检查器与 C 生成器。正则没有步数预算。可写缓存与工具路径属于受信配置。
+- **自举只覆盖子集。** 生产入口仍是 Rust CLI；自举实现与固定点、直接 C 比较只覆盖部分功能，并非全功能等价。命名空间/选择性导入、默认参数、`sizeof`/`addr_of`、元组、推导式、`ref`、`set`、方法、运算符重载、`with`、多数组长度参数、`where`、`enum`/`match`、`Any`、`TVec`、`.rs`/CSS 导入，以及 `test` 与包管理命令都在自举范围之外，会被明确拒绝。见[自举文档](docs/selfhost.md)。
+- **不在范围内。** 类/继承/trait、闭包/lambda、生成器、GC 与反射不属于该语言；数组边界按设计仍不检查。TypeScript 前端只是子集，不是 JavaScript 运行时。
+
+### 开发与验证
+
+```bash
+cargo test -p aoxn --locked
+bash run_pkg_tests.sh          # Windows 包管理器套件（Smart App Control 规避脚本）
+
+# 其他平台：
+cargo test -p aoxn-pkg --locked
+
+# IDE 检查单独运行：
+pnpm --dir ide test
+pnpm --dir ide typecheck
+cargo test --manifest-path ide/src-tauri/Cargo.toml
+```
+
+snapshot 6 发布验证记录（2026-12-19，Windows x86_64，clang 23.1.0）：**编译器 490 项通过、0 失败**（其中 `tests/pipeline.rs` 264 项），**包管理器 116 项通过、0 失败**。这是单机测试记录，不是安全审计；CI 覆盖情况见[变更日志](CHANGELOG.md)。
+
+### 许可证
+
+Aoxn 原创代码与文档采用 [MIT + No Capture 许可证（MITNC-1.1）](LICENSE) 授权，属于源码可用许可，并非 OSI 认可的开源许可证。除许可证按行为规则明确排除的主体外，授予使用、复制、修改、分发与销售等 MIT 式权利；以[官方 MITNC-1.1 原文](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)为准。第三方组件保留各自许可证（见 [IDE 第三方声明](ide/THIRD-PARTY-NOTICES.md)）。
+
+### 文档
+
+| 主题 | 文档 |
+|---|---|
+| 语言 | [语言规范](docs/spec.md) · [语言缺口与路线图](docs/language-gaps.md) |
+| 库与工具 | [标准库](docs/stdlib.md) · [包管理器](docs/pkg-manager.md) · [IDE](docs/ide.md) |
+| 平台与互操作 | [安装](docs/install.md) · [平台支持](docs/platform-support.md) · [Rust 互操作](docs/rust-interop.md) · [C 兼容性](docs/c-compatibility.md) · [自举](docs/selfhost.md) |
+| 项目 | [安全政策](SECURITY.md) · [变更日志](CHANGELOG.md) · [许可证（MITNC-1.1）](LICENSE) |
+
+`docs/` 持续维护；`wiki/` 是已冻结的历史材料。

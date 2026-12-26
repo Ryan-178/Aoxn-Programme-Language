@@ -20,6 +20,9 @@ validated on 2026-11-16 (PR #11: Ubuntu 22.04/24.04 x86_64, Ubuntu 24.04 ARM64,
 macOS, Windows); Alpine/musl and native Wayland remain unverified. See
 [platform support](docs/platform-support.md).
 
+Aoxn is source-available under the [MITNC-1.1 license](LICENSE), not an
+OSI-approved open-source license; the security process below is unchanged.
+
 Report privately to **[REDACTED]** before disclosure. Include commit,
 platform, doctor output, minimal input, commands, behavior and impact; for
 miscompilation attach generated C and O0 reproduction. Redact secrets/private
@@ -174,6 +177,8 @@ ide/src-tauri/audit.toml, not newly endorsed by this update.
 本批 HTTP/安装器/socket/doctor 已由 2026-11-16 PR #11 原生验证（Ubuntu
 22.04/24.04 x86_64、Ubuntu 24.04 ARM64、macOS、Windows）；Alpine/musl 与原生
 Wayland 仍未验证；Intel macOS 无独立原生证据。
+Aoxn 采用[源码可用的 MITNC-1.1 许可证](LICENSE)，并非 OSI 认可的开源许可证；
+以下安全流程不变。
 漏洞先私信 **[REDACTED]**，附提交/平台/doctor/最小输入/命令/影响，误编译
 附 C/O0 复现，脱敏并说明署名，可协商加密。目标 3 工作日确认、10 工作日初评，
 确认后 90 天或修复时披露（先到者）；紧急问题优先，利用中可提前提示，署名须同意，无奖金。
