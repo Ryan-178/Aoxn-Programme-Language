@@ -45,6 +45,8 @@ pub enum Tok {
     Match,
     /// `case Variant(a, b):` — one arm of a `match` (unreleased, B1)
     Case,
+    /// `lambda x: ...` — an anonymous closure expression (unreleased, C2)
+    Lambda,
     TyInt,
     TyFloat,
     TyBool,
@@ -413,6 +415,9 @@ impl<'c> Lexer<'c> {
             "enum" => Tok::Enum,
             "match" => Tok::Match,
             "case" => Tok::Case,
+            // anonymous closures (unreleased, language-gaps C2). A real
+            // keyword: nothing in the tree spells an identifier this way.
+            "lambda" => Tok::Lambda,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,

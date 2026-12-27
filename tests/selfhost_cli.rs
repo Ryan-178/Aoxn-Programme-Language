@@ -762,6 +762,34 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         status(&out, 0, &format!("rust check {file}"));
     }
 
+    // C2 (unreleased): `closure(...) -> ...` and `lambda` are Rust-compiler-only.
+    // The self-hosted lexer has no `lambda` keyword, so both shapes are refused
+    // BY NAME; the Rust compiler accepts both sources.
+    for (file, src, needle) in [
+        (
+            "closure_ty.ax",
+            "def apply(f: closure(int) -> int) -> int:\n    return f(1)\n\ndef main() -> int:\n    return 0\n",
+            "the `closure` type is not supported by the self-hosted compiler",
+        ),
+        (
+            "lambda_expr.ax",
+            "def main() -> int:\n    f = lambda (x: int) -> int: x + 1\n    print(f(1))\n    return 0\n",
+            "closures (`lambda`) are not supported by the self-hosted compiler",
+        ),
+    ] {
+        fs::write(dir.join(file), src).unwrap();
+        let out = ctx.invoke(&stage2, &["check", file]);
+        status(&out, 1, &format!("stage2 check {file}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains(needle), "stage2 check {file}: {text}");
+        let out = ctx.invoke(&rust_cli, &["check", file]);
+        status(&out, 0, &format!("rust check {file}"));
+    }
+
     // The socket stdlib module must be buildable by the selfhost CLI with the
     // same link contract as the Rust compiler.
     let sock_exe = format!("sock{}", exe_suffix());

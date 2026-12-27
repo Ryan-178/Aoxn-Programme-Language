@@ -5,6 +5,59 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Closures and lambdas (language-gaps C2)
+
+A new callable VALUE type `closure(A, ...) -> R` and `lambda` expressions close
+C2. `fn(...) -> ...` stays the raw C function pointer (same ABI, same extern
+callback support); a closure is a separate two-word value `{code, env}` whose
+heap environment holds the outer locals the body reads, captured **by value**
+at creation time. Reassigning an outer variable after the closure is created
+does not change what it sees; a shared heap handle (dict/set/Vec/TVec) still
+shares its storage as in ordinary assignment.
+
+- `lambda x, y: expr` is the Python-style untyped form: parameter and return
+  types come from the expected `closure(...) -> ...` (or `fn(...) -> ...`)
+  type — a binding annotation, function parameter, return type, struct field,
+  dict value or array element. `lambda (x: int, y: int) -> int: expr` is the
+  explicit typed form and can stand alone; zero-argument forms are
+  `lambda: expr` and `lambda () -> R: expr`. The body is one expression;
+  multi-statement bodies remain named `def`s.
+- A narrowed nullable captures the payload the branch sees; a `ref` variable
+  captures the object's value. `ref` inside a lambda body is refused by name
+  (a capture is a private copy, so a reference there would not name the
+  caller's object). Lambda parameters may shadow outer locals; globals
+  (functions, structs, enums) are not captured.
+- A named function coerces implicitly to a closure of the exact same
+  signature. A non-capturing lambda in an expected `fn(...)` context compiles
+  as a raw static function (so `thread_spawn`/`ut_add`-style APIs accept it);
+  a capturing lambda in a `fn` context is a named error. Closures cannot
+  become raw `fn` values or go through `to_int`.
+- Generic calls infer from non-lambda arguments first, then give an
+  unannotated lambda argument the now-concrete expected closure type:
+  `apply(lambda x: x + 1, 41)` works for `def apply[T](f: closure(T) -> T,
+  x: T) -> T`. A lambda that must infer a type parameter only from itself
+  needs explicit annotations.
+- A raising call / checked division in a lambda body propagates the pending
+  error through the closure call: an enclosing `try` catches it and an
+  uncaught one is the ordinary report + exit 1.
+- Codegen emits one helper group per lambda site, numbered by first use:
+  a thunk `(void* env, params...)`, an optional environment struct with
+  captures in name order, and a factory that allocates/fills the environment
+  (a non-capturing closure needs no allocation). The uniform
+  `struct ax_closure` is emitted only when closures are used, so
+  closure-free programs emit byte-identical C; names come from counters and
+  sorted captures, so the text is reproducible across processes.
+- Rust-compiler-only: the stage-2 selfhost parser refuses `lambda` and
+  `closure(...) -> ...` **by name** (`selfhost/parser.ax`, pinned in
+  `tests/selfhost_cli.rs`). Docs: `docs/spec.md` §Closures and lambdas,
+  `docs/language-gaps.md` C2, AGENTS.md language card. Tests:
+  `tests/closures.rs` (six: value capture / shared dict, first-class values
+  and generic arguments, narrowed/ref/array-copy captures, raise propagation,
+  named error cases, C emission only-when-used and stability).
+
+Still missing from the C2 wish list: decorators (`@`), statement bodies or
+local variables inside lambdas, and capture-by-reference/late binding.
+
 ### License: MITNC-1.1
 
 Project-original code and documentation are now source-available under the

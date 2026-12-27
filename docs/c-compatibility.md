@@ -30,6 +30,7 @@ proof of equivalence for every program.
 | struct | Generated C struct | Aoxn copies by value; internal calls use explicit aggregate conventions |
 | `[T; N]` | C struct containing `T data[N]` | Length is in the Aoxn type; assignment copies the array |
 | `fn(...) -> ...` | C function pointer | Signature must match; not a closure or captured environment |
+| `closure(...) -> ...` (unreleased) | `struct ax_closure { void (*fn)(void); void* env; }` | Aoxn-internal callable value; not a C function pointer and not accepted by `extern def`/`to_int` |
 | `T \| None` | `struct ax_opt_<T> { T value; int has; }` | Passing/returning follows the aggregate convention; `None` is a zero value with `has = 0` |
 | `dict[V]` | `struct ax_dict_<V>*` heap handle | Copies SHARE the map; never treat it as a by-value struct from C |
 | `set[T]` (unreleased) | `struct ax_set_<T>*` heap handle | Copies SHARE the set; elements are `int`/`float`/`bool`/`string` only |
@@ -125,7 +126,11 @@ selfhost parser refuses a second distinct length parameter and any `where`
 clause **by name**. `enum` tagged unions with `match`, and the `Any` runtime
 box (unreleased, B1) are likewise Rust-compiler-only: the selfhost parser
 refuses `enum` declarations, `match` statements and the `Any` type **by
-name**. Embedded NUL escapes and
+name**. Closures and lambdas (unreleased, C2) are Rust-compiler-only too: the
+selfhost parser refuses the `closure(...) -> ...` type spelling and `lambda`
+expressions **by name** (the self-hosted lexer has no `lambda` keyword), and
+`tests/selfhost_cli.rs` pins both refusals and that Rust `check` accepts the
+same sources. Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same
