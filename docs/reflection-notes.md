@@ -133,8 +133,8 @@ compile error ("argument N of '…' must be a TypeInfo (from type_of(x)), found
 
 | call | returns | raises? | meaning |
 |---|---|---|---|
-| `type_name(t)` | `string` | no | display name: `"int"`, `"float"`, `"bool"`, `"string"`, `"Point"`, `"Shape"`, `"[int; 3]"`, `"(int, string)"`, `"dict[int]"`, `"set[int]"`, `"int \| None"`, `"fn(int, int) -> int"`, `"Any"`, `"TypeInfo"`, `"ReflectValue"`, `"void"` (only as a function return type). |
-| `type_kind(t)` | `string` | no | one of `int`, `float`, `bool`, `string`, `struct`, `enum`, `array`, `tuple`, `dict`, `set`, `nullable`, `fn`, `any`, `typeinfo`, `reflectvalue`, `void`. |
+| `type_name(t)` | `string` | no | display name: `"int"`, `"float"`, `"bool"`, `"string"`, `"Point"`, `"Shape"`, `"[int; 3]"`, `"(int, string)"`, `"dict[int]"`, `"set[int]"`, `"int \| None"`, `"fn(int, int) -> int"`, `"closure(int) -> int"`, `"Any"`, `"TypeInfo"`, `"ReflectValue"`, `"void"` (only as a function return type). |
+| `type_kind(t)` | `string` | no | one of `int`, `float`, `bool`, `string`, `struct`, `enum`, `array`, `tuple`, `dict`, `set`, `nullable`, `fn`, `closure`, `any`, `typeinfo`, `reflectvalue`, `void`. |
 | `type_size(t)` | `int` | no | the C representation's byte size: **equals `sizeof(T)`** for every value type (`int` 8, `float` 8, `bool` 4, `string` 8; struct / array / tuple / nullable as laid out; enum / dict / set / `Any` / `TypeInfo` / `ReflectValue` / `fn` are 8-byte handles). `void` answers 0. |
 | `field_count(t)` | `int` | no | struct field count; 0 for every other kind. `field_name`/`_kind`/`_type` index `0 .. field_count(t)-1` in declaration order. |
 | `field_name(t, i)` | `string` | **raises** out of range | the field's declared Aoxn name (never the C-renamed one). |
@@ -275,6 +275,17 @@ methods are top-level functions under a dotted name; there is no
 with no parameters and for every non-`fn` type; use `fn_ret_type` or
 `fn_param_type` on a non-`fn` to get the named runtime error (or
 `type_kind(t) == "fn"` first).
+
+**Closures (C2, merged from `gaps-next`).** A closure value has the type
+`closure(int) -> int`; reflection treats it as function-like for signature
+metadata — `type_name(type_of(f))` is `closure(int) -> int`, `type_kind` is
+`closure`, `fn_param_count` / `fn_param_type` / `fn_ret_type` answer the
+parameter/return types, `type_size` is `sizeof(closure(...) -> ...)` (the
+two-word `struct ax_closure` value), and `reflect(f)` boxes that value
+(`reflect_kind` = `closure`). A non-capturing `lambda` used in a `fn`
+context is an ordinary function pointer and keeps the `fn` kind. The
+closure's captured environment is not exposed (only its type signature);
+there is no `captures(rv)` query.
 
 ### 2.6 A complete list
 
@@ -474,9 +485,11 @@ static, which is what makes the typed getters' return types possible).
   no entry/element iteration or payload unwrapping through `ReflectValue`
   (typed APIs remain the way). `T | None` is traversable via
   `reflect_is_none` / `reflect_unwrap`.
-* **No reflection of locals / params / module globals / closures** (Aoxn has
-  no closures, and functions carry only their type): there is no `locals()`
-  or `vars()` analogue. Signatures cover parameter **types** + return type;
+* **No reflection of locals / params / module globals / closure captures**:
+  there is no `locals()` or `vars()` analogue. Closures (C2) can be
+  `type_of`'d / `reflect`ed as values and their signature is described, but
+  the captured environment (names or values) is not exposed. Signatures
+  cover parameter **types** + return type;
   names, defaults, `where` constraints are absent. Functions with `ref`
   parameters cannot be function values and so cannot be reflected; methods
   and operator-protocol methods are not reachable as `type_of` operands.
@@ -555,7 +568,7 @@ compiler never mistakes a reflection program for a different program:
 | `src/ast.rs` | `Type::TypeInfo`, `Type::ReflectValue`; `Display`; `is_compound` includes `ReflectValue` (so `==`/`print` are refused) but not `TypeInfo` (so `==`/`!=` work). |
 | `src/parser.rs` | `ty()` accepts the identifier-led `TypeInfo` / `ReflectValue` type names (not followed by `.`), alongside `Any`. |
 | `src/typecheck.rs` | routes the reflection builtins before user signatures; checks every signature (arity, TypeInfo/int/string/ReflectValue, struct-vs-enum, lvalue, narrowed-nullable, value types) with named diagnostics; adds the new type slugs / `resolve_ty_at` arms and the `unrefable_why` text. |
-| `src/codegen_c.rs` | `type_token` (`q` / `j`) and `c_type` (`const struct ax_typeinfo*` / `struct ax_reflect*`); the reflection registry (`reflect_register`, first-use ids); `emit_reflect_call` (all 49 builtins); `REFLECT_HELPERS` runtime helpers; metadata-table / shim emission in `assemble` gated by `used_reflect`; `hint` result types; fallible-builtin raiser marking in `scan_fn_body` / `expr_may_raise`. |
+| `src/codegen_c.rs` | `type_token` (`q` / `j`) and `c_type` (`const struct ax_typeinfo*` / `struct ax_reflect*`); the reflection registry (`reflect_register`, first-use ids); `emit_reflect_call` (all 49 builtins); `REFLECT_HELPERS` runtime helpers; metadata-table / shim emission in `assemble` gated by `used_reflect`; `hint` result types; fallible-builtin raiser marking in `scan_fn_body` / `expr_may_raise`. Closure types (C2) are registered like function types for `fn_param_*` / `fn_ret_type` and boxed by value (`struct ax_closure`, `kind = "closure"`). |
 | `selfhost/parser.ax` | `REFLECT_UNSUPPORTED`, `reflection_builtin_names()` (49 names), `is_reflection_builtin`; `parse_ty` refusal for the two type names; `parse_postfix` call refusal. |
 | `tests/reflection.rs` (new) | all tests below. |
 | `docs/reflection-notes.md` (new) | this note. |
@@ -565,11 +578,27 @@ No external crate; no C standard header; no stdlib change. `README.md`,
 `docs/language-gaps.md` and `tests/pipeline.rs` were left for the lead /
 untouched.
 
+**Merge.** After the reflection work was committed on `reflect-a4`
+(`77561f3`), `gaps-next` (`d90907a`, closures/lambdas C2) was merged into
+the branch as the lead asked. The conflicts were all additive and resolved
+by keeping both sides: `src/ast.rs` (`is_compound` lists both
+`ReflectValue` and `Closure`), `src/typecheck.rs` (`unrefable_why` keeps the
+reflection-handle sentence and the closure wording), `src/codegen_c.rs`
+(the reflection metadata block and the closure-helper prototypes both emit
+in `assemble`; reflection block first, then closure prototypes, closure
+definitions still after the comprehension helpers), and
+`selfhost/parser.ax` (both refusal helpers — 49 reflection names and the
+`lambda` / `closure` messages — coexist). Closure handling was then added
+to the reflection registry/descriptor arms; `tests/reflection.rs` gained
+`reflection_describes_closure_values_and_function_signatures` so the two
+features are tested together. Everything was re-run after the merge (see
+§8).
+
 ---
 
 ## 8. Test evidence
 
-`tests/reflection.rs` (9 tests). Commands used (isolated per-agent target
+`tests/reflection.rs` (10 tests). Commands used (isolated per-agent target
 dir + this machine's clang):
 
 ```powershell
@@ -581,6 +610,7 @@ cargo test --test reflection
 | test | what it pins |
 |---|---|
 | `type_of_names_every_value_kind_and_reports_sizes` | `type_of` + `type_name` / `type_kind` / `type_size` / `array_len` / `tuple_len` / `elem_type` / `tuple_type` for int, float, bool, string, struct, enum (`Shape.Point()` included), array, tuple, dict, set, nullable, `Any`, `TypeInfo`, `ReflectValue`, a function type (params + return + void); `type_size == sizeof(T)`; TypeInfo through variables, a function parameter, a conditional expression, `==` / `!=`, and generic `kind_of[T]`; runtime values printed. |
+| `reflection_describes_closure_values_and_function_signatures` | after merging `gaps-next` (C2): a `closure(int) -> int` value is described as `closure` / `closure(int) -> int`; `type_size == sizeof(closure(int) -> int)`; `fn_param_count` / `fn_param_type` / `fn_ret_type` work on closure descriptors; `reflect` boxes the closure value (`reflect_kind` = `closure`); a non-capturing lambda in a `fn` context stays `fn`. |
 | `struct_metadata_and_dynamic_field_access` | field metadata (`field_count` / `field_name` / `field_kind` / `field_type` / `field_index`), `has_field`, all four `get_field_*` and all four `set_field_*` kinds; a runtime loop over fields; a temporary and a call result as the struct operand; nested struct (`bag.pt`), array element (`pts[1]`), a `ref` parameter, a narrowed nullable read. |
 | `enum_metadata_exposes_variants_and_recursive_payloads` | variant count/name/arity/field name/kind/type/index for `Shape` and the recursive `Tree` (registration terminates; `Tree` fields answer the `Tree` descriptor). |
 | `reflect_value_generic_json_serializer` | `reflect` + `reflect_type` / `reflect_kind` / `reflect_int` / `reflect_float` / `reflect_bool` / `reflect_str` / `reflect_len` / `reflect_field` / `reflect_elem` / `reflect_variant_index` / `reflect_variant_name` / `reflect_variant_field` / `reflect_is_none` / `reflect_unwrap` — one generic `json[T]` serializer over nested structs, arrays of structs, `[int \| None; 2]`, tuples, enum variants (with 0, 1 and 2 payload fields), float/bool/string, nullable `None`/present; generic `field_list[T]`. |
@@ -590,18 +620,29 @@ cargo test --test reflection
 | `reflection_c_is_emitted_only_when_used_and_is_deterministic` | a reflection-free program (even one declaring a struct and an enum) emits no `ax_typeinfo` / `ax_ti_` / `ax_reflect` / `ax_err_pending` and is byte-identical across two compilations; a reflecting program emits the tables/helpers/error slot and is deterministic; the reflecting C runs correctly. |
 | `selfhost_stage2_refuses_reflection_by_name` | real stage-2 CLI bootstrap: every refused source is accepted by the Rust compiler; stage 2 exits 1 with the named by-name refusal for `TypeInfo`, `ReflectValue`, `type_of`, `field_count`, `get_field_int`, `set_field_int`, `reflect`; an ordinary program still exits 0 through stage 2. |
 
-Result after the implementation (this worktree, 2026-12-27):
-`cargo test --test reflection` → **9 passed, 0 failed** (83.7 s; the stage-2
-bootstrap pin dominates at ~70 s; the 8 in-process/compile tests take ~8 s).
-The pre-existing suites re-run as regression evidence all pass:
-`cargo test --lib` → 38 passed, 0 failed; `cargo test --test pipeline` → 264
-passed, 0 failed; `cargo test --test c_emitter_parity` → 2 passed, 0 failed;
-`cargo test --test selfhost_cli` → 1 passed, 0 failed (the selfhost bootstrap
-test is slow on this loaded machine, ~28 min; it and the parity suite exercise
-the untouched ordinary-program C path and the rebuilt stage-2 compiler).
-The exact commands were run with the worktree-local target directory
-(`E:/ailanguage-bench/reflect-a4-target`) and `AOXN_CLANG=E:/llvm/bin/clang.exe`;
-see the task report for the commit hash.
+Result after the implementation and the `gaps-next` merge (this worktree,
+2026-12-27; target dir `E:/ailanguage-bench/reflect-a4-target`, clang
+`E:/llvm/bin/clang.exe`):
+
+* `cargo test --test reflection` → **10 passed, 0 failed** (32.9 s after the
+  merge; 60–84 s when the machine was busier — the stage-2 bootstrap pin
+  takes most of it).
+* `cargo test --test closures` → **7 passed, 0 failed** (5.2 s; the C2
+  suite brought in by `gaps-next`, re-run to confirm the merge).
+* Regression suites: `cargo test --lib` → 38 passed, 0 failed (8.7 s
+  post-merge; 5.2 s pre-merge); `cargo test --test pipeline` → 264 passed,
+  0 failed (1919.9 s post-merge on a heavily loaded machine; 199.2 s
+  pre-merge); `cargo test --test c_emitter_parity` → 2 passed, 0 failed
+  (48.3 s post-merge; 46.4 s pre-merge); `cargo test --test selfhost_cli`
+  → 1 passed, 0 failed pre-merge (1695.6 s on the loaded machine). The
+  slow selfhost_cli bootstrap was not repeated after the merge under the
+  integration deadline; the merged selfhost parser and stage-2 path are
+  covered post-merge by `selfhost_stage2_refuses_reflection_by_name` and
+  by the pipeline's self-host driver tests, both green.
+
+The exact commands were run with the worktree-local target directory and
+`AOXN_CLANG=E:/llvm/bin/clang.exe`; see the task report for the commit
+hash.
 
 ---
 

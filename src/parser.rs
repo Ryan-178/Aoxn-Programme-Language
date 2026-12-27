@@ -722,6 +722,36 @@ impl Parser {
             let ret = self.ty()?;
             return Ok(Type::FnPtr { ret: Box::new(ret), params });
         }
+        // `closure(int, string) -> bool` — a callable VALUE carrying an
+        // environment (unreleased, language-gaps C2). Identifier-led like
+        // `fn`/`dict` so a struct named `closure` stays usable.
+        if matches!(self.peek(), Tok::Ident(n) if n == "closure") && matches!(self.peek2(), Tok::LParen) {
+            self.bump();
+            self.bump(); // '('
+            let mut params = Vec::new();
+            if *self.peek() != Tok::RParen {
+                loop {
+                    let p = self.ty()?;
+                    if p == Type::Void {
+                        return Err(self.perr(self.pos().line, self.pos().col, "void cannot be a closure parameter type"));
+                    }
+                    params.push(p);
+                    match self.peek() {
+                        Tok::Comma => {
+                            self.bump();
+                            if *self.peek() == Tok::RParen {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            self.eat(&Tok::RParen)?;
+            self.eat(&Tok::Arrow)?;
+            let ret = self.ty()?;
+            return Ok(Type::Closure { ret: Box::new(ret), params });
+        }
         let t = match self.bump() {
             Tok::TyInt => Type::Int,
             Tok::TyFloat => Type::Float,
@@ -1690,6 +1720,7 @@ impl Parser {
                 | Tok::LParen
                 | Tok::LBracket
                 | Tok::LBrace
+                | Tok::Lambda
         ) {
             return Err(self.perr(pos.line, pos.col, format!("expected an expression, found {:?}", self.peek())));
         }
@@ -1701,6 +1732,7 @@ impl Parser {
             Tok::False => Ok(Expr::Bool(false, pos)),
             Tok::None => Ok(Expr::NoneLit(pos)),
             Tok::Ident(name) => Ok(Expr::Var { name, pos }),
+            Tok::Lambda => self.lambda_expr(pos),
             Tok::FStr(parts) => self.desugar_fstring(parts, pos),
             Tok::LParen => {
                 // `(a, b)` — a tuple literal (unreleased); a plain group
@@ -1892,6 +1924,66 @@ impl Parser {
             ));
         }
         Ok((var, iter, cond))
+    }
+
+    /// `lambda x, y: expr` / `lambda (x: int, y: int) -> int: expr`
+    /// (unreleased, language-gaps C2). The bare Python spelling takes its
+    /// parameter types from the expected `closure(...) -> ...` type; the
+    /// parenthesised form may spell them itself and can stand alone.
+    fn lambda_expr(&mut self, pos: Pos) -> Result<Expr, Diag> {
+        let mut params: Vec<LambdaParam> = Vec::new();
+        let mut ret: Option<Type> = None;
+        if *self.peek() == Tok::LParen {
+            self.bump(); // '('
+            if *self.peek() != Tok::RParen {
+                loop {
+                    let ppos = self.pos();
+                    let name = match self.bump() {
+                        Tok::Ident(n) => n,
+                        _ => return Err(self.unexpected(&Tok::Ident("lambda parameter".into()))),
+                    };
+                    let ty = if *self.peek() == Tok::Colon {
+                        self.bump();
+                        Some(self.ty()?)
+                    } else {
+                        None
+                    };
+                    params.push(LambdaParam { name, ty, pos: ppos });
+                    match self.peek() {
+                        Tok::Comma => {
+                            self.bump();
+                            if *self.peek() == Tok::RParen {
+                                break;
+                            }
+                        }
+                        Tok::RParen => break,
+                        _ => return Err(self.unexpected(&Tok::RParen)),
+                    }
+                }
+            }
+            self.eat(&Tok::RParen)?;
+            if *self.peek() == Tok::Arrow {
+                self.bump();
+                ret = Some(self.ty()?);
+            }
+        } else if *self.peek() != Tok::Colon {
+            loop {
+                let ppos = self.pos();
+                let name = match self.bump() {
+                    Tok::Ident(n) => n,
+                    _ => return Err(self.unexpected(&Tok::Ident("lambda parameter".into()))),
+                };
+                params.push(LambdaParam { name, ty: None, pos: ppos });
+                if *self.peek() == Tok::Comma {
+                    self.bump();
+                    continue;
+                }
+                break;
+            }
+        }
+        self.eat(&Tok::Colon)?;
+        let body = self.expr()?;
+        Ok(Expr::Lambda { params, ret, body: Box::new(body), pos })
     }
 }
 

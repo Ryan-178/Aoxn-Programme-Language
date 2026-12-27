@@ -191,7 +191,48 @@ fn type_of_names_every_value_kind_and_reports_sizes() {
 }
 
 // ===========================================================================
-// 2. struct field metadata + dynamic field access
+// 2. closures and function signatures (C2 merged from gaps-next)
+// ===========================================================================
+
+/// Closures/lambdas (language-gaps C2, merged from `gaps-next`) are callable
+/// values with a `closure(...) -> ...` type. Reflection describes them like
+/// function types for signature metadata (`fn_param_count` /
+/// `fn_param_type` / `fn_ret_type`), names the type `closure(int) -> int`,
+/// and `reflect` boxes the two-word closure value. A non-capturing `lambda`
+/// in a `fn` context is still an ordinary function pointer (`fn` kind).
+#[test]
+fn reflection_describes_closure_values_and_function_signatures() {
+    let out = build_and_run(
+        r#"
+        def main() -> int:
+            k = 10
+            add_k: closure(int) -> int = lambda x: x + k
+            t = type_of(add_k)
+            print(type_name(t), type_kind(t), type_size(t) == sizeof(closure(int) -> int))
+            print(fn_param_count(t), type_name(fn_param_type(t, 0)), type_name(fn_ret_type(t)))
+            rv = reflect(add_k)
+            print(reflect_kind(rv), type_name(reflect_type(rv)))
+            print(add_k(5))
+            raw: fn(int) -> int = lambda x: x * 3
+            rt = type_of(raw)
+            print(type_name(rt), type_kind(rt), fn_param_count(rt), type_name(fn_ret_type(rt)), type_size(rt))
+            return 0
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            "closure(int) -> int closure true\n",
+            "1 int int\n",
+            "closure closure(int) -> int\n",
+            "15\n",
+            "fn(int) -> int fn 1 int 8\n",
+        )
+    );
+}
+
+// ===========================================================================
+// 3. struct field metadata + dynamic field access
 // ===========================================================================
 
 /// `field_count` / `field_name` / `field_kind` / `field_type` / `field_index`
@@ -298,7 +339,7 @@ fn struct_metadata_and_dynamic_field_access() {
 }
 
 // ===========================================================================
-// 3. enum variant metadata (including a recursive enum)
+// 4. enum variant metadata (including a recursive enum)
 // ===========================================================================
 
 /// An enum's `TypeInfo` describes every variant in declaration order: name,
@@ -349,7 +390,7 @@ fn enum_metadata_exposes_variants_and_recursive_payloads() {
 }
 
 // ===========================================================================
-// 4. ReflectValue: generic serialization by walking runtime metadata
+// 5. ReflectValue: generic serialization by walking runtime metadata
 // ===========================================================================
 
 /// The payoff: ONE generic serializer (`json[T]`) plus ONE recursive walker
@@ -504,7 +545,7 @@ fn reflect_value_generic_json_serializer() {
 }
 
 // ===========================================================================
-// 5. ReflectValue: copies, mutations, nullables, enums, opaque handles
+// 6. ReflectValue: copies, mutations, nullables, enums, opaque handles
 // ===========================================================================
 
 /// A `ReflectValue` is a heap box holding a COPY of the value (for a struct,
@@ -591,7 +632,7 @@ fn reflect_value_mutations_nullables_and_opaque_handles() {
 }
 
 // ===========================================================================
-// 6. runtime errors: catchable, first-error-wins, uncaught exits 1
+// 7. runtime errors: catchable, first-error-wins, uncaught exits 1
 // ===========================================================================
 
 /// What only run time can judge — a field name that does not exist, an
@@ -811,7 +852,7 @@ fn reflection_runtime_errors_are_catchable_and_first_error_wins() {
 }
 
 // ===========================================================================
-// 7. compile-time diagnostics
+// 8. compile-time diagnostics
 // ===========================================================================
 
 /// Unknown / wrong-type uses are NAMED compile errors (the type stage, not a
@@ -950,7 +991,7 @@ fn reflection_misuse_is_a_named_compile_error() {
 }
 
 // ===========================================================================
-// 8. no reflection -> no metadata, no helper, no error slot
+// 9. no reflection -> no metadata, no helper, no error slot
 // ===========================================================================
 
 /// Declaring structs/enums is not "using reflection". A program that never
@@ -1030,7 +1071,7 @@ fn reflection_c_is_emitted_only_when_used_and_is_deterministic() {
 }
 
 // ===========================================================================
-// 9. stage-2 selfhost boundary: the Rust-only reflection surface is refused
+// 10. stage-2 selfhost boundary: the Rust-only reflection surface is refused
 //    BY NAME by selfhost/parser.ax
 // ===========================================================================
 
