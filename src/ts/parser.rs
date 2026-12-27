@@ -1556,6 +1556,8 @@ impl Parser {
             Expr::TupleLit { .. } => None,
             // comprehensions are an Aoxn-only form too
             Expr::Comp { .. } => None,
+            // lambdas/closures are an Aoxn-only form (unreleased, C2)
+            Expr::Lambda { .. } => None,
             // TS has no slice syntax; the node only reaches here if an Aoxn
             // source is routed through the TS front end, and a slice is
             // always a string there.
@@ -1813,6 +1815,8 @@ fn fill_expr(e: &mut Expr, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: &
         Expr::Cast { expr, .. } => fill_expr(expr, opts, totals),
         // never produced by the TS front end (language-gaps A1)
         Expr::RefOf { expr, .. } => fill_expr(expr, opts, totals),
+        // lambdas are an Aoxn-only form (unreleased, C2); still visit the body
+        Expr::Lambda { body, .. } => fill_expr(body, opts, totals),
         Expr::SizeOf { .. } => {}
         Expr::Index { arr, idx, .. } => {
             fill_expr(arr, opts, totals);

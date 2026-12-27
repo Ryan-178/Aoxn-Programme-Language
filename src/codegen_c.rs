@@ -368,6 +368,10 @@ fn scan_fn_body_with(f: &FnDecl, gen_sites: &HashSet<usize>) -> (bool, Vec<Strin
                     *raised = true;
                 }
             }
+            // A lambda body is not executed where the lambda is created, so
+            // its raises do not make the ENCLOSING function a raiser directly.
+            // `any_lambda_may_raise` covers closure calls conservatively.
+            Expr::Lambda { .. } => {}
             _ => {}
         }
     }
@@ -456,6 +460,7 @@ fn visit_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
                 visit_expr(c, f);
             }
         }
+        Expr::Lambda { body, .. } => visit_expr(body, f),
         _ => {}
     }
 }
@@ -482,6 +487,121 @@ fn expr_has_call(e: &Expr) -> bool {
         }
     });
     hit
+}
+
+/// Does a type mention a closure anywhere? Used to decide whether the
+/// uniform `struct ax_closure` definition must be emitted.
+fn type_has_closure(t: &Type) -> bool {
+    match t {
+        Type::Closure { .. } => true,
+        Type::Opt(i) | Type::Dict(i) | Type::Set(i) | Type::Ref(i) => type_has_closure(i),
+        Type::Array { elem, .. } => type_has_closure(elem),
+        Type::Tuple(elems) => elems.iter().any(type_has_closure),
+        Type::FnPtr { ret, params } => type_has_closure(ret) || params.iter().any(type_has_closure),
+        _ => false,
+    }
+}
+
+/// Could a lambda body raise through the ordinary error slot? Conservatively
+/// yes for any call, indexing, checked arithmetic, comprehension or nested
+/// closure. A body of pure arithmetic / literals / fields cannot raise, so
+/// closure programs with only pure lambdas keep the ordinary no-error C.
+fn lambda_body_may_raise(e: &Expr) -> bool {
+    match e {
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Index { .. } | Expr::Comp { .. } | Expr::Lambda { .. } => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => lambda_body_may_raise(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            matches!(op, BinOp::Div | BinOp::Mod) || lambda_body_may_raise(lhs) || lambda_body_may_raise(rhs)
+        }
+        Expr::Slice { base, from, to, .. } => {
+            lambda_body_may_raise(base)
+                || from.as_deref().is_some_and(lambda_body_may_raise)
+                || to.as_deref().is_some_and(lambda_body_may_raise)
+        }
+        Expr::IfExp { then_expr, cond, else_expr, .. } => {
+            lambda_body_may_raise(then_expr) || lambda_body_may_raise(cond) || lambda_body_may_raise(else_expr)
+        }
+        Expr::Field { obj, .. } => lambda_body_may_raise(obj),
+        Expr::ArrayLit { elems, .. } | Expr::TupleLit { elems, .. } | Expr::SetLit { elems, .. } => {
+            elems.iter().any(lambda_body_may_raise)
+        }
+        Expr::ArrayRep { elem, .. } => lambda_body_may_raise(elem),
+        Expr::DictLit { entries, .. } => entries.iter().any(|(k, v)| lambda_body_may_raise(k) || lambda_body_may_raise(v)),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| lambda_body_may_raise(v)),
+        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::Var { .. } | Expr::SizeOf { .. } => false,
+    }
+}
+
+fn expr_has_raising_lambda(e: &Expr) -> bool {
+    match e {
+        Expr::Lambda { body, .. } => lambda_body_may_raise(body) || expr_has_raising_lambda(body),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_has_raising_lambda(&a.value)),
+        Expr::MethodCall { recv, args, .. } => expr_has_raising_lambda(recv) || args.iter().any(|a| expr_has_raising_lambda(&a.value)),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } | Expr::Field { obj: expr, .. } => expr_has_raising_lambda(expr),
+        Expr::Binary { lhs, rhs, .. } => expr_has_raising_lambda(lhs) || expr_has_raising_lambda(rhs),
+        Expr::Index { arr, idx, .. } => expr_has_raising_lambda(arr) || expr_has_raising_lambda(idx),
+        Expr::Slice { base, from, to, .. } => {
+            expr_has_raising_lambda(base)
+                || from.as_deref().is_some_and(expr_has_raising_lambda)
+                || to.as_deref().is_some_and(expr_has_raising_lambda)
+        }
+        Expr::IfExp { then_expr, cond, else_expr, .. } => {
+            expr_has_raising_lambda(then_expr) || expr_has_raising_lambda(cond) || expr_has_raising_lambda(else_expr)
+        }
+        Expr::ArrayLit { elems, .. } | Expr::TupleLit { elems, .. } | Expr::SetLit { elems, .. } => elems.iter().any(expr_has_raising_lambda),
+        Expr::ArrayRep { elem, .. } => expr_has_raising_lambda(elem),
+        Expr::DictLit { entries, .. } => entries.iter().any(|(k, v)| expr_has_raising_lambda(k) || expr_has_raising_lambda(v)),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_has_raising_lambda(v)),
+        Expr::Comp { key, expr, iter, cond, .. } => {
+            expr_has_raising_lambda(iter)
+                || key.as_deref().is_some_and(expr_has_raising_lambda)
+                || expr_has_raising_lambda(expr)
+                || cond.as_deref().is_some_and(expr_has_raising_lambda)
+        }
+        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::Var { .. } | Expr::SizeOf { .. } => false,
+    }
+}
+
+fn block_has_raising_lambda(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_has_raising_lambda)
+}
+
+fn stmt_has_raising_lambda(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::MultiLet { expr, .. } | Stmt::ExprStmt { expr } => expr_has_raising_lambda(expr),
+        Stmt::If { cond, then_block, else_block, .. } => {
+            expr_has_raising_lambda(cond) || block_has_raising_lambda(then_block) || else_block.as_ref().is_some_and(block_has_raising_lambda)
+        }
+        Stmt::While { cond, body, .. } => expr_has_raising_lambda(cond) || block_has_raising_lambda(body),
+        Stmt::For { iter, body, .. } => {
+            let it = match iter {
+                ForIter::Range(args) => args.iter().any(expr_has_raising_lambda),
+                ForIter::Array(e) | ForIter::Dict(e) => expr_has_raising_lambda(e),
+            };
+            it || block_has_raising_lambda(body)
+        }
+        Stmt::Return { expr: Some(e), .. } => expr_has_raising_lambda(e),
+        Stmt::Raise { expr, .. } => expr_has_raising_lambda(expr),
+        Stmt::Try { body, handler, .. } => block_has_raising_lambda(body) || block_has_raising_lambda(handler),
+        Stmt::With { expr, body, .. } => expr_has_raising_lambda(expr) || block_has_raising_lambda(body),
+        Stmt::Match { scrutinee, arms, .. } => expr_has_raising_lambda(scrutinee) || arms.iter().any(|a| block_has_raising_lambda(&a.body)),
+        _ => false,
+    }
+}
+
+/// Any lambda whose body could raise means any closure call could propagate a
+/// pending error; the emitter then conservatively gives every function an
+/// unwind target and checks after statements.
+fn any_lambda_may_raise(program: &Program) -> bool {
+    for f in &program.funcs {
+        if block_has_raising_lambda(&f.body) {
+            return true;
+        }
+        if f.params.iter().any(|p| p.default.as_deref().is_some_and(expr_has_raising_lambda)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The local names an expression reads without binding them. A comprehension
@@ -571,6 +691,18 @@ fn collect_free(e: &Expr, bound: &mut Vec<String>, locals: &Locals, out: &mut BT
             }
             bound.pop();
         }
+        // A lambda's own parameters are bound inside it; any other local it
+        // reads is a free variable of the enclosing comprehension helper too.
+        Expr::Lambda { params, body, .. } => {
+            let n = params.len();
+            for p in params {
+                bound.push(p.name.clone());
+            }
+            collect_free(body, bound, locals, out);
+            for _ in 0..n {
+                bound.pop();
+            }
+        }
         _ => {}
     }
 }
@@ -583,9 +715,10 @@ pub fn generate_to_object(
     obj_path: &Path,
     opt_level: u8,
     call_map: &HashMap<usize, String>,
+    closure_info: &HashMap<usize, ClosureInfo>,
     gen_sites: &HashSet<usize>,
 ) -> Result<(), Diag> {
-    let text = generate_c_text(program, call_map, gen_sites).map_err(Diag::internal)?;
+    let text = generate_c_text(program, call_map, closure_info, gen_sites).map_err(Diag::internal)?;
     if std::env::var("AOXN_DUMP_C").is_ok() {
         eprintln!("{text}");
     }
@@ -659,9 +792,10 @@ pub fn generate_to_object(
 pub fn generate_c_text(
     program: &Program,
     call_map: &HashMap<usize, String>,
+    closure_info: &HashMap<usize, ClosureInfo>,
     gen_sites: &HashSet<usize>,
 ) -> Result<String, String> {
-    let mut g = GenC::new(program, call_map, gen_sites)?;
+    let mut g = GenC::new(program, call_map, closure_info, gen_sites)?;
     let mut protos: Vec<String> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
     for f in &program.funcs {
@@ -676,6 +810,8 @@ pub fn generate_c_text(
 
 struct GenC<'a> {
     call_map: &'a HashMap<usize, String>,
+    /// per-lambda facts recorded by the checker (unreleased, language-gaps C2)
+    closure_info: &'a HashMap<usize, ClosureInfo>,
     /// generator consumption sites recorded by the checker (unreleased,
     /// language-gaps C3). Drives the raise analysis: stepping a generator can
     /// set the error slot.
@@ -720,6 +856,23 @@ struct GenC<'a> {
     /// and iterated in numeric order, so the text is reproducible.
     comp_helpers: BTreeMap<usize, (String, String)>,
     comp_count: usize,
+    /// one helper group per lambda SITE (unreleased, C2): first-use number ->
+    /// (prototypes, definitions). A capturing lambda emits an environment
+    /// struct, a thunk `(void* env, args...)`, and a factory that allocates
+    /// and fills the environment. A raw-`fn` lambda emits just the function.
+    lambda_helpers: BTreeMap<usize, (Vec<String>, String)>,
+    lambda_count: usize,
+    /// lambda expression AST address -> helper number (dedupe within a run)
+    lambda_sites: HashMap<usize, usize>,
+    /// raw-fn -> closure wrapper thunks, one per distinct closure signature:
+    /// signature key -> (prototype, definition)
+    raw_thunks: BTreeMap<String, (String, String)>,
+    /// the uniform two-word closure value is used somewhere
+    used_closure: bool,
+    /// some lambda body can raise (unreleased, C2). When true the program is
+    /// compiled with the ordinary error slot and every function has an unwind
+    /// target, because any closure call could propagate an error.
+    closure_may_raise: bool,
     reserved: HashSet<String>,
     /// variables narrowed by `is None` (v0.40.0): name -> the type the CURRENT
     /// branch sees. Latched while a branch is emitted, popped after it.
@@ -828,6 +981,7 @@ impl<'a> GenC<'a> {
     fn new(
         program: &Program,
         call_map: &'a HashMap<usize, String>,
+        closure_info: &'a HashMap<usize, ClosureInfo>,
         gen_sites: &'a HashSet<usize>,
     ) -> Result<GenC<'a>, String> {
         let mut generator_fns: HashSet<String> = HashSet::new();
@@ -842,8 +996,10 @@ impl<'a> GenC<'a> {
             })
             || program.structs.iter().any(|s| s.fields.iter().any(|f| mentions_generator(&f.ty)))
             || program.enums.iter().any(|e| e.variants.iter().any(|v| v.fields.iter().any(|f| mentions_generator(&f.ty))));
+        let closure_may_raise = any_lambda_may_raise(program);
         let mut g = GenC {
             call_map,
+            closure_info,
             gen_sites,
             sigs: HashMap::default(),
             struct_fields: HashMap::default(),
@@ -859,11 +1015,17 @@ impl<'a> GenC<'a> {
             rep_count: 0,
             comp_helpers: BTreeMap::new(),
             comp_count: 0,
+            lambda_helpers: BTreeMap::new(),
+            lambda_count: 0,
+            lambda_sites: HashMap::new(),
+            raw_thunks: BTreeMap::new(),
+            used_closure: false,
+            closure_may_raise,
             narrowed: HashMap::default(),
             fn_raises: compute_fn_raises_with(program, gen_sites),
             catch_labels: Vec::new(),
             exit_label: None,
-            used_err: false,
+            used_err: closure_may_raise,
             cur_ret: Type::Void,
             reserved: HashSet::new(),
             out: String::new(),
@@ -979,6 +1141,23 @@ impl<'a> GenC<'a> {
         for ty in &field_tys {
             g.register_type(ty);
         }
+        // A closure type can appear in a struct field, an enum field or a
+        // function signature before any body calls c_type; scan those now so
+        // the uniform `ax_closure` definition is emitted before them.
+        let mut mentions_closure = field_tys.iter().any(type_has_closure);
+        for sig in g.sigs.values() {
+            mentions_closure = mentions_closure
+                || sig.params.iter().any(type_has_closure)
+                || type_has_closure(&sig.ret);
+        }
+        for variants in g.enums.values() {
+            for (_, fields) in variants {
+                mentions_closure = mentions_closure || fields.iter().any(type_has_closure);
+            }
+        }
+        if mentions_closure {
+            g.used_closure = true;
+        }
         Ok(g)
     }
 
@@ -1062,6 +1241,17 @@ impl<'a> GenC<'a> {
             // typed function pointers must not share a typedef
             Type::FnPtr { ret, params } => {
                 let mut tok = format!("fn{}", Self::type_token(ret));
+                for p in params {
+                    tok.push('_');
+                    tok.push_str(&Self::type_token(p));
+                }
+                tok
+            }
+            // closure type token (unreleased, C2): the C representation is
+            // uniform (`struct ax_closure`), but the Aoxn type still carries
+            // its signature for identity in generic instances / diagnostics.
+            Type::Closure { ret, params } => {
+                let mut tok = format!("cl{}", Self::type_token(ret));
                 for p in params {
                     tok.push('_');
                     tok.push_str(&Self::type_token(p));
@@ -1182,6 +1372,15 @@ impl<'a> GenC<'a> {
                 let ps: Vec<String> = params.iter().map(|p| self.c_type(p)).collect();
                 let args = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
                 format!("{} (*)({})", self.c_type(ret), args)
+            }
+            // Every closure signature shares ONE two-word C struct: a code
+            // pointer (stored as `void (*)(void)` so C permits the cast to the
+            // real thunk type at the call) and an opaque environment pointer.
+            // The Aoxn signature lives in the type checker, so the C side
+            // needs no per-signature typedef.
+            Type::Closure { .. } => {
+                self.used_closure = true;
+                "struct ax_closure".to_string()
             }
             Type::Array { elem, len } => {
                 if is_generic_len(*len) {
@@ -1388,6 +1587,25 @@ impl<'a> GenC<'a> {
         // name, and in BTreeMap order so the text is reproducible.
         for body in self.gen_next_helpers.values() {
             s.push_str(body);
+            s.push('\n');
+        }
+
+        // closure helpers (unreleased, C2) may be called from any later
+        // helper or user body, so every prototype is emitted before the
+        // runtime helper definitions. Definitions follow after the
+        // comprehension helpers, where all prototypes are already in scope.
+        let has_lambda_helpers = !self.lambda_helpers.is_empty() || !self.raw_thunks.is_empty();
+        if has_lambda_helpers {
+            for (_, (protos, _)) in &self.lambda_helpers {
+                for p in protos {
+                    s.push_str(p);
+                    s.push('\n');
+                }
+            }
+            for (_, (proto, _)) in &self.raw_thunks {
+                s.push_str(proto);
+                s.push('\n');
+            }
             s.push('\n');
         }
 
@@ -1602,6 +1820,14 @@ impl<'a> GenC<'a> {
             s.push_str(body);
             s.push('\n');
         }
+        for (_, (_, def)) in &self.lambda_helpers {
+            s.push_str(def);
+            s.push('\n');
+        }
+        for (_, (_, def)) in &self.raw_thunks {
+            s.push_str(def);
+            s.push('\n');
+        }
         for b in &bodies {
             s.push_str(b);
             s.push('\n');
@@ -1717,6 +1943,13 @@ impl<'a> GenC<'a> {
         let mut out = String::new();
         let mut done: HashSet<String> = HashSet::new();
         let mut visiting: HashSet<String> = HashSet::new();
+        // The uniform closure value (unreleased, C2) has no dependencies on
+        // other types, so it is always safe to define first. It is emitted
+        // only when some type/expression actually mentions a closure, which
+        // keeps every closure-free program's C byte-identical.
+        if self.used_closure {
+            out.push_str("struct ax_closure { void (*fn)(void); void* env; };\n");
+        }
 
         let mut roots: Vec<String> = Vec::new();
         for name in &self.struct_names {
@@ -2087,7 +2320,7 @@ impl<'a> GenC<'a> {
         }
         self.cur_ret = f.ret.clone();
         self.exit_label = None;
-        if self.fn_raises.contains(&f.name) {
+        if self.fn_raises.contains(&f.name) || self.closure_may_raise {
             // unwind exit: `raise` outside any try lands here and returns a
             // zero value, which the caller never reads (its check jumps first)
             let n = self.tmpn;
@@ -2309,6 +2542,17 @@ impl<'a> GenC<'a> {
                 return Ok(want.clone());
             }
         }
+        // A raw function pointer coerces to a closure of the same signature
+        // (unreleased, C2): wrap it in a thunk that receives the pointer from
+        // the `env` slot and calls it.
+        if let (Type::Closure { .. }, Type::FnPtr { .. }) = (want, &t) {
+            let ct = self.c_type(want);
+            let thunk = self.ensure_raw_thunk(want)?;
+            self.out.push_str(&format!("(({ct}){{ (void (*)(void)){thunk}, (void*)(long long)("));
+            self.emit_expr_inner(e)?;
+            self.out.push_str(") })");
+            return Ok(want.clone());
+        }
         self.emit_expr_inner(e)
     }
 
@@ -2325,6 +2569,7 @@ impl<'a> GenC<'a> {
         match t {
             Type::Struct(n) => format!("(struct {}){{0}}", self.c_ident(n)),
             Type::Array { .. } | Type::Tuple(_) => format!("({}){{0}}", self.c_type(t)),
+            Type::Closure { .. } => "(struct ax_closure){0, 0}".to_string(),
             _ => "0".to_string(),
         }
     }
@@ -2495,6 +2740,12 @@ fn block_returns_all(block: &Block) -> bool {
     }
 
     fn expr_may_raise(&self, e: &Expr) -> bool {
+        // A closure call can target any lambda in the program. When some lambda
+        // body can raise, conservatively mark every expression as potentially
+        // raising so every frame carries an unwind target and checks the slot.
+        if self.closure_may_raise {
+            return true;
+        }
         match e {
             Expr::Call { name, args, .. } => {
                 // `next(g)` steps a generator in this frame: may raise
@@ -2802,6 +3053,224 @@ fn block_returns_all(block: &Block) -> bool {
         }
         self.out.push(')');
         Ok(ret_ty)
+    }
+
+    /// Emit one `lambda` expression (unreleased, language-gaps C2) and build
+    /// its generated helper the first time the site is seen.
+    fn emit_lambda(&mut self, expr: &Expr) -> Result<Type, String> {
+        let Expr::Lambda { params, body, .. } = expr else {
+            return Err("internal error: emit_lambda on a non-lambda expression".into());
+        };
+        let site = expr as *const Expr as usize;
+        let info = self
+            .closure_info
+            .get(&site)
+            .cloned()
+            .ok_or_else(|| format!("internal error: lambda at line {} has no checker info", expr.pos().line))?;
+        let n = if let Some(&n) = self.lambda_sites.get(&site) {
+            n
+        } else {
+            let n = self.lambda_count;
+            self.lambda_count += 1;
+            self.lambda_sites.insert(site, n);
+            n
+        };
+
+        // Capture arguments are evaluated in the ENCLOSING scope. A narrowed
+        // nullable captures the payload the branch sees; a `ref` variable
+        // captures the object it currently names (by value).
+        let mut cap_args: Vec<String> = Vec::new();
+        if !info.raw {
+            for (name, _cap_ty) in &info.captures {
+                // `var_ref`: inside a generator a captured local lives in the
+                // frame (`ax_g->name`), so the capture argument must read there
+                let id = self.var_ref(name);
+                let text = match (self.narrowed.get(name).cloned(), self.locals.get(name).cloned()) {
+                    (Some(nt), Some(Type::Opt(_))) => {
+                        if nt == Type::None {
+                            "0LL".to_string()
+                        } else {
+                            format!("{id}.value")
+                        }
+                    }
+                    (_, Some(Type::Ref(_))) => format!("(*{id})"),
+                    _ => id,
+                };
+                cap_args.push(text);
+            }
+        }
+
+        if !self.lambda_helpers.contains_key(&n) {
+            // Emit the body in a clean helper-local scope. `emit_coerced_expr`
+            // splits its text off `self.out`, so the enclosing expression
+            // prefix is not disturbed.
+            let saved_locals = std::mem::take(&mut self.locals);
+            let saved_narrowed = std::mem::take(&mut self.narrowed);
+            let saved_ret = std::mem::replace(&mut self.cur_ret, info.ret.clone());
+            // the lambda helper is a SEPARATE C function: its parameters and
+            // captures are plain C locals even when the lambda sits inside a
+            // generator body (unreleased, C3 x C2)
+            let saved_gen = std::mem::replace(&mut self.in_gen_frame, false);
+            let mut helper_locals: Locals = HashMap::default();
+            for (p, ty) in params.iter().zip(info.params.iter()) {
+                helper_locals.insert(p.name.clone(), ty.clone());
+            }
+            for (name, ty) in &info.captures {
+                helper_locals.insert(name.clone(), ty.clone());
+            }
+            self.locals = helper_locals;
+            let built = self.emit_coerced_expr(body, &info.ret);
+            self.locals = saved_locals;
+            self.narrowed = saved_narrowed;
+            self.cur_ret = saved_ret;
+            self.in_gen_frame = saved_gen;
+            let (body_text, _) = built?;
+
+            if info.raw {
+                let mut pdecls: Vec<String> = params
+                    .iter()
+                    .zip(info.params.iter())
+                    .map(|(p, ty)| self.c_decl(ty, &self.c_ident(&p.name)))
+                    .collect();
+                if pdecls.is_empty() {
+                    pdecls.push("void".to_string());
+                }
+                let decl = self.c_decl(&info.ret, &format!("ax_lam_{n}({})", pdecls.join(", ")));
+                let ret_stmt = if info.ret == Type::Void {
+                    format!("    {body_text};\n    return;\n")
+                } else {
+                    format!("    return {body_text};\n")
+                };
+                let proto = format!("static {decl};");
+                let def = format!("static {decl} {{\n{ret_stmt}}}\n");
+                self.lambda_helpers.insert(n, (vec![proto], def));
+            } else {
+                self.used_closure = true;
+                let env_name = format!("ax_lam_env_{n}");
+                let mut defs = String::new();
+                if !info.captures.is_empty() {
+                    defs.push_str(&format!("struct {env_name} {{\n"));
+                    for (name, ty) in &info.captures {
+                        let id = self.c_ident(name);
+                        let d = self.c_decl(ty, &id);
+                        defs.push_str(&format!("    {d};\n"));
+                    }
+                    defs.push_str("};\n");
+                }
+                // The thunk's hidden env pointer and roll-call locals must not
+                // collide with user parameter/capture identifiers.
+                let mut used_names: Vec<String> = params.iter().map(|p| self.c_ident(&p.name)).collect();
+                used_names.extend(info.captures.iter().map(|(name, _)| self.c_ident(name)));
+                let mut env_v = format!("ax_lam_env_v_{n}");
+                while used_names.contains(&env_v) {
+                    env_v.push('_');
+                }
+                let mut env_p = format!("ax_lam_env_p_{n}");
+                while used_names.contains(&env_p) || env_p == env_v {
+                    env_p.push('_');
+                }
+                let mut thunk_params = vec![format!("void* {env_v}")];
+                for (p, ty) in params.iter().zip(info.params.iter()) {
+                    thunk_params.push(self.c_decl(ty, &self.c_ident(&p.name)));
+                }
+                let thunk_decl = self.c_decl(&info.ret, &format!("ax_lam_{n}({})", thunk_params.join(", ")));
+                let mut tb = String::new();
+                if !info.captures.is_empty() {
+                    tb.push_str(&format!("    struct {env_name}* {env_p} = (struct {env_name}*){env_v};\n"));
+                    for (name, ty) in &info.captures {
+                        let id = self.c_ident(name);
+                        let d = self.c_decl(ty, &id);
+                        tb.push_str(&format!("    {d} = {env_p}->{id};\n"));
+                    }
+                }
+                if info.ret == Type::Void {
+                    tb.push_str(&format!("    {body_text};\n    return;\n"));
+                } else {
+                    tb.push_str(&format!("    return {body_text};\n"));
+                }
+                let thunk_proto = format!("static {thunk_decl};");
+                defs.push_str(&format!("static {thunk_decl} {{\n{tb}}}\n"));
+
+                // The factory takes the captured VALUES and builds the env.
+                // Its parameter names are synthetic, so a capture can never
+                // collide with a local.
+                let mut fparams = Vec::new();
+                for (i, (_, ty)) in info.captures.iter().enumerate() {
+                    fparams.push(self.c_decl(ty, &format!("ax_lam_p_{n}_{i}")));
+                }
+                let fparam_text = if fparams.is_empty() { "void".to_string() } else { fparams.join(", ") };
+                let fdecl = format!("static struct ax_closure ax_make_lam_{n}({fparam_text})");
+                let fe = format!("ax_lam_e_{n}");
+                let fc = format!("ax_lam_c_{n}");
+                let mut fb = String::new();
+                if !info.captures.is_empty() {
+                    fb.push_str(&format!(
+                        "    struct {env_name}* {fe} = (struct {env_name}*)__builtin_malloc(sizeof(struct {env_name}));\n"
+                    ));
+                    for (i, (name, _)) in info.captures.iter().enumerate() {
+                        let id = self.c_ident(name);
+                        fb.push_str(&format!("    {fe}->{id} = ax_lam_p_{n}_{i};\n"));
+                    }
+                }
+                fb.push_str(&format!("    struct ax_closure {fc};\n"));
+                fb.push_str(&format!("    {fc}.fn = (void (*)(void))ax_lam_{n};\n"));
+                if info.captures.is_empty() {
+                    fb.push_str(&format!("    {fc}.env = 0;\n"));
+                } else {
+                    fb.push_str(&format!("    {fc}.env = (void*){fe};\n"));
+                }
+                fb.push_str(&format!("    return {fc};\n"));
+                let factory_proto = format!("{fdecl};");
+                defs.push_str(&format!("{fdecl} {{\n{fb}}}\n"));
+                self.lambda_helpers.insert(n, (vec![thunk_proto, factory_proto], defs));
+            }
+        }
+
+        if info.raw {
+            self.out.push_str(&format!("ax_lam_{n}"));
+        } else {
+            self.out.push_str(&format!("ax_make_lam_{n}("));
+            for (i, arg) in cap_args.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(arg);
+            }
+            self.out.push(')');
+        }
+        Ok(info.ty.clone())
+    }
+
+    /// One wrapper thunk per distinct closure signature, turning a raw C
+    /// function pointer into a closure whose `env` slot holds that pointer.
+    fn ensure_raw_thunk(&mut self, closure_ty: &Type) -> Result<String, String> {
+        let Type::Closure { ret, params } = closure_ty else {
+            return Err("internal error: raw-thunk wrapper for a non-closure type".into());
+        };
+        let key = Self::type_token(closure_ty);
+        let fname = format!("ax_raw_thunk_{key}");
+        if self.raw_thunks.contains_key(&key) {
+            return Ok(fname);
+        }
+        let ps: Vec<String> = params.iter().map(|p| self.c_type(p)).collect();
+        let args_ty = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
+        let rt = self.c_type(ret);
+        let mut pdecls = vec!["void* ax_raw_env".to_string()];
+        for (i, t) in params.iter().enumerate() {
+            pdecls.push(self.c_decl(t, &format!("ax_raw_p_{i}")));
+        }
+        let header = self.c_decl(ret, &format!("{fname}({})", pdecls.join(", ")));
+        let call_args: Vec<String> = (0..params.len()).map(|i| format!("ax_raw_p_{i}")).collect();
+        let call = format!("(({rt} (*)({args_ty}))ax_raw_env)({})", call_args.join(", "));
+        let body = if **ret == Type::Void {
+            format!("    {call};\n    return;\n")
+        } else {
+            format!("    return {call};\n")
+        };
+        let proto = format!("static {header};");
+        let def = format!("static {header} {{\n{body}}}\n");
+        self.raw_thunks.insert(key, (proto, def));
+        Ok(fname)
     }
 
     fn emit_stmt_inner(&mut self, stmt: &Stmt, indent: usize) -> Result<(), String> {
@@ -4077,6 +4546,7 @@ fn block_returns_all(block: &Block) -> bool {
             Expr::Comp { dict, key, expr, var, iter, cond, .. } => {
                 self.build_comp(*dict, key.as_deref(), expr, var, iter, cond.as_deref())
             }
+            Expr::Lambda { .. } => self.emit_lambda(expr),
             Expr::StructLit { name, fields, .. } => {
                 let iter = fields.iter().map(|(n, e)| (n, e));
                 self.emit_struct_construction(name, iter)
@@ -4850,6 +5320,23 @@ fn block_returns_all(block: &Block) -> bool {
                 self.out.push(')');
                 return Ok(*ret);
             }
+            // indirect call through a closure value (unreleased, C2): the
+            // value is `{code, env}`; call the code with the environment as
+            // its hidden first argument.
+            if let Some(Type::Closure { ret, params }) = self.locals.get(name).cloned() {
+                let ps: Vec<String> = params.iter().map(|p| self.c_type(p)).collect();
+                let cast_args = if ps.is_empty() { "void*".to_string() } else { format!("void*, {}", ps.join(", ")) };
+                let rt = self.c_type(&ret);
+                // `var_ref`: a closure stored in a generator frame is `ax_g->f`
+                let id = self.var_ref(name);
+                self.out.push_str(&format!("(({rt} (*)({cast_args})){id}.fn)({id}.env"));
+                for a in args.iter() {
+                    self.out.push_str(", ");
+                    self.emit_expr_inner(&a.value)?;
+                }
+                self.out.push(')');
+                return Ok(*ret);
+            }
             return Err(format!("internal error: unknown callable '{name}' at codegen"));
         }
         // Borrow the signature instead of deep-cloning it. `sig.params.clone()`
@@ -5240,6 +5727,11 @@ if matches!(op, Is | IsNot) {
         match expr {
             Expr::Cast { to, .. } => Ok(to.clone()),
             Expr::SizeOf { .. } => Ok(Type::Int),
+            Expr::Lambda { .. } => self
+                .closure_info
+                .get(&(expr as *const Expr as usize))
+                .map(|i| i.ty.clone())
+                .ok_or_else(|| "internal error: lambda has no checked closure info in type hint".to_string()),
             Expr::Int(..) => Ok(Type::Int),
             Expr::Float(..) => Ok(Type::Float),
             Expr::Bool(..) => Ok(Type::Bool),
@@ -5328,6 +5820,9 @@ if matches!(op, Is | IsNot) {
                 }
                 // indirect call through a local function pointer (v0.40.0)
                 if let Some(Type::FnPtr { ret, .. }) = self.locals.get(eff) {
+                    return Ok((**ret).clone());
+                }
+                if let Some(Type::Closure { ret, .. }) = self.locals.get(eff) {
                     return Ok((**ret).clone());
                 }
                 if self.struct_names.contains(eff) {

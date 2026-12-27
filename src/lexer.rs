@@ -48,6 +48,8 @@ pub enum Tok {
     /// `yield <expr>` — emit one value from a generator (unreleased, C3).
     /// A real keyword: nothing in the tree spells `yield` as an identifier.
     Yield,
+    /// `lambda x: ...` — an anonymous closure expression (unreleased, C2)
+    Lambda,
     TyInt,
     TyFloat,
     TyBool,
@@ -419,6 +421,9 @@ impl<'c> Lexer<'c> {
             // generators (unreleased, language-gaps C3). A real keyword: no
             // source in the tree uses `yield` as a name.
             "yield" => Tok::Yield,
+            // anonymous closures (unreleased, language-gaps C2). A real
+            // keyword: nothing in the tree spells an identifier this way.
+            "lambda" => Tok::Lambda,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,

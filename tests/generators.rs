@@ -601,6 +601,39 @@ fn generator_handles_as_values_and_generic_generators() {
     assert_eq!(run_src("value", VALUE_SRC, 3), VALUE_OUT);
 }
 
+const CLOSURE_SRC: &str = r#"
+def gen(base: int) -> generator[int]:
+    k = 10
+    f: closure(int) -> int = lambda x: x + k + base
+    i = 0
+    while i < 3:
+        yield f(i)
+        i = i + 1
+
+def main() -> int:
+    for v in gen(100):
+        print(v)
+    scale: closure(int) -> int = lambda x: x * 2
+    g = gen(0)
+    x = next(g)
+    if x is not None:
+        print(scale(x))
+    for y in g:
+        print(scale(y))
+    return 0
+"#;
+
+#[test]
+fn generators_and_closures_compose() {
+    // a lambda inside a generator captures generator FRAME locals (`k`,
+    // `base`), and a closure held by the consumer is called inside a `for`
+    // over a generator
+    assert_eq!(
+        run_src("gen-closure", CLOSURE_SRC, 3),
+        "110\n111\n112\n20\n22\n24\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 6. a raising generator propagates through `for` and through `next`
 // ---------------------------------------------------------------------------

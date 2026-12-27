@@ -795,6 +795,15 @@ def REF_UNSUPPORTED() -> string:
 def NONFINITE_UNSUPPORTED() -> string:
     return "non-finite float literals (`inf` / `nan`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
 
+# closures / lambdas (unreleased, language-gaps C2): the Rust lexer makes
+# `lambda` a keyword and adds a `closure(...) -> ...` type. The self-hosted
+# lexer keeps `lambda` as an identifier, so refuse both shapes BY NAME.
+def LAMBDA_UNSUPPORTED() -> string:
+    return "closures (`lambda`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
+
+def CLOSURE_TYPE_UNSUPPORTED() -> string:
+    return "the `closure` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
+
 # the sval of the token after the current one, clamped like pk2
 def pk2_sval(p: PState) -> string:
     n = p.idx + 1
@@ -849,6 +858,8 @@ def parse_ty(p: PState) -> PState:
         # `set[T]` (unreleased, language-gaps E7): refused by name so stage 2
         # never reads it as a struct named `set` with an array suffix
         return perr(p, "the `set` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+    if k == TK_IDENT() and tk_sval(p.st, p.idx) == "closure" and pk2(p) == TK_LPAREN():
+        return perr(p, CLOSURE_TYPE_UNSUPPORTED())
     if k == TK_IDENT() and tk_sval(p.st, p.idx) == "dict" and pk2(p) == TK_LBRACKET():
         p = pbump(p)
         p = pbump(p)
@@ -1828,6 +1839,8 @@ def parse_primary(p: PState) -> PState:
         name = tk_sval(p.st, p.idx)
         if name == "inf" or name == "nan":
             return perr(p, NONFINITE_UNSUPPORTED())
+        if name == "lambda":
+            return perr(p, LAMBDA_UNSUPPORTED())
         source_line = ppos_line(p)
         p = pbump(p)
         p = new_node(p, N_VAR(), name, 0)

@@ -146,6 +146,13 @@ stmt  := ... | "yield" expr
   generators (`def Counter.seq(self: Counter) -> generator[int]`): the value
   receiver is copied into the frame when the handle is created. Default
   parameter values work (the caller fills them into the factory call).
+* **Closures (C2) compose.** A `lambda` written inside a generator body is
+  compiled as its own helper function; its captures are evaluated in the
+  generator (as frame reads, `ax_g->name`) and copied into the closure
+  environment, so a lambda over a generator local sees the frame value the
+  capture happened at. A generator may also be consumed inside a `for` in the
+  same function that calls closure values (`tests/generators.rs`:
+  `generators_and_closures_compose`).
 * **References.** A generator cannot take a `ref` parameter (its frame
   outlives the call, so the reference would outlive the object it names) and
   cannot yield a `ref` (`generator[ref T]` is a stored reference). A local
@@ -327,12 +334,15 @@ selfhost stage-2 CLI is built in-test from `selfhost/cli.ax`, exactly like
 | `generator_control_flow_with_with_try_and_early_return` | `with` release across yields / `break` / `continue`; early bare `return`; raise in yielded expression caught inside the generator; recursive generator (`for x in walk(n-1): yield x`) |
 | `generator_element_types_and_iteration_sources` | int/float/bool/string/struct/tuple/array/optional elements; `for` over `range`, string, array inside `for`; `match` arms yielding; comprehension capturing a generator local; default parameter; `ref` binding to a frame local |
 | `generator_handles_as_values_and_generic_generators` | pass/return/optional handle/factory; independent handles; struct field, array, dict value, function pointer, method generator; generic `repeat[T]`/`pairwise[T]`; a user `def next(x: int)` coexisting with the builtin |
+| `generators_and_closures_compose` | a lambda inside a generator body captures generator frame locals (C2 x C3); a closure is called while iterating a generator |
 | `a_raising_generator_propagates_through_for` | catchable raise through `for` and `next`; uncaught = report + exit 1; raise before first yield happens on first step; generator done after raising |
 | `generator_error_cases_are_named_diagnostics` | the diagnostics table above (stage + message substrings) |
 | `non_generator_programs_keep_their_c_and_ordinary_names` | no generator runtime / error slot in non-generator C; `generator`/`next` as ordinary names |
 | `selfhost_parser_refuses_generator_syntax_by_name` | stage-2 by-name refusals; Rust accepts the generator source; byte-identical C for a non-generator program (with a user `next`) and for `generator`-as-a-name between Rust and selfhost |
 
-All ten pass (see the task report for the exact run/exit counts).
+All eleven pass, together with the closure (C2) tests merged from
+`gaps-next` (`tests/closures.rs`), `tests/selfhost_cli.rs`, the lib unit tests
+and `tests/c_emitter_parity.rs` (see the task report for exact run counts).
 
 ## Files touched
 
@@ -354,6 +364,12 @@ All ten pass (see the task report for the exact run/exit counts).
 * `selfhost/parser.ax` — by-name refusals for `generator[` and `yield`.
 * `tests/generators.rs` — new test file (above).
 * `docs/generators-notes.md` — this note.
+
+Branch `gen-c3` merged `gaps-next` (closures, C2, commit `d90907a`): the
+merge keeps both features; the only semantic touches were making the closure
+capture arguments / closure calls read generator frame locals through
+`var_ref`, and emitting the lambda helper body with `in_gen_frame = false`
+(the helper is a separate C function).
 
 ## Known boundaries / future work
 
