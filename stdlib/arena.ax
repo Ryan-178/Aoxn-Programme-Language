@@ -1,0 +1,487 @@
+# arena — deterministic, scoped region memory (language-gaps A3, unreleased).
+#
+# A3's complaint: string `+`, `s[i]`, `s[a:b]`, f-strings, `str(x)` and the
+# `dict[...]` handle all allocate and are never freed. Aoxn still has no
+# tracing GC; this module is the deterministic alternative the gap note names
+# ("arena only releases whole chunks at known boundaries"): a bump allocator
+# whose lifetime is a lexical scope, with a `with`-compatible close.
+#
+#   with arena_new() as a:            # closed on EVERY exit: normal, return,
+#       ...                           # raise, break, continue (C6 `with`)
+#
+# A long-lived arena instead reuses its memory between units of work:
+#
+#   a = arena_new()
+#   while running:
+#       ... arena_concat(a, ...) ...  # built from arena memory
+#       arena_reset(a)                # every byte is reusable again
+#
+# WHAT IS RECLAIMED. Everything handed out BY THIS MODULE: the raw blocks of
+# `arena_alloc` / `arena_zalloc` / `arena_copy`, the strings of `arena_str` /
+# `arena_str_n` / `arena_sub` / `arena_concat` / `arena_concat3` /
+# `arena_join` / `arena_from_int` / `arena_from_float` / `arena_from_bool`,
+# and the buffers of an `ABuf` builder. `arena_reset` makes them all reusable
+# at once (the chunks stay allocated and are bumped through again);
+# `arena_close` — also run by `with` — frees every chunk and the control block
+# back to libc.
+#
+# WHAT IS NOT RECLAIMED. This is not a GC and it does not change `+` or dicts:
+# ordinary strings (`a + b`, `str(n)`, `s[i]`, f-strings, `str_sub`, ...) still
+# `malloc` and are never freed, and `dict` / `set` / enum / `Any` / `Vec` /
+# `TVec` handles are untouched. A value must be BUILT or COPIED into the arena
+# (`arena_concat` instead of `+`, `arena_str` instead of a bare `s`,
+# `arena_from_int` instead of `str(n)`, ...) to be reclaimed. Passing an
+# ordinary string to `arena_str` copies it; the source is the caller's
+# concern. `arena_keep(s)` copies an arena string OUT to an ordinary malloc'd
+# string when a value must outlive the region — that copy is then like any
+# other string: reset/close do not free it.
+#
+# LIFETIME CONTRACT (the discipline every arena has):
+#   - A pointer / string from the arena is valid only until the next
+#     `arena_reset(a)` or `arena_close(a)` (or the end of `with ... as a`).
+#   - Do not leave an arena string in a dict / Vec / struct / outer variable
+#     and read it after that point; copy it out with `arena_keep` first.
+#   - `arena_reset` / `arena_close` invalidate every `ABuf` of that arena too.
+#   - After `arena_close`, the `Arena` value is dead (like a `Vec` after
+#     `vec_free`): using it — or closing it twice — is undefined. `with` does
+#     the close for you, so write `with arena_new() as a:` and use `a` only
+#     inside the body.
+#   - A `raise` payload must outlive the release: a literal is fine, an arena
+#     string is not (the `with` close frees it before the handler runs). Use
+#     `raise arena_keep(msg)` when the message was built in the arena.
+#   - One arena is single-threaded; do not share it between threads.
+#
+# Addresses are stable for the whole generation: a chunk never moves and
+# nothing is `realloc`ed, so `as_ptr(s)` stays valid until reset/close.
+#
+# Plain Aoxn only (raw load/store, extern malloc/free/memcpy, no `ref`, no
+# `addr_of`): nothing here needs the Rust-only features. A program that uses
+# `with` is still refused by the stage-2 CLI (C6), so this module is not on
+# the selfhost critical path.
+
+import * from "stdlib"
+
+# A handle to one live arena. `h` is the control block; copies of the struct
+# share the same arena (it is a handle, like `dict`).
+struct Arena:
+    h: int
+
+# A growable byte builder whose buffer lives in an arena — the arena twin of
+# `StrBuf`. Threaded by value with write-back (`ab = ab_str(ab, s)`), like
+# `StrBuf`: `ab_new` allocates the first buffer from the arena and growth
+# allocates a bigger block from the same arena and copies the old bytes (the
+# abandoned block stays in the arena and is reclaimed in bulk at reset/close).
+struct ABuf:
+    h: int
+    p: int
+    n: int
+    cap: int
+
+# ---- control block layout (10 64-bit words, 80 bytes; 96 allocated) -------
+#   [0]  head       first chunk in the list (oldest; allocation order)
+#   [1]  tail       last chunk in the list (newest)
+#   [2]  cur        chunk the bump cursor starts searching from (0 if empty)
+#   [3]  cap        payload bytes reserved across all chunks
+#   [4]  used       payload bytes handed out since the last reset
+#   [5]  served     payload bytes handed out since creation
+#   [6]  allocs     allocations since creation
+#   [7]  resets     resets since creation
+#   [8]  chunks     chunks currently owned
+#   [9]  chunk_cap  minimum payload bytes for a newly allocated chunk
+#
+# A chunk is `[next: i64][cap: i64][pos: i64][pad: i64][payload: cap bytes]`:
+# 32 bytes of header, payload at chunk + 32. `pos` is the per-chunk bump
+# pointer (the next free byte), so resetting an arena is a walk that puts
+# every chunk's `pos` back to its payload start; a chunk that was consumed
+# earlier in the generation is therefore never handed out again before reset
+# (an earlier revision kept one bump pointer in the control block and walked
+# back into already-used chunks when a new chunk was appended — a multi-chunk
+# overwrite bug caught by the length/content checks in tests/gc.rs).
+#
+# malloc returns 16-aligned addresses on every platform Aoxn targets and the
+# 32-byte header is a multiple of 16, so payloads are 16-aligned; allocation
+# sizes are rounded up to 16, so every returned block keeps that alignment
+# and any Aoxn value / double can be stored through raw load/store.
+
+def _arena_hget(h: int, w: int) -> int:
+    return load_i64(h + w * 8)
+
+def _arena_hset(h: int, w: int, v: int):
+    store_i64(h + w * 8, v)
+
+# ---- creation, stats, reset, close ---------------------------------------
+
+# a new arena whose chunks hold at least 64 KiB (`arena_new_cap` chooses that
+# minimum; the default matches one page-ish working set of a small handler).
+def arena_new() -> Arena:
+    return arena_new_cap(65536)
+
+# a new arena whose chunks hold at least `cap` bytes each (clamped to 64).
+def arena_new_cap(cap: int) -> Arena:
+    if cap < 64:
+        cap = 64
+    if cap > 1000000000000000000:
+        raise "arena: chunk too large"
+    h = malloc(96)
+    if h == 0:
+        raise "arena: out of memory"
+    fill_zero(h, 96)
+    _arena_hset(h, 9, cap)
+    return Arena(h=h)
+
+# payload bytes currently reserved in chunks (the arena's high-water mark;
+# it does not shrink on reset — close frees it).
+def arena_cap(a: Arena) -> int:
+    return _arena_hget(a.h, 3)
+
+# bytes handed out since the last reset.
+def arena_used(a: Arena) -> int:
+    return _arena_hget(a.h, 4)
+
+# bytes handed out since creation (never decreases; compare with `arena_cap`
+# to see how much a reset has recycled).
+def arena_served(a: Arena) -> int:
+    return _arena_hget(a.h, 5)
+
+# allocations since creation.
+def arena_allocs(a: Arena) -> int:
+    return _arena_hget(a.h, 6)
+
+# resets since creation.
+def arena_resets(a: Arena) -> int:
+    return _arena_hget(a.h, 7)
+
+# chunks currently owned.
+def arena_chunks(a: Arena) -> int:
+    return _arena_hget(a.h, 8)
+
+# Reclaim everything handed out since the last reset (and the previous
+# generations too — the live set is exactly "what was allocated since the
+# last reset"). The chunks stay allocated and are reused by later allocations,
+# so a loop of "allocate a request, reset" runs in a bounded footprint.
+# Answers the number of payload bytes that were in use (the generation's
+# `arena_used` before it went back to 0).
+def arena_reset(a: Arena) -> int:
+    h = a.h
+    reclaimed = _arena_hget(h, 4)
+    c = _arena_hget(h, 0)
+    while c != 0:
+        store_i64(c + 16, c + 32)
+        c = load_i64(c)
+    _arena_hset(h, 2, _arena_hget(h, 0))
+    _arena_hset(h, 4, 0)
+    _arena_hset(h, 7, _arena_hget(h, 7) + 1)
+    return reclaimed
+
+# Free every chunk and the control block back to libc. Answers the payload
+# bytes freed (chunk headers and the control block are freed too, not
+# counted). The arena value is dead afterwards; `with` runs this for you.
+def arena_close(a: Arena) -> int:
+    h = a.h
+    if h == 0:
+        return 0
+    c = _arena_hget(h, 0)
+    freed = 0
+    while c != 0:
+        nxt = load_i64(c)
+        freed = freed + load_i64(c + 8)
+        free(c)
+        c = nxt
+    free(h)
+    return freed
+
+# `with arena_new() as a:` calls this on every exit path; `arena_reset` is
+# also reachable as a method for symmetry (`a.reset()`, though the free
+# function form is the one that reports reclaimed bytes).
+def Arena.reset(self: Arena):
+    arena_reset(self)
+
+def Arena.close(self: Arena):
+    arena_close(self)
+
+# ---- raw blocks -----------------------------------------------------------
+
+# bump placement over the chunks from `cur` onward (per-chunk bump pointers);
+# a fresh chunk is appended at the tail when none has room. Answers the
+# 16-byte-aligned block address. `need` is already rounded and > 0.
+def _arena_place(h: int, need: int) -> int:
+    c = _arena_hget(h, 2)
+    while c != 0:
+        pos = load_i64(c + 16)
+        cap = load_i64(c + 8)
+        if pos + need <= c + 32 + cap:
+            store_i64(c + 16, pos + need)
+            _arena_hset(h, 2, c)
+            _arena_hset(h, 4, _arena_hget(h, 4) + need)
+            _arena_hset(h, 5, _arena_hget(h, 5) + need)
+            _arena_hset(h, 6, _arena_hget(h, 6) + 1)
+            return pos
+        c = load_i64(c)
+    want = _arena_hget(h, 9)
+    if want < need:
+        want = need
+    chunk = malloc(want + 32)
+    if chunk == 0:
+        raise "arena: out of memory"
+    store_i64(chunk, 0)
+    store_i64(chunk + 8, want)
+    store_i64(chunk + 16, chunk + 32 + need)
+    store_i64(chunk + 24, 0)
+    tail = _arena_hget(h, 1)
+    if tail == 0:
+        _arena_hset(h, 0, chunk)
+    else:
+        store_i64(tail, chunk)
+    _arena_hset(h, 1, chunk)
+    _arena_hset(h, 2, chunk)
+    _arena_hset(h, 3, _arena_hget(h, 3) + want)
+    _arena_hset(h, 4, _arena_hget(h, 4) + need)
+    _arena_hset(h, 5, _arena_hget(h, 5) + need)
+    _arena_hset(h, 6, _arena_hget(h, 6) + 1)
+    _arena_hset(h, 8, _arena_hget(h, 8) + 1)
+    return chunk + 32
+
+# `n` uninitialised bytes, 16-byte aligned. `n == 0` still answers a distinct
+# aligned address. The bytes are valid until reset/close.
+def arena_alloc(a: Arena, n: int) -> int:
+    if n < 0:
+        raise "arena: negative allocation size"
+    if n > 1000000000000000000:
+        raise "arena: allocation too large"
+    need = ((n + 15) / 16) * 16
+    if need == 0:
+        need = 16
+    return _arena_place(a.h, need)
+
+# `n` zero bytes.
+def arena_zalloc(a: Arena, n: int) -> int:
+    p = arena_alloc(a, n)
+    fill_zero(p, n)
+    return p
+
+# `n` bytes copied from raw address `src` (e.g. `as_ptr(s)` or a `buf_new`
+# buffer). Answers the fresh block.
+def arena_copy(a: Arena, src: int, n: int) -> int:
+    p = arena_alloc(a, n)
+    if n > 0:
+        memcpy(p, src, n)
+    return p
+
+# ---- arena strings --------------------------------------------------------
+
+# a copy of `s` (bytes + NUL) in the arena.
+def arena_str(a: Arena, s: string) -> string:
+    n = len(s)
+    p = arena_alloc(a, n + 1)
+    if n > 0:
+        memcpy(p, as_ptr(s), n)
+    store_u8(p, n, 0)
+    return as_string(p)
+
+# the `n` bytes at raw address `src` as a NUL-terminated arena string. Like
+# `buf_str`, an embedded NUL is copied verbatim but string builtins (`len`,
+# print) stop at it.
+def arena_str_n(a: Arena, src: int, n: int) -> string:
+    if n < 0:
+        n = 0
+    p = arena_alloc(a, n + 1)
+    if n > 0:
+        memcpy(p, src, n)
+    store_u8(p, n, 0)
+    return as_string(p)
+
+# bytes [from, to) of `s`, clamped the way `str_sub` clamps (from < 0 -> 0,
+# to > len -> len, to < from -> empty), copied into the arena in ONE
+# allocation.
+def arena_sub(a: Arena, s: string, from: int, to: int) -> string:
+    sl = len(s)
+    if from < 0:
+        from = 0
+    if to > sl:
+        to = sl
+    if to < from:
+        to = from
+    n = to - from
+    p = arena_alloc(a, n + 1)
+    if n > 0:
+        memcpy(p, as_ptr(s) + from, n)
+    store_u8(p, n, 0)
+    return as_string(p)
+
+# `x + y` in the arena: ONE allocation of len(x)+len(y)+1, unlike `+` which
+# must allocate a fresh buffer (and abandons the intermediate of a chain).
+def arena_concat(a: Arena, x: string, y: string) -> string:
+    lx = len(x)
+    ly = len(y)
+    p = arena_alloc(a, lx + ly + 1)
+    if lx > 0:
+        memcpy(p, as_ptr(x), lx)
+    if ly > 0:
+        memcpy(p + lx, as_ptr(y), ly)
+    store_u8(p, lx + ly, 0)
+    return as_string(p)
+
+# `x + y + z` in the arena, one allocation.
+def arena_concat3(a: Arena, x: string, y: string, z: string) -> string:
+    lx = len(x)
+    ly = len(y)
+    lz = len(z)
+    p = arena_alloc(a, lx + ly + lz + 1)
+    if lx > 0:
+        memcpy(p, as_ptr(x), lx)
+    if ly > 0:
+        memcpy(p + lx, as_ptr(y), ly)
+    if lz > 0:
+        memcpy(p + lx + ly, as_ptr(z), lz)
+    store_u8(p, lx + ly + lz, 0)
+    return as_string(p)
+
+# all `parts` joined (no separator) in the arena, one allocation. The
+# `parts` array is a fixed array, so `arena_join(a, ["id=", s, "&n=", t])`
+# works and the length is `N`.
+def arena_join[N](a: Arena, parts: [string; N]) -> string:
+    total = 0
+    for i in range(N):
+        total = total + len(parts[i])
+    p = arena_alloc(a, total + 1)
+    off = 0
+    for i in range(N):
+        part = parts[i]
+        n = len(part)
+        if n > 0:
+            memcpy(p + off, as_ptr(part), n)
+            off = off + n
+    store_u8(p, total, 0)
+    return as_string(p)
+
+# decimal text of an int in the arena (mirrors `str(int)`'s "%lld"), one
+# allocation; INT64_MIN is handled without negating it.
+def arena_from_int(a: Arena, v: int) -> string:
+    p = arena_alloc(a, 24)
+    store_u8(p, 23, 0)
+    if v == 0:
+        store_u8(p, 22, 48)
+        return as_string(p + 22)
+    orig = v
+    i = 23
+    while v != 0:
+        d = v % 10
+        if d < 0:
+            d = 0 - d
+        i = i - 1
+        store_u8(p, i, 48 + d)
+        v = v / 10
+    if orig < 0:
+        i = i - 1
+        store_u8(p, i, 45)
+    return as_string(p + i)
+
+# `"true"` / `"false"` in the arena.
+def arena_from_bool(a: Arena, b: bool) -> string:
+    if b:
+        return arena_str(a, "true")
+    return arena_str(a, "false")
+
+# decimal text of a float in the arena, EXACTLY what `str(float)` produces
+# (`%f`, six decimals). `str(float)` builds its 64-byte buffer with malloc;
+# this copies it into the arena and `free`s that temporary, so nothing is left
+# behind. (Floats do not need `arena_keep` before `reset`.)
+def arena_from_float(a: Arena, f: float) -> string:
+    tmp = str(f)
+    out = arena_str(a, tmp)
+    free(as_ptr(tmp))
+    return out
+
+# ---- the escape hatch -----------------------------------------------------
+
+# Copy `s` OUT of the arena into an ordinary malloc'd string. The result is
+# an ordinary Aoxn string: it survives reset/close, and nothing ever frees it
+# (there is no automatic free for ordinary strings) — use it only for values
+# that must outlive the region. `arena_keep_n` does the same for raw bytes.
+def arena_keep(s: string) -> string:
+    n = len(s)
+    p = malloc(n + 1)
+    if p == 0:
+        raise "arena: out of memory"
+    if n > 0:
+        memcpy(p, as_ptr(s), n)
+    store_u8(p, n, 0)
+    return as_string(p)
+
+def arena_keep_n(src: int, n: int) -> string:
+    if n < 0:
+        n = 0
+    p = malloc(n + 1)
+    if p == 0:
+        raise "arena: out of memory"
+    if n > 0:
+        memcpy(p, src, n)
+    store_u8(p, n, 0)
+    return as_string(p)
+
+# ---- ABuf: incremental builder in the arena --------------------------------
+#
+# For a response assembled piece by piece: `ab_byte` / `ab_str` / `ab_int`
+# append in amortised O(1) into blocks that the arena owns. Growth copies the
+# bytes to a larger arena block; the old block is abandoned inside the arena
+# and reclaimed with it. FINALISE with `ab_text`, which NUL-terminates and
+# aliases the builder buffer: copy the result (`arena_str`/`arena_keep`)
+# before appending again if you need a snapshot. `ab_text` may be called
+# repeatedly (it rewrites the NUL). An `ABuf` dies with the next
+# `arena_reset`/close.
+
+def ab_new(a: Arena, cap: int) -> ABuf:
+    if cap < 64:
+        cap = 64
+    p = arena_alloc(a, cap)
+    return ABuf(h=a.h, p=p, n=0, cap=cap)
+
+def ab_len(ab: ABuf) -> int:
+    return ab.n
+
+# grow so `need` more bytes (+ the NUL) fit; answers the (possibly new) builder.
+def ab_reserve(ab: ABuf, need: int) -> ABuf:
+    if need < 0:
+        need = 0
+    want = ab.n + need + 1
+    if want > 1000000000000000000:
+        raise "arena: buffer too large"
+    if want <= ab.cap:
+        return ab
+    newcap = ab.cap * 2
+    if newcap < 64:
+        newcap = 64
+    while newcap < want:
+        newcap = newcap * 2
+    np = arena_alloc(Arena(h=ab.h), newcap)
+    if ab.n > 0:
+        memcpy(np, ab.p, ab.n)
+    return ABuf(h=ab.h, p=np, n=ab.n, cap=newcap)
+
+def ab_byte(ab: ABuf, c: int) -> ABuf:
+    ab = ab_reserve(ab, 1)
+    store_u8(ab.p, ab.n, c)
+    ab.n = ab.n + 1
+    return ab
+
+def ab_str(ab: ABuf, s: string) -> ABuf:
+    n = len(s)
+    ab = ab_reserve(ab, n)
+    if n > 0:
+        memcpy(ab.p + ab.n, as_ptr(s), n)
+    ab.n = ab.n + n
+    return ab
+
+# append the decimal text of an int (one 24-byte arena scratch block is
+# consumed by the conversion, plus the bytes appended to the builder).
+def ab_int(ab: ABuf, v: int) -> ABuf:
+    return ab_str(ab, arena_from_int(Arena(h=ab.h), v))
+
+# append `str(float)`'s six-decimal text (its malloc'd temporary is freed).
+def ab_float(ab: ABuf, f: float) -> ABuf:
+    return ab_str(ab, arena_from_float(Arena(h=ab.h), f))
+
+# NUL-terminate and answer the bytes as a string aliasing the builder buffer.
+def ab_text(ab: ABuf) -> string:
+    store_u8(ab.p, ab.n, 0)
+    return as_string(ab.p)
