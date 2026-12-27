@@ -113,6 +113,10 @@ impl Flattened {
                 ret: Box::new(self.source_type(ret)),
                 params: params.iter().map(|p| self.source_type(p)).collect(),
             },
+            Type::Closure { ret, params } => Type::Closure {
+                ret: Box::new(self.source_type(ret)),
+                params: params.iter().map(|p| self.source_type(p)).collect(),
+            },
             other => other.clone(),
         }
     }
@@ -722,7 +726,11 @@ fn collect_comp_vars(e: &Expr, out: &mut HashSet<String>) {
                 collect_comp_vars(c, out);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { obj: expr, .. } => collect_comp_vars(expr, out),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { obj: expr, .. } | Expr::RefOf { expr, .. } => collect_comp_vars(expr, out),
+        // A lambda's parameters are local to the lambda, not to the enclosing
+        // function, so they are NOT added to `out`; comprehension variables
+        // inside its body still need to be known to the rewrite walk.
+        Expr::Lambda { body, .. } => collect_comp_vars(body, out),
         Expr::Binary { lhs, rhs, .. } => {
             collect_comp_vars(lhs, out);
             collect_comp_vars(rhs, out);
@@ -902,6 +910,10 @@ impl<'a> Ctx<'a> {
                 ret: Box::new(self.ty(ret)),
                 params: params.iter().map(|p| self.ty(p)).collect(),
             },
+            Type::Closure { ret, params } => Type::Closure {
+                ret: Box::new(self.ty(ret)),
+                params: params.iter().map(|p| self.ty(p)).collect(),
+            },
             other => other.clone(),
         }
     }
@@ -1062,6 +1074,26 @@ impl<'a> Ctx<'a> {
             // ordinary expression — `a` may name a module, the index may
             // call a module function — so it resolves like any other read
             Expr::RefOf { expr, .. } => self.expr(expr),
+            Expr::Lambda { params, ret, body, .. } => {
+                // The lambda's own parameters shadow outer names for the
+                // duration of its body, so rewrite it under a child context
+                // that adds them to the locals set. An outer local or module
+                // member of the same name stays untouched outside.
+                for p in params.iter_mut() {
+                    if let Some(t) = &mut p.ty {
+                        *t = self.ty(t);
+                    }
+                }
+                if let Some(r) = ret {
+                    *r = self.ty(r);
+                }
+                let mut child_locals = self.locals.clone();
+                for p in params.iter() {
+                    child_locals.insert(p.name.clone());
+                }
+                let child = Ctx { b: self.b, members: self.members, locals: child_locals };
+                child.expr(body);
+            }
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);
                 self.expr(rhs);

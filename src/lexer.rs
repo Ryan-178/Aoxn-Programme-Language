@@ -49,6 +49,8 @@ pub enum Tok {
     Trait,
     /// `impl Trait for Type:` — implementation block (unreleased, C4 residual).
     Impl,
+    /// `lambda x: ...` — an anonymous closure expression (unreleased, C2)
+    Lambda,
     TyInt,
     TyFloat,
     TyBool,
@@ -421,6 +423,9 @@ impl<'c> Lexer<'c> {
             // no source in the tree uses `trait` or `impl` as a name.
             "trait" => Tok::Trait,
             "impl" => Tok::Impl,
+            // anonymous closures (unreleased, language-gaps C2). A real
+            // keyword: nothing in the tree spells an identifier this way.
+            "lambda" => Tok::Lambda,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,

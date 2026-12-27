@@ -37,6 +37,7 @@ the deviation is called out explicitly below.
 | `set[T]` | insertion-ordered set of int/float/bool/string (unreleased) | heap handle (`struct ax_set_T*`) |
 | `T \| None` | nullable T; the only union form (v0.40.0) | carrier struct (value + tag) |
 | `fn(A, ...) -> R` | function pointer (v0.40.0) | raw address |
+| `closure(A, ...) -> R` | callable value carrying a captured environment (unreleased) | two-word value: code pointer + heap environment |
 | `ref T` | non-escaping reference to one live `T` (unreleased) | C `T*` — a parameter or a local binding only |
 | `Any` | runtime-tagged scalar box: int/float/bool/string (unreleased) | heap handle (`struct ax_any*`) |
 | `Name`   | struct (see below)       | generated C struct |
@@ -1011,9 +1012,111 @@ f = p as fn(int) -> int   # and back (a COM vtable slot, a Win32 callback)
   struct fields.
 - `extern def` declarations reject fn-pointer parameters; the checker explicitly
   directs callers to pass an address as an `int` for compatible native APIs.
-  This restriction does not mean ordinary function pointers are closures.
+  This restriction does not mean ordinary function pointers are closures;
+  closures are a separate `closure(...) -> ...` type (see below).
   Ordinary and extern functions returning a function pointer are covered by
   native O0/O3 factory-call tests in `tests/c_abi.rs`.
+
+## Closures and lambdas (unreleased, language-gaps C2)
+
+A closure is a first-class callable VALUE that carries the outer locals it
+reads; it is a **different type** from a raw function pointer.
+
+```
+def apply(f: closure(int) -> int, x: int) -> int:
+    return f(x)
+
+def make_adder(n: int) -> closure(int) -> int:
+    return lambda x: x + n            # `x`'s type comes from the return type
+
+def main() -> int:
+    k = 10
+    f: closure(int) -> int = lambda x: x + k
+    k = 100                           # does NOT change the closure: captured by value
+    print(f(5))                       # 15
+    add5 = make_adder(5)
+    print(add5(37))                   # 42
+    named: closure(int) -> int = twice  # a named function coerces to a closure
+    raw: fn(int) -> int = lambda x: x + 1  # non-capturing lambda as a raw fn
+    p = lambda (x: int, y: int) -> int: x * y  # typed form, stands alone
+    return 0
+```
+
+### Syntax
+
+- **`lambda x, y: expr`** — Python's spelling. Parameter and return types
+  come from the expected `closure(...) -> ...` (or `fn(...) -> ...`) type:
+  a binding annotation, a function parameter, a return type, a struct field,
+  a dict value, or an array element. The body is one expression; use a named
+  `def` for a multi-statement body.
+- **`lambda (x: int, y: int) -> int: expr`** — explicit typed form. Parameter
+  annotations and the `-> R` return annotation are optional individually;
+  annotate all parameters (and `-> R` if the body alone would infer a wider
+  type) to let the lambda stand alone, e.g. `f = lambda (x: int) -> int: x`.
+- Zero parameters: `lambda: expr` or `lambda () -> R: expr`.
+- The expected return type may widen through the ordinary `T -> T | None`
+  rule (`closure(int) -> int | None = lambda x: x + 1`). A declared return
+  annotation is checked against the body and against any expected type.
+- A standalone unannotated lambda (`f = lambda x: x + 1`) is a named error:
+  there is no type from which to take `x`'s type. Annotate the binding or use
+  the typed form.
+
+### Type and value semantics
+
+- The type is `closure(A, ...) -> R`; the signature is part of the type.
+  Closures are ordinary values: they copy, live in arrays/structs/dicts/tuples,
+  and may be returned. Call one through a local/parameter name: `f(args)`.
+- **Capture is by value at creation.** The free outer locals of the body are
+  copied into a heap environment when the lambda expression is evaluated.
+  Reassigning an outer variable later does not change what the closure sees.
+  A heap handle (`dict`, `set`, `Vec`, `TVec`, …) still shares its storage,
+  exactly as ordinary assignment does. A narrowed nullable captures the
+  payload the branch sees; a `ref` variable captures the object's value.
+- The lambda itself is a nested scope: its parameters may shadow outer locals
+  without changing the outer binding. Names that are not local to the
+  enclosing function (functions, structs, enums, builtins) are looked up
+  globally, not captured.
+- **`ref` is refused inside a lambda body.** Captures are copies, so a
+  reference there would name the thunk's private copy rather than the
+  caller's object. Pass a heap handle or take references outside the lambda.
+- A lambda whose body calls a raising function or performs a checked
+  operation propagates the pending error to the closure's caller exactly like
+  a direct call: `try` around the call catches it, and an uncaught one is the
+  ordinary report + exit 1. There is no `try` statement inside an expression
+  body.
+
+### `fn` vs `closure`
+
+- `fn(A, ...) -> R` remains a raw C function pointer: no environment, usable
+  directly as an `extern def` callback. A **named function coerces
+  implicitly** to a `closure` of the same signature when a closure is
+  expected (`f: closure(int) -> int = twice`). The coercion is equality of
+  parameter and return types (no covariance).
+- A **non-capturing lambda** in an expected `fn(...)` context is emitted as a
+  plain static function and has the raw `fn` type (useful for
+  `thread_spawn`/`ut_add`-style APIs). A **capturing lambda cannot be a raw
+  `fn`**: that is a named error telling the user to give the target a
+  `closure(...) -> ...` type.
+- A closure value cannot be cast or coerced back to `fn`; `to_int`/`from_bits`
+  apply to raw function pointers only.
+
+### Generic calls and C emission
+
+- Type arguments are inferred from the non-lambda arguments first, then an
+  unannotated lambda argument sees the now-concrete expected closure type
+  (`apply(lambda x: x + 1, 41)` for `def apply[T](f: closure(T) -> T, x: T)`).
+  A lambda that must infer a type parameter only from itself must be
+  explicitly annotated.
+- Each lambda site becomes a generated static helper numbered in first-use
+  order: a thunk taking `(void* env, params...)`, an optional environment
+  struct holding captures in name order, and a factory that allocates/fills
+  the environment. Non-capturing closures need no allocation. The uniform
+  runtime type `struct ax_closure { void (*fn)(void); void* env; }` is emitted
+  only when a program mentions a closure, so closure-free programs emit
+  byte-identical C. The text is reproducible across processes.
+- Rust-compiler-only: `selfhost/parser.ax` refuses `lambda` and
+  `closure(...) -> ...` **by name**; stage 2 never parses them as ordinary
+  identifiers.
 
 ## Dictionaries (v0.40.0)
 
@@ -1691,5 +1794,7 @@ Ordered by how much they cost the language's Python parity.
 9. Larger Python features, each of which is a real language design (not just
    syntax): `with`, generators and `yield`, closures and decorators, classes,
    set literals. (v0.40.0 took four off this list: function pointers, `None`
-   optional types, `try`/`except`, and dict literals.)
-
+   optional types, `try`/`except`, and dict literals.) **Shipped since:**
+   `set[T]`/set literals, `with`, `enum`/`match`/`Any`, and **closures /
+   lambdas** (unreleased, language-gaps C2: `closure(...) -> ...` values and
+   `lambda` expressions; decorators remain separate sugar and are not done).
