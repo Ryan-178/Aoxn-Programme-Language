@@ -283,14 +283,23 @@ OS peak measurement on Windows; the Linux `/proc` sampler was written but not
 executed on this Windows dev box (no Linux runner available here), and macOS
 skips the peak assertion (its test still checks all counters/output).
 
-Full-suite result on this branch (Windows x86_64, 2026-12-27):
-`cargo test --no-fail-fast` ran 47 test binaries — **494 passed, 1 failed**.
-The single failure was `tests/net.rs::http_facade_against_local_server`
-(its first local HTTP GET returned `status 0` under the loaded machine; the
-test is unrelated to this change and passed on an immediate rerun:
-`cargo test --test net` → 3 passed, 0 failed). `cargo test --test gc` →
-**5 passed, 0 failed** (15.1 s). The five new tests bring the compiler suite
-from 490 to 495 tests; no existing test regressed.
+Test runs (Windows x86_64, 2026-12-27; before the `gaps-next` merge, at the
+arena commit `a9d7388`):
+
+- `cargo test --test gc` → **5 passed, 0 failed** (15.1 s; run twice).
+- `cargo test --no-fail-fast` → 47 test binaries, **494 passed, 1 failed**
+  (run twice, same result). The single failure was
+  `tests/net.rs::http_facade_against_local_server` (its first local HTTP GET
+  returned `status 0` under the loaded machine; unrelated to this change, and
+  it passed on an immediate isolated rerun: `cargo test --test net` →
+  3 passed, 0 failed). The five new tests take the compiler suite from 490
+  to 495 tests; no existing test regressed.
+
+After merging `gaps-next` (closures, C2, `d90907a`) into `gc-a3` there were
+no conflicts (`bdd6d45`); the rebuilt `cargo test --test gc` → **5 passed,
+0 failed** (11.0 s). A post-merge full-suite run was still compiling under
+very heavy machine load at the integration deadline and is not reported as
+a result here; the integration lead re-runs the suite when merging.
 
 ## 6. What would close A3 fully
 
