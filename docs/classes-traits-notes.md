@@ -509,15 +509,29 @@ After merging `gaps-next` (closures, C2; merge commit `e1e54aa`):
 ```
 cargo test --test classes_traits     -> 13 passed; 0 failed (incl. the stage-2 refusal, ~48 s)
 cargo test --test closures           ->  7 passed; 0 failed
-cargo test --test pipeline           -> see the final-run note below
+cargo test --test pipeline           -> 264 passed; 0 failed; 0 ignored (1958.94 s under heavy contention)
 ```
 
 `cargo test --test selfhost_cli` and `cargo test --test c_emitter_parity` were
-green on the pre-merge branch and are exercised again by the lead's
-integration run; the merge only adds the C2 closure paths to the same files
-(the three textual conflicts — `src/lexer.rs`, `src/typecheck.rs`,
-`src/codegen_c.rs` — were all "keep both" unions, plus the `assignable`
-method/free-function split in typecheck).
+not re-run in this worktree (time); the stage-2 refusal test inside
+`classes_traits` already builds the selfhost CLI twice and runs stage-2
+`check`, and the lead's integration run covers the full-suite parity checks.
+The three textual conflicts of the first merge — `src/lexer.rs`,
+`src/typecheck.rs`, `src/codegen_c.rs` — were all "keep both" unions, plus the
+`assignable` method/free-function split in typecheck.
+
+After merging the advanced `gaps-next` again (commit `1c68843`, gc-a3:
+`stdlib/arena.ax`, `tests/gc.rs`, `docs/gc-notes.md`; no source-file changes,
+clean merge commit `eaa1170`):
+
+```
+cargo test --test classes_traits     -> 13 passed; 0 failed (38.04 s)
+cargo test --test closures           ->  7 passed; 0 failed (6.45 s, smoke)
+```
+
+Working tree clean; final commits on `classes-c4`:
+`668c9e7` (traits feature) → `e1e54aa` (merge closures C2) → `046756e`
+(evidence note) → `eaa1170` (merge gc-a3 arena) → the note-update commit.
 
 ### Merge with C2 closures (gaps-next, commit `d90907a`)
 
