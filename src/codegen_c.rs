@@ -1327,6 +1327,14 @@ struct GenC<'a> {
     /// `next(g)` helpers, one per element type: key = element type token,
     /// value = the helper's text. A BTreeMap so emission order is deterministic.
     gen_next_helpers: BTreeMap<String, String>,
+    /// `trait` declarations (unreleased, C4 residual): name -> the declared
+    /// methods in vtable-slot order, each `(name, explicit params after the
+    /// receiver, return type)`. Non-empty only in programs that declare a
+    /// trait, so a program without one emits byte-identical C.
+    traits: BTreeMap<String, Vec<(String, Vec<Type>, Type)>>,
+    /// validated `(trait, struct)` impl pairs in declaration order: the list
+    /// of vtable/box/shims `trait_defs_text` emits.
+    impls: Vec<(String, String)>,
     /// runtime reflection (unreleased, language-gaps A4): a reflection
     /// builtin or the `TypeInfo` / `ReflectValue` type was actually used.
     /// Gates the whole metadata table + helper block, so a program that
@@ -1429,12 +1437,33 @@ impl<'a> GenC<'a> {
             gen_resumes: 0,
             gen_defs: Vec::new(),
             gen_next_helpers: BTreeMap::new(),
+            traits: BTreeMap::new(),
+            impls: Vec::new(),
             used_reflect: false,
             reflect_ids: BTreeMap::new(),
             reflect_list: Vec::new(),
             reflect_boxed: BTreeSet::new(),
             reflect_getters: BTreeSet::new(),
         };
+        for t in &program.traits {
+            // the receiver is parameter 0 (always the trait itself); the
+            // vtable/diff signature carries the explicit parameters only
+            let methods = t
+                .methods
+                .iter()
+                .map(|m| {
+                    (
+                        m.name.clone(),
+                        m.params.iter().skip(1).map(|p| p.ty.clone()).collect::<Vec<Type>>(),
+                        m.ret.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            g.traits.insert(t.name.clone(), methods);
+        }
+        for imp in &program.impls {
+            g.impls.push((imp.trait_name.clone(), imp.type_name.clone()));
+        }
         for s in &program.structs {
             g.struct_names.insert(s.name.clone());
             let fields: Vec<(String, Type)> = s.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
@@ -1521,6 +1550,19 @@ impl<'a> GenC<'a> {
             .collect();
         for ty in &field_tys {
             g.register_type(ty);
+        }
+        // register every carrier a trait signature mentions BEFORE the type
+        // graph is emitted: trait definitions are emitted after `type_defs_text`,
+        // so a typedef/nullable/tuple that only a trait signature uses would
+        // otherwise be registered too late to appear in the text.
+        if !g.traits.is_empty() {
+            let methods: Vec<(String, Vec<Type>, Type)> = g.traits.values().flatten().cloned().collect();
+            for (_, params, ret) in &methods {
+                for p in params {
+                    g.c_type(p);
+                }
+                g.c_type(ret);
+            }
         }
         // A closure type can appear in a struct field, an enum field or a
         // function signature before any body calls c_type; scan those now so
@@ -1723,6 +1765,14 @@ impl<'a> GenC<'a> {
             Type::Generator(_) => {
                 self.used_gen = true;
                 "ax_gen*".to_string()
+            }
+            // a trait-typed value is a BOX HANDLE (unreleased, C4 residual):
+            // `struct ax_trait_<T>*` points at a heap box whose first word is
+            // the vtable pointer. The struct is forward-declared before the
+            // type graph and defined after the function prototypes (the
+            // vtable slots name the concrete impl functions).
+            Type::Struct(n) if self.traits.contains_key(n) => {
+                format!("struct ax_trait_{}*", self.c_ident(n))
             }
             // runtime reflection (unreleased, language-gaps A4): an opaque
             // runtime type descriptor handle and a boxed any-value handle.
@@ -2342,6 +2392,18 @@ impl<'a> GenC<'a> {
             s.push_str("static long long ax_err_pending = 0;\nstatic char* ax_err_msg = 0;\n\n");
         }
 
+        // trait handles are called out by pointer in struct fields, array
+        // typedefs, nullable carriers and function prototypes, so the opaque
+        // struct name is forward-declared before the type graph. The full
+        // definition (vtable struct + boxes) is emitted after the function
+        // prototypes, where the shims can name the concrete impl functions.
+        if !self.traits.is_empty() {
+            let names: Vec<String> = self.traits.keys().cloned().collect();
+            for n in &names {
+                s.push_str(&format!("struct ax_trait_{};\n", self.c_ident(n)));
+            }
+            s.push('\n');
+        }
         s.push_str(&self.type_defs_text()?);
         s.push('\n');
         if !self.enums.is_empty() {
@@ -2618,6 +2680,15 @@ impl<'a> GenC<'a> {
             s.push_str(";\n");
         }
         s.push('\n');
+        // trait vtables, boxes, shims and dispatch helpers (unreleased, C4
+        // residual). Emitted after the prototypes (the shims call the concrete
+        // impl functions directly) and before every body (bodies use the
+        // dispatch helpers and box constructors). Empty for a program that
+        // declares no trait, so its C text is unchanged.
+        if !self.traits.is_empty() {
+            s.push_str(&self.trait_defs_text()?);
+            s.push('\n');
+        }
         // comprehension helpers (unreleased) go after the program prototypes
         // (their bodies call user functions) and before the bodies. Every
         // PROTOTYPE is emitted before every DEFINITION: a nested comprehension
@@ -2792,23 +2863,26 @@ impl<'a> GenC<'a> {
         Ok(out)
     }
 
-    fn type_dep_ids(t: &Type, out: &mut Vec<String>) {
+    fn type_dep_ids(&self, t: &Type, out: &mut Vec<String>) {
         match t {
             Type::Array { elem, len } if !is_generic_len(*len) => {
                 out.push(format!("t:{}", Self::typedef_name(elem, *len)));
-                Self::type_dep_ids(elem, out);
+                self.type_dep_ids(elem, out);
             }
             // a nullable carries its own struct; it must exist before any
             // typedef or field that mentions it (v0.40.0)
             Type::Opt(inner) => {
                 out.push(format!("o:ax_opt_{}", Self::type_token(inner)));
-                Self::type_dep_ids(inner, out);
+                self.type_dep_ids(inner, out);
             }
+            // a TRAIT is forward-declared as an opaque handle; it has no
+            // struct definition to emit (unreleased, C4 residual)
+            Type::Struct(n) if self.traits.contains_key(n) => {}
             Type::Struct(n) => out.push(format!("s:{n}")),
             Type::Tuple(elems) => {
                 out.push(format!("x:ax_tuple_{}", Self::type_token(&Type::Tuple(elems.clone()))));
                 for e in elems {
-                    Self::type_dep_ids(e, out);
+                    self.type_dep_ids(e, out);
                 }
             }
             _ => {}
@@ -2832,7 +2906,7 @@ impl<'a> GenC<'a> {
             let fields: Vec<(String, Type)> = self.struct_fields.get(rest).cloned().unwrap_or_default();
             let mut deps = Vec::new();
             for (_, ty) in &fields {
-                Self::type_dep_ids(ty, &mut deps);
+                self.type_dep_ids(ty, &mut deps);
             }
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
@@ -2849,7 +2923,7 @@ impl<'a> GenC<'a> {
                 format!("internal error: typedef '{tname}' referenced but never registered")
             })?;
             let mut deps = Vec::new();
-            Self::type_dep_ids(&elem, &mut deps);
+            self.type_dep_ids(&elem, &mut deps);
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
             }
@@ -2868,7 +2942,7 @@ impl<'a> GenC<'a> {
                 .cloned()
                 .ok_or_else(|| format!("internal error: dict '{dname}' referenced but never registered"))?;
             let mut deps = Vec::new();
-            Self::type_dep_ids(&inner, &mut deps);
+            self.type_dep_ids(&inner, &mut deps);
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
             }
@@ -3074,7 +3148,7 @@ impl<'a> GenC<'a> {
                 .cloned()
                 .ok_or_else(|| format!("internal error: nullable '{oname}' referenced but never registered"))?;
             let mut deps = Vec::new();
-            Self::type_dep_ids(&inner, &mut deps);
+            self.type_dep_ids(&inner, &mut deps);
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
             }
@@ -3091,7 +3165,7 @@ impl<'a> GenC<'a> {
                 .ok_or_else(|| format!("internal error: tuple '{xname}' referenced but never registered"))?;
             let mut deps = Vec::new();
             for e in &elems {
-                Self::type_dep_ids(e, &mut deps);
+                self.type_dep_ids(e, &mut deps);
             }
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
@@ -3106,6 +3180,164 @@ impl<'a> GenC<'a> {
         visiting.remove(id);
         done.insert(id.to_string());
         Ok(())
+    }
+
+    // ---- traits / interfaces (unreleased, C4 residual) ----
+
+    /// If `want` is a trait type and `actual` a concrete struct with a
+    /// validated `impl want for actual:`, the boxing constructor that widens
+    /// the value to the trait handle; `None` otherwise.
+    fn trait_box_fn(&self, want: &Type, actual: &Type) -> Option<String> {
+        let Type::Struct(t) = want else { return None };
+        if !self.traits.contains_key(t) {
+            return None;
+        }
+        let Type::Struct(s) = actual else { return None };
+        if self.impls.iter().any(|(it, is)| it == t && is == s) {
+            Some(format!("ax_box_{}_{}", self.c_ident(t), self.c_ident(s)))
+        } else {
+            None
+        }
+    }
+
+    /// The common type of two array-literal element types: mirror of the
+    /// checker's `join_types`. Identical types stay themselves; a concrete
+    /// struct and a trait it implements join at the trait.
+    fn trait_join(&self, a: &Type, b: &Type) -> Option<Type> {
+        if a == b {
+            return Some(a.clone());
+        }
+        if self.trait_box_fn(a, b).is_some() {
+            return Some(a.clone());
+        }
+        if self.trait_box_fn(b, a).is_some() {
+            return Some(b.clone());
+        }
+        None
+    }
+
+    /// Decode a `@trait:<Trait>:<method>` call_map marker into
+    /// `(trait, method, explicit parameter types, return type)`.
+    fn trait_target(&self, marker: &str) -> Option<(String, String, Vec<Type>, Type)> {
+        let rest = marker.strip_prefix("@trait:")?;
+        let (t, m) = rest.split_once(':')?;
+        let methods = self.traits.get(t)?;
+        let (_, params, ret) = methods.iter().find(|(n, _, _)| n == m)?;
+        Some((t.to_string(), m.to_string(), params.clone(), ret.clone()))
+    }
+
+    /// Emit everything a trait needs at runtime (unreleased, C4 residual), in
+    /// a deterministic order:
+    ///
+    ///   * per trait: the vtable struct (one typed function-pointer slot per
+    ///     declared method, in declaration order), the trait-value struct
+    ///     (`struct ax_trait_T { struct ax_vt_T* vt; }`), and one dispatch
+    ///     helper `ax_call_T_m` that loads the slot and calls it;
+    ///   * per validated `impl T for S`: the box struct (vtable pointer +
+    ///     the concrete value), one shim per method that unwraps the box and
+    ///     calls the ordinary `<S>.<m>` function, the static vtable, and the
+    ///     boxing constructor `ax_box_T_S(v)` used at every concrete->trait
+    ///     coercion.
+    ///
+    /// Called only when the program declares at least one trait, so a
+    /// program that does not use the feature keeps byte-identical C. Placed
+    /// after the function prototypes: the shims call `<S>.<m>` directly and
+    /// the dispatch helpers are called from the function bodies emitted
+    /// later.
+    fn trait_defs_text(&mut self) -> Result<String, String> {
+        let mut out = String::new();
+        let names: Vec<String> = self.traits.keys().cloned().collect();
+        for tname in &names {
+            let methods = self.traits.get(tname).cloned().unwrap_or_default();
+            let tc = self.c_ident(tname);
+            // vtable struct: one slot per method, in declaration order
+            let mut slots: Vec<String> = Vec::new();
+            for (mname, params, ret) in &methods {
+                let mc = self.c_ident(mname);
+                let mut ps: Vec<String> = vec![format!("struct ax_trait_{tc}* ax_self")];
+                for (i, p) in params.iter().enumerate() {
+                    let ct = self.c_type(p);
+                    ps.push(format!("{ct} ax_a{i}"));
+                }
+                let rt = self.c_type(ret);
+                slots.push(format!("    {rt} (*{mc})({});", ps.join(", ")));
+            }
+            out.push_str(&format!("struct ax_vt_{tc} {{\n{}\n}};\n", slots.join("\n")));
+            out.push_str(&format!("struct ax_trait_{tc} {{ struct ax_vt_{tc}* vt; }};\n"));
+            // dispatch helper per method: `ax_call_T_m(self, args...)`
+            for (mname, params, ret) in &methods {
+                let mc = self.c_ident(mname);
+                let rt = self.c_type(ret);
+                let mut ps: Vec<String> = vec![format!("struct ax_trait_{tc}* ax_self")];
+                let mut args: Vec<String> = vec!["ax_self".to_string()];
+                for (i, p) in params.iter().enumerate() {
+                    let ct = self.c_type(p);
+                    ps.push(format!("{ct} ax_a{i}"));
+                    args.push(format!("ax_a{i}"));
+                }
+                let call = format!("ax_self->vt->{mc}({})", args.join(", "));
+                let body = if *ret == Type::Void {
+                    format!("    {call};\n")
+                } else {
+                    format!("    return {call};\n")
+                };
+                out.push_str(&format!("static {rt} ax_call_{tc}_{mc}({}) {{\n{body}}}\n", ps.join(", ")));
+            }
+            out.push('\n');
+        }
+        let impls = self.impls.clone();
+        for (tname, sname) in impls {
+            let methods = self
+                .traits
+                .get(&tname)
+                .cloned()
+                .ok_or_else(|| format!("internal error: impl of unknown trait '{tname}' at codegen"))?;
+            let tc = self.c_ident(&tname);
+            let sc = self.c_ident(&sname);
+            let value_ty = self.c_type(&Type::Struct(sname.clone()));
+            out.push_str(&format!(
+                "struct ax_box_{tc}_{sc} {{ struct ax_vt_{tc}* vt; {value_ty} value; }};\n"
+            ));
+            let mut shims: Vec<String> = Vec::new();
+            for (mname, params, ret) in &methods {
+                let mc = self.c_ident(mname);
+                let fname = format!("{sname}.{mname}");
+                let c_fn = match self.sigs.get(&fname) {
+                    Some(sig) => sig.c_name.clone(),
+                    None => return Err(format!("internal error: trait impl method '{fname}' missing at codegen")),
+                };
+                let rt = self.c_type(ret);
+                let mut ps: Vec<String> = vec![format!("struct ax_trait_{tc}* ax_self")];
+                let mut call_args: Vec<String> = vec!["ax_b->value".to_string()];
+                for (i, p) in params.iter().enumerate() {
+                    let ct = self.c_type(p);
+                    ps.push(format!("{ct} ax_a{i}"));
+                    call_args.push(format!("ax_a{i}"));
+                }
+                let call = format!("{c_fn}({})", call_args.join(", "));
+                let body = if *ret == Type::Void {
+                    format!("    {call};\n")
+                } else {
+                    format!("    return {call};\n")
+                };
+                out.push_str(&format!(
+                    "static {rt} ax_shim_{tc}_{sc}_{mc}({}) {{\n    struct ax_box_{tc}_{sc}* ax_b = (struct ax_box_{tc}_{sc}*)ax_self;\n{body}}}\n",
+                    ps.join(", ")
+                ));
+                shims.push(format!("ax_shim_{tc}_{sc}_{mc}"));
+            }
+            out.push_str(&format!(
+                "static struct ax_vt_{tc} ax_vt_{tc}_{sc} = {{ {} }};\n",
+                shims.join(", ")
+            ));
+            out.push_str(&format!(
+                "static struct ax_trait_{tc}* ax_box_{tc}_{sc}({value_ty} ax_v) {{\n    \
+                 struct ax_box_{tc}_{sc}* ax_b = (struct ax_box_{tc}_{sc}*)__builtin_malloc(sizeof(struct ax_box_{tc}_{sc}));\n    \
+                 ax_b->vt = &ax_vt_{tc}_{sc};\n    ax_b->value = ax_v;\n    \
+                 return (struct ax_trait_{tc}*)ax_b;\n}}\n\n"
+            ));
+        }
+        Ok(out)
     }
 
     // ---- function emission ----
@@ -3339,7 +3571,41 @@ impl<'a> GenC<'a> {
     /// emit `e` so it initializes a slot of type `want` (v0.40.0): a plain
     /// `T` widens into `T | None` (tag set), a `None` literal into the same
     /// struct (tag clear). Everything else passes through untouched.
+    ///
+    /// The unreleased C4 residual adds a second widening: a concrete struct
+    /// implementing `trait T` boxes into a `T` handle (`ax_box_T_S(value)`)
+    /// wherever a `T` (or `T | None`) is expected. The checker proved the
+    /// impl exists; the box carries the pointer to the concrete type's
+    /// vtable. Everything else still passes through untouched.
     fn emit_coerced(&mut self, e: &Expr, want: &Type) -> Result<Type, String> {
+        // an array literal initialized into an annotated array type
+        // (unreleased, C4 residual): each element is coerced against the
+        // ANNOTATION's element type — which is how a heterogeneous
+        // `[Circle(...), Rect(...)]` becomes a `[Shape; 2]` (and how a list of
+        // plain values becomes `[int | None; N]`). This runs BEFORE `hint(e)`:
+        // a heterogeneous literal has no inferred element type at all, so the
+        // annotation is the only thing that can type it. When the inferred and
+        // annotated element types already agree this emits exactly the text
+        // the plain literal path did.
+        if let Type::Array { elem: welem, len: wlen } = want {
+            if let Expr::ArrayLit { elems, .. } = e {
+                if elems.len() == *wlen {
+                    let ct = self.c_type(want);
+                    self.out.push_str(&format!("({ct}){{.data = {{"));
+                    for (i, el) in elems.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        let t = self.emit_coerced(el, welem)?;
+                        if t != **welem {
+                            return Err("internal error: mixed element types in array literal".into());
+                        }
+                    }
+                    self.out.push_str("}}");
+                    return Ok(want.clone());
+                }
+            }
+        }
         let t = self.hint(e)?;
         if let Type::Opt(inner) = want {
             if t == **inner {
@@ -3355,6 +3621,24 @@ impl<'a> GenC<'a> {
                 self.out.push_str(&format!("(struct {name}){{ .value = {z}, .has = 0 }}"));
                 return Ok(want.clone());
             }
+            // `Trait | None` initialized from a concrete struct: box, then tag
+            if **inner != Type::None {
+                if let Some(boxf) = self.trait_box_fn(inner, &t) {
+                    let name = format!("ax_opt_{}", Self::type_token(inner));
+                    self.out.push_str(&format!("(struct {name}){{ .value = {boxf}("));
+                    self.emit_expr_inner(e)?;
+                    self.out.push_str("), .has = 1 }");
+                    return Ok(want.clone());
+                }
+            }
+        }
+        // concrete struct -> trait handle: heap-box the value with its vtable
+        if let Some(boxf) = self.trait_box_fn(want, &t) {
+            self.out.push_str(&boxf);
+            self.out.push('(');
+            self.emit_expr_inner(e)?;
+            self.out.push(')');
+            return Ok(want.clone());
         }
         // A raw function pointer coerces to a closure of the same signature
         // (unreleased, C2): wrap it in a thunk that receives the pointer from
@@ -3381,6 +3665,8 @@ impl<'a> GenC<'a> {
     /// zero value of a type, for the `.value` slot of a `None` carrier
     fn zero_value(&mut self, t: &Type) -> String {
         match t {
+            // a trait value is a box handle: its zero is the null pointer
+            Type::Struct(n) if self.traits.contains_key(n) => "0".to_string(),
             Type::Struct(n) => format!("(struct {}){{0}}", self.c_ident(n)),
             Type::Array { .. } | Type::Tuple(_) => format!("({}){{0}}", self.c_type(t)),
             Type::Closure { .. } => "(struct ax_closure){0, 0}".to_string(),
@@ -3389,7 +3675,8 @@ impl<'a> GenC<'a> {
     }
 
 /// the element type of an array literal, mirroring the checker's join:
-/// `[1, None, 3]` is `[int | None; 3]` (v0.40.0)
+/// `[1, None, 3]` is `[int | None; 3]` (v0.40.0); a concrete struct and a
+/// trait it implements join at the trait (unreleased, C4 residual)
     fn array_elem_type(g: &mut GenC, elems: &[Expr]) -> Result<Type, String> {
         let first = g.hint(&elems[0])?;
         if elems.len() == 1 {
@@ -3403,7 +3690,10 @@ impl<'a> GenC<'a> {
                 saw_none = true;
             } else if let Some(prev) = &inner {
                 if *prev != t {
-                    return Err("internal error: mixed element types in array literal".into());
+                    match g.trait_join(prev, &t) {
+                        Some(w) => inner = Some(w),
+                        None => return Err("internal error: mixed element types in array literal".into()),
+                    }
                 }
             } else {
                 inner = Some(t);
@@ -3581,7 +3871,13 @@ fn block_returns_all(block: &Block) -> bool {
             Expr::MethodCall { recv, args, .. } => {
                 let node = e as *const Expr as usize;
                 if let Some(mname) = self.call_map.get(&node) {
-                    if self.fn_raises.contains(mname) {
+                    // a dynamic trait dispatch may reach any impl of that
+                    // method; `compute_fn_raises` already marks the calling
+                    // function as a raiser when one of them raises, so treat
+                    // the call itself as potentially raising (a harmless
+                    // over-approximation: only functions with a real unwind
+                    // target emit a check)
+                    if mname.starts_with("@trait:") || self.fn_raises.contains(mname) {
                         return true;
                     }
                 }
@@ -6474,6 +6770,42 @@ fn block_returns_all(block: &Block) -> bool {
             Some(n) => n.clone(),
             None => return Err(format!("internal error: method call '{name}' has no resolved target at codegen")),
         };
+        // `s.m(args)` on a TRAIT-typed receiver (unreleased, C4 residual): the
+        // checker recorded `@trait:<Trait>:<method>`, and the call goes through
+        // the per-method dispatch helper `ax_call_<Trait>_<method>` which loads
+        // the vtable slot from the box handle. Arguments are coerced exactly
+        // like a direct call (a concrete value handed to a trait-typed
+        // parameter is boxed on the way in).
+        if let Some(rest) = mname.strip_prefix("@trait:") {
+            let (tname, method) = rest
+                .split_once(':')
+                .ok_or_else(|| format!("internal error: malformed trait dispatch marker '{mname}'"))?;
+            let methods = self
+                .traits
+                .get(tname)
+                .cloned()
+                .ok_or_else(|| format!("internal error: dispatch on unknown trait '{tname}'"))?;
+            let (_, params, ret) = methods
+                .iter()
+                .find(|(n, _, _)| n == method)
+                .cloned()
+                .ok_or_else(|| format!("internal error: trait '{tname}' has no method '{method}' at codegen"))?;
+            self.out.push_str(&format!("ax_call_{}_{}(", self.c_ident(tname), self.c_ident(method)));
+            self.emit_coerced(recv, &Type::Struct(tname.to_string()))?;
+            for (i, a) in args.iter().enumerate() {
+                if i >= params.len() {
+                    return Err(format!(
+                        "internal error: trait method '{tname}.{method}' called with too many arguments at line {}",
+                        expr.pos().line
+                    ));
+                }
+                self.out.push_str(", ");
+                let want = params[i].clone();
+                self.emit_coerced(&a.value, &want)?;
+            }
+            self.out.push(')');
+            return Ok(ret);
+        }
         let mut vals: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
         vals.push(recv);
         for a in args {
@@ -6814,6 +7146,12 @@ if matches!(op, Is | IsNot) {
                     .call_map
                     .get(&node)
                     .ok_or_else(|| "internal error: method call has no resolved target in type hint".to_string())?;
+                // a dynamic trait dispatch (unreleased, C4 residual): the
+                // marker names the trait and method, whose declared return
+                // type is the expression's type
+                if let Some((_, _, _, ret)) = self.trait_target(mname) {
+                    return Ok(ret);
+                }
                 match self.sigs.get(mname) {
                     Some(sig) => Ok(sig.ret.clone()),
                     None => Err(format!("internal error: unknown method '{mname}' in type hint")),

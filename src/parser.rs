@@ -83,6 +83,8 @@ impl Parser {
         let mut imports = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
+        let mut traits = Vec::new();
+        let mut impls = Vec::new();
         let mut funcs = Vec::new();
         while *self.peek() == Tok::Newline {
             self.bump();
@@ -127,12 +129,31 @@ impl Parser {
                         self.bump();
                     }
                 }
+                // `trait Name:` (unreleased, C4 residual): interface method
+                // signatures, no bodies.
+                Tok::Trait => {
+                    traits.push(self.trait_decl()?);
+                    while *self.peek() == Tok::Newline {
+                        self.bump();
+                    }
+                }
+                // `impl Trait for Type:` (unreleased, C4 residual): the block's
+                // methods lower to ordinary `def Type.method(...)` declarations
+                // in `funcs`; the block itself records the contract.
+                Tok::Impl => {
+                    let (imp, mut fs) = self.impl_decl()?;
+                    impls.push(imp);
+                    funcs.append(&mut fs);
+                    while *self.peek() == Tok::Newline {
+                        self.bump();
+                    }
+                }
                 // the `from` spelling keeps the original wording so the pinned
                 // substring stays put
                 _ => return Err(self.perr(self.pos().line, self.pos().col, "expected 'import', 'def' or 'struct' at top level (a module import may also start with `from`)")),
             }
         }
-        Ok(Program { imports, structs, enums, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
+        Ok(Program { imports, structs, enums, traits, impls, funcs, assets: crate::assets::AssetSet::default(), rust_sources: Vec::new() })
     }
 
     /// A module path: either a quoted specifier (`"stdlib/net/json"`,
@@ -477,6 +498,224 @@ impl Parser {
         Ok(EnumDecl { name, variants, pos })
     }
 
+    /// `trait Shape:` — an interface declaration (unreleased, C4 residual).
+    /// Every indented line is a method signature with NO body:
+    ///
+    /// ```Aoxn
+    /// trait Shape:
+    ///     def area(self: Shape) -> float
+    ///     def name(self: Shape) -> string
+    /// ```
+    ///
+    /// A trait needs at least one method: an empty trait would have no
+    /// vtable to dispatch through. The first parameter is the receiver (the
+    /// checker requires it to be the trait itself).
+    fn trait_decl(&mut self) -> Result<TraitDecl, Diag> {
+        let pos = self.pos();
+        self.eat(&Tok::Trait)?;
+        let name = match self.bump() {
+            Tok::Ident(n) => n,
+            _ => return Err(self.unexpected(&Tok::Ident("trait name".into()))),
+        };
+        self.eat(&Tok::Colon)?;
+        self.eat(&Tok::Newline)?;
+        self.eat(&Tok::Indent)?;
+        let mut methods: Vec<FnDecl> = Vec::new();
+        while *self.peek() != Tok::Dedent {
+            if *self.peek() == Tok::Eof {
+                return Err(self.perr(self.pos().line, self.pos().col, "unexpected end of file inside trait body"));
+            }
+            if *self.peek() == Tok::Pass {
+                return Err(self.perr(
+                    self.pos().line,
+                    self.pos().col,
+                    "a trait needs at least one method signature (a `pass` body declares no contract to implement)",
+                ));
+            }
+            if *self.peek() != Tok::Def {
+                return Err(self.perr(
+                    self.pos().line,
+                    self.pos().col,
+                    "expected a method signature `def <name>(self: <Trait>, ...) -> <type>` inside a trait body (a trait method has no body)",
+                ));
+            }
+            methods.push(self.trait_method()?);
+            if *self.peek() == Tok::Newline {
+                self.bump();
+            }
+        }
+        self.bump(); // Dedent
+        if methods.is_empty() {
+            return Err(self.perr(pos.line, pos.col, "a trait needs at least one method"));
+        }
+        Ok(TraitDecl { name, methods, pos })
+    }
+
+    /// One `def area(self: Shape) -> float` line inside a trait body: a
+    /// signature only (the body is the contract the impl blocks supply). No
+    /// generics, no `where`, no default values — the checker refuses a default
+    /// with a named error, so it can say why.
+    fn trait_method(&mut self) -> Result<FnDecl, Diag> {
+        let pos = self.pos();
+        self.eat(&Tok::Def)?;
+        let name = match self.bump() {
+            Tok::Ident(n) => n,
+            _ => return Err(self.unexpected(&Tok::Ident("method name".into()))),
+        };
+        if *self.peek() == Tok::Dot {
+            return Err(self.perr(
+                self.pos().line,
+                self.pos().col,
+                "a trait method names only itself: write `def area(self: Shape) -> float`, not `def Shape.area`",
+            ));
+        }
+        if *self.peek() == Tok::LBracket {
+            return Err(self.perr(
+                self.pos().line,
+                self.pos().col,
+                "a trait method cannot be generic: declare a free generic function constrained with `where T: <Trait>` instead",
+            ));
+        }
+        self.cur_type_params = Vec::new();
+        self.cur_len_params = Vec::new();
+        let params = self.param_list()?;
+        let ret = if *self.peek() == Tok::Arrow {
+            self.bump();
+            self.ty()?
+        } else {
+            Type::Void
+        };
+        if matches!(self.peek(), Tok::Ident(n) if n == "where") {
+            return Err(self.perr(
+                self.pos().line,
+                self.pos().col,
+                "a trait method cannot have a `where` clause: it takes no type parameters",
+            ));
+        }
+        Ok(FnDecl {
+            name,
+            type_params: Vec::new(),
+            len_params: Vec::new(),
+            constraints: Vec::new(),
+            params,
+            ret,
+            body: Block { stmts: Vec::new() },
+            is_extern: false,
+            pos,
+        })
+    }
+
+    /// `impl Shape for Circle:` — the block's `def`s become ordinary methods
+    /// `Circle.name` (pushed into `Program.funcs` so the whole existing
+    /// method pipeline — signature table, body check, codegen — applies
+    /// unchanged). The returned `ImplDecl` records the trait/type/method
+    /// contract the checker validates and codegen reads for the vtable.
+    fn impl_decl(&mut self) -> Result<(ImplDecl, Vec<FnDecl>), Diag> {
+        let pos = self.pos();
+        self.eat(&Tok::Impl)?;
+        let trait_name = self.dotted_name("trait name")?;
+        // `for` is a keyword token, so the header is `impl <Trait> for <Type>:`
+        self.eat(&Tok::For)?;
+        let type_name = self.dotted_name("type name")?;
+        self.eat(&Tok::Colon)?;
+        self.eat(&Tok::Newline)?;
+        self.eat(&Tok::Indent)?;
+        let mut methods: Vec<(String, Pos)> = Vec::new();
+        let mut funcs: Vec<FnDecl> = Vec::new();
+        while *self.peek() != Tok::Dedent {
+            if *self.peek() == Tok::Eof {
+                return Err(self.perr(self.pos().line, self.pos().col, "unexpected end of file inside impl body"));
+            }
+            if *self.peek() != Tok::Def {
+                return Err(self.perr(
+                    self.pos().line,
+                    self.pos().col,
+                    "expected a method `def <name>(self: <Type>, ...) -> <type>` inside an impl block",
+                ));
+            }
+            let mpos = self.pos();
+            let mut f = self.fn_decl(false)?;
+            if f.name.contains('.') {
+                return Err(self.perr(
+                    mpos.line,
+                    mpos.col,
+                    format!(
+                        "a method inside `impl {trait_name} for {type_name}:` is written with its bare name (e.g. `def area(self: {type_name}) -> float`), not `{}`",
+                        f.name
+                    ),
+                ));
+            }
+            let bare = f.name.clone();
+            f.name = format!("{type_name}.{bare}");
+            methods.push((bare, mpos));
+            funcs.push(f);
+        }
+        self.bump(); // Dedent
+        Ok((ImplDecl { trait_name, type_name, methods, pos }, funcs))
+    }
+
+    /// A possibly dotted name (`Shape`, `m.Shape`): resolved by `resolve`
+    /// exactly like a type name.
+    fn dotted_name(&mut self, what: &str) -> Result<String, Diag> {
+        let mut name = match self.bump() {
+            Tok::Ident(n) => n,
+            _ => return Err(self.unexpected(&Tok::Ident(what.into()))),
+        };
+        while *self.peek() == Tok::Dot {
+            self.bump();
+            match self.bump() {
+                Tok::Ident(part) => {
+                    name.push('.');
+                    name.push_str(&part);
+                }
+                _ => return Err(self.unexpected(&Tok::Ident(what.into()))),
+            }
+        }
+        Ok(name)
+    }
+
+    /// `(param: T, other: U = default)` — the parameter list shared by `def`
+    /// declarations and trait method signatures. Parses both parentheses.
+    fn param_list(&mut self) -> Result<Vec<Param>, Diag> {
+        self.eat(&Tok::LParen)?;
+        let mut params = Vec::new();
+        if *self.peek() != Tok::RParen {
+            loop {
+                let ppos = self.pos();
+                let pname = match self.bump() {
+                    Tok::Ident(n) => n,
+                    _ => return Err(self.unexpected(&Tok::Ident("param".into()))),
+                };
+                self.eat(&Tok::Colon)?;
+                let ty = self.ty()?;
+                // `def f(x: int = 3)` (v0.51.0). The default is an ordinary
+                // expression, parsed in the enclosing (module) scope — a
+                // parameter's own name is not in scope inside it, which is
+                // Python's rule and keeps "a default can only mention
+                // parameters declared before it" true by construction.
+                let default = if *self.peek() == Tok::Assign {
+                    self.bump();
+                    Some(Box::new(self.expr()?))
+                } else {
+                    None
+                };
+                params.push(Param { name: pname, ty, pos: ppos, default });
+                match self.peek() {
+                    Tok::Comma => {
+                        self.bump();
+                        if *self.peek() == Tok::RParen {
+                            break; // trailing comma
+                        }
+                    }
+                    Tok::RParen => break,
+                    _ => return Err(self.unexpected(&Tok::RParen)),
+                }
+            }
+        }
+        self.eat(&Tok::RParen)?;
+        Ok(params)
+    }
+
     fn fn_decl(&mut self, is_extern: bool) -> Result<FnDecl, Diag> {
         let pos = self.pos();
         if is_extern {
@@ -525,42 +764,7 @@ impl Parser {
             self.eat(&Tok::RBracket)?;
         }
         self.cur_type_params = type_params.clone();
-        self.eat(&Tok::LParen)?;
-        let mut params = Vec::new();
-        if *self.peek() != Tok::RParen {
-            loop {
-                let ppos = self.pos();
-                let pname = match self.bump() {
-                    Tok::Ident(n) => n,
-                    _ => return Err(self.unexpected(&Tok::Ident("param".into()))),
-                };
-                self.eat(&Tok::Colon)?;
-                let ty = self.ty()?;
-                // `def f(x: int = 3)` (v0.51.0). The default is an ordinary
-                // expression, parsed in the enclosing (module) scope — a
-                // parameter's own name is not in scope inside it, which is
-                // Python's rule and keeps "a default can only mention
-                // parameters declared before it" true by construction.
-                let default = if *self.peek() == Tok::Assign {
-                    self.bump();
-                    Some(Box::new(self.expr()?))
-                } else {
-                    None
-                };
-                params.push(Param { name: pname, ty, pos: ppos, default });
-                match self.peek() {
-                    Tok::Comma => {
-                        self.bump();
-                        if *self.peek() == Tok::RParen {
-                            break; // trailing comma
-                        }
-                    }
-                    Tok::RParen => break,
-                    _ => return Err(self.unexpected(&Tok::RParen)),
-                }
-            }
-        }
-        self.eat(&Tok::RParen)?;
+        let params = self.param_list()?;
         let ret = if *self.peek() == Tok::Arrow {
             self.bump();
             self.ty()?
@@ -588,15 +792,18 @@ impl Parser {
                     )));
                 }
                 self.eat(&Tok::Colon)?;
+                // The constraint NAME is any identifier: a builtin capability
+                // (Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print) or a declared
+                // `trait` (unreleased, C4 residual). Which one it is can only
+                // be decided once every declaration is known — a trait may be
+                // declared later in the file or imported — so the checker
+                // validates the name (and reports "unknown constraint '...'"
+                // for a name that is neither) at the declaration, whether or
+                // not the generic is ever instantiated.
                 let cap = match self.bump() {
                     Tok::Ident(n) => n,
-                    _ => return Err(self.unexpected(&Tok::Ident("capability name (Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print)".into()))),
+                    _ => return Err(self.unexpected(&Tok::Ident("constraint name (a capability or a trait)".into()))),
                 };
-                if !matches!(cap.as_str(), "Eq" | "Ord" | "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Neg" | "Print") {
-                    return Err(self.perr(pos.line, pos.col, format!(
-                        "unknown constraint '{cap}' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print)"
-                    )));
-                }
                 constraints.push((pname, cap));
                 if *self.peek() == Tok::Comma {
                     self.bump();

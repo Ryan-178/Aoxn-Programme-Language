@@ -476,6 +476,14 @@ def parse_program(p: PState) -> PState:
             # keywords. Refuse BY NAME so stage 2 cannot read `enum E:` as an
             # expression statement about a variable called `enum`.
             return perr(p, "`enum` declarations are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "trait":
+            # `trait` / `impl` (unreleased, C4 residual) are keywords in the
+            # Rust lexer and ordinary identifiers in the stage-2 lexer. Refuse
+            # them BY NAME so stage 2 never reads `trait Shape:` as an
+            # expression statement about a variable called `trait`.
+            return perr(p, "`trait` declarations are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "impl":
+            return perr(p, "`impl` blocks are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         else:
             p = perr(p, "expected 'import', 'def' or 'struct' at top level")
             break

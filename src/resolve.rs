@@ -56,6 +56,12 @@ pub struct Module {
     /// `enum` declarations (unreleased, language-gaps B1): tagged unions,
     /// flattened and mangled beside the structs.
     pub enums: Vec<EnumDecl>,
+    /// `trait` declarations (unreleased, C4 residual): flattened and mangled
+    /// beside the structs (a trait shares the type-name space).
+    pub traits: Vec<TraitDecl>,
+    /// `impl` blocks (unreleased, C4 residual): flattened after rewriting
+    /// their trait/type names. The methods live in `funcs`.
+    pub impls: Vec<ImplDecl>,
     pub funcs: Vec<FnDecl>,
     pub imports: Vec<Import>,
     /// true when this module is a `.rs` Rust bridge: its externs are backed by
@@ -80,6 +86,8 @@ pub struct Import {
 pub struct Flattened {
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
+    pub traits: Vec<TraitDecl>,
+    pub impls: Vec<ImplDecl>,
     pub funcs: Vec<FnDecl>,
     /// flat global name -> the name its module declares it under
     pub source_names: HashMap<String, String>,
@@ -254,6 +262,11 @@ fn exports(m: &Module) -> Vec<(String, bool)> {
         // typechecker: `Shape.Circle` parses as a dotted call name, and the
         // 2-part `m.Shape` path is rewritten like any member reference.
         v.push((e.name.clone(), false));
+    }
+    for t in &m.traits {
+        // a trait is a TYPE name (it shares the type-name space with structs
+        // and enums); it is never constructed, so `is_struct` is false.
+        v.push((t.name.clone(), false));
     }
     v
 }
@@ -502,6 +515,12 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
         for e in &mut m.enums {
             rewrite_enum(e, &binds[i], &members);
         }
+        for t in &mut m.traits {
+            rewrite_trait(t, &binds[i], &members);
+        }
+        for imp in &mut m.impls {
+            rewrite_impl(imp, &binds[i], &members);
+        }
     }
 
     // --- 4. flatten ------------------------------------------------------
@@ -554,11 +573,15 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
     let mut slots: Vec<Option<Module>> = mods.into_iter().map(Some).collect();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
+    let mut traits = Vec::new();
+    let mut impls = Vec::new();
     let mut funcs = Vec::new();
     for &i in order {
         if let Some(m) = slots[i].take() {
             structs.extend(m.structs);
             enums.extend(m.enums);
+            traits.extend(m.traits);
+            impls.extend(m.impls);
             for f in m.funcs {
                 if f.is_extern && skip_extern.contains(&(i, f.name.clone())) {
                     continue;
@@ -575,7 +598,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
             source_names.insert(mem.flat.clone(), orig.clone());
         }
     }
-    Ok(Flattened { structs, enums, funcs, source_names })
+    Ok(Flattened { structs, enums, traits, impls, funcs, source_names })
 }
 
 fn add_binding(map: &mut HashMap<String, (usize, String)>, local: String, src: (usize, String), pos: Pos, errs: &mut Vec<Diag>) {
@@ -817,6 +840,28 @@ fn rewrite_enum(e: &mut EnumDecl, b: &Bindings, members: &[HashMap<String, Membe
             f.ty = ctx.ty(&f.ty);
         }
     }
+}
+
+/// `trait m.Shape:` — the trait's name and every signature's parameter/return
+/// types resolve through the module bindings like any other type name.
+fn rewrite_trait(t: &mut TraitDecl, b: &Bindings, members: &[HashMap<String, Member>]) {
+    let ctx = Ctx { b, members, locals: HashSet::new() };
+    t.name = ctx.plain(&t.name);
+    for m in &mut t.methods {
+        for p in &mut m.params {
+            p.ty = ctx.ty(&p.ty);
+        }
+        m.ret = ctx.ty(&m.ret);
+    }
+}
+
+/// `impl m.Shape for m.Circle:` — both names resolve like type names; the
+/// methods themselves live in `funcs` (their dotted names were rewritten by
+/// `rewrite_fn`). The method names here are bare, so they need no rewrite.
+fn rewrite_impl(imp: &mut ImplDecl, b: &Bindings, members: &[HashMap<String, Member>]) {
+    let ctx = Ctx { b, members, locals: HashSet::new() };
+    imp.trait_name = ctx.name_in(&imp.trait_name);
+    imp.type_name = ctx.name_in(&imp.type_name);
 }
 
 impl<'a> Ctx<'a> {

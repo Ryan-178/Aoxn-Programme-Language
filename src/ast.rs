@@ -208,6 +208,13 @@ pub struct Program {
     pub structs: Vec<StructDecl>,
     /// `enum` declarations (unreleased, language-gaps B1): tagged unions.
     pub enums: Vec<EnumDecl>,
+    /// `trait Name:` interface declarations (unreleased, C4 residual): a list
+    /// of method signatures a concrete struct may implement with `impl`.
+    pub traits: Vec<TraitDecl>,
+    /// `impl Trait for Type:` blocks (unreleased, C4 residual): the contract
+    /// link between a trait and a concrete struct. The methods themselves are
+    /// ordinary top-level `def Type.name(...)` declarations in `funcs`.
+    pub impls: Vec<ImplDecl>,
     pub funcs: Vec<FnDecl>,
     /// CSS assets reached through `import`, bundled at load time and injected
     /// into `funcs` as the `styles()` accessors (see `crate::assets`).
@@ -236,6 +243,49 @@ pub struct EnumDecl {
 pub struct EnumVariant {
     pub name: String,
     pub fields: Vec<Param>,
+    pub pos: Pos,
+}
+
+/// `trait Shape:` — an interface declaration (unreleased, C4 residual).
+///
+/// Each indented line is a method SIGNATURE with no body:
+///
+/// ```Aoxn
+/// trait Shape:
+///     def area(self: Shape) -> float
+///     def name(self: Shape) -> string
+/// ```
+///
+/// The first parameter is the receiver and its type must name the trait
+/// itself; the remaining parameters and the return type are the contract an
+/// `impl Shape for T:` must match exactly. Methods are ordered: the order is
+/// the runtime vtable slot order. A trait with no methods is rejected (there
+/// would be nothing to dispatch on).
+#[derive(Debug)]
+pub struct TraitDecl {
+    pub name: String,
+    /// the signatures, in declaration order (a `FnDecl` with an empty body,
+    /// no type parameters and no constraints)
+    pub methods: Vec<FnDecl>,
+    pub pos: Pos,
+}
+
+/// `impl Shape for Circle:` — one concrete struct's implementation of a trait
+/// (unreleased, C4 residual).
+///
+/// The parser lowers each method in the block to an ordinary top-level
+/// `def Circle.area(self: Circle, ...)` in `Program.funcs`, so calling a
+/// method on a concrete value is the same C4 resolution it always was. This
+/// node records the contract: which trait, which type, which method names.
+/// The checker validates it (every trait method with a matching signature,
+/// no duplicates, no extras) and codegen reads it to emit the vtable and the
+/// boxing constructor used by dynamic dispatch on a trait-typed value.
+#[derive(Debug)]
+pub struct ImplDecl {
+    pub trait_name: String,
+    pub type_name: String,
+    /// the bare method names the block declares, in source order
+    pub methods: Vec<(String, Pos)>,
     pub pos: Pos,
 }
 

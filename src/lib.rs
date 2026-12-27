@@ -309,6 +309,8 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
     let mut imports = Vec::new();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
+    let mut traits = Vec::new();
+    let mut impls = Vec::new();
     let mut funcs = Vec::new();
     for src in sources {
         let file_id = files::register("<source>");
@@ -317,6 +319,8 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
         imports.extend(program.imports);
         structs.extend(program.structs);
         enums.extend(program.enums);
+        traits.extend(program.traits);
+        impls.extend(program.impls);
         funcs.extend(program.funcs);
     }
     if let Some(imp) = imports.first() {
@@ -331,7 +335,7 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
             ),
         )]);
     }
-    Ok(Program { imports: vec![], structs, enums, funcs, assets: assets::AssetSet::default(), rust_sources: Vec::new() })
+    Ok(Program { imports: vec![], structs, enums, traits, impls, funcs, assets: assets::AssetSet::default(), rust_sources: Vec::new() })
 }
 
 /// Every top-level declaration reachable from the given entry files,
@@ -349,7 +353,7 @@ pub fn program_symbols(paths: &[String]) -> Result<Vec<symbols::Symbol>, Vec<Dia
     // editor showing `m_util_button` would be telling the author nothing.
     let (flat, _assets, _rust) = load_flattened(paths)?;
     let (structs, enums, funcs) = flat.with_source_names();
-    Ok(symbols::collect(&Program { imports: vec![], structs, enums, funcs, assets: Default::default(), rust_sources: Vec::new() }))
+    Ok(symbols::collect(&Program { imports: vec![], structs, enums, traits: Vec::new(), impls: Vec::new(), funcs, assets: Default::default(), rust_sources: Vec::new() }))
 }
 
 /// `aoxn test`: the top-level `def test_*` functions of the ENTRY file.
@@ -376,11 +380,11 @@ pub fn discover_tests(entries: &[String]) -> Result<Vec<testcmd::TestFn>, Vec<Di
 /// file-path based entry: resolve imports recursively
 fn load_program(entries: &[String]) -> Result<Program, Vec<Diag>> {
     let (flat, assets, rust_sources) = load_flattened(entries)?;
-    let (mut structs, enums, mut funcs) = (flat.structs, flat.enums, flat.funcs);
+    let (mut structs, enums, traits, impls, mut funcs) = (flat.structs, flat.enums, flat.traits, flat.impls, flat.funcs);
     // CSS accessors become ordinary functions before typecheck, so an unused
     // `import "./x.css"` costs nothing and codegen needs no asset awareness.
     assets::inject_all(&assets, Some(&mut structs), &mut funcs);
-    Ok(Program { imports: vec![], structs, enums, funcs, assets, rust_sources })
+    Ok(Program { imports: vec![], structs, enums, traits, impls, funcs, assets, rust_sources })
 }
 
 /// Load every entry, resolve the module graph, and hand back the flat
@@ -554,6 +558,8 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
             key: key.to_string(),
             structs: Vec::new(),
             enums: Vec::new(),
+            traits: Vec::new(),
+            impls: Vec::new(),
             funcs,
             imports: Vec::new(),
             is_rs: true,
@@ -581,6 +587,8 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
         key: key.to_string(),
         structs: Vec::new(),
         enums: Vec::new(),
+        traits: Vec::new(),
+        impls: Vec::new(),
         funcs: Vec::new(),
         imports: Vec::new(),
         is_rs: false,
@@ -614,6 +622,8 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
 
     state.modules[idx].structs = program.structs;
     state.modules[idx].enums = program.enums;
+    state.modules[idx].traits = program.traits;
+    state.modules[idx].impls = program.impls;
     state.modules[idx].funcs = program.funcs;
     state.stack.pop();
     state.order.push(idx);
