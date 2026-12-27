@@ -730,6 +730,31 @@ impl Parser {
             Tok::TyVoid => Type::Void,
             Tok::None => Type::None,
             Tok::Ident(n) => {
+                    // `generator[T]` — a lazy generator handle (unreleased,
+                    // language-gaps C3). Identifier-led: the word followed by
+                    // a type is the generator type (inside a type annotation),
+                    // anything else (`generator = 1`, a struct named
+                    // `generator`) keeps its old reading. Handled here, not in
+                    // a pre-match shortcut, so `generator[T] | None` gets the
+                    // ordinary nullable suffix below.
+                    if n == "generator" && *self.peek() == Tok::LBracket {
+                        self.bump(); // '['
+                        let inner = self.ty()?;
+                        self.eat(&Tok::RBracket)?;
+                        if inner == Type::Void {
+                            return Err(self.perr(self.pos().line, self.pos().col, "void cannot be a generator element type"));
+                        }
+                        let mut t = Type::Generator(Box::new(inner));
+                        while *self.peek() == Tok::Pipe {
+                            if !matches!(self.peek2(), Tok::None) {
+                                return Err(self.perr(self.pos().line, self.pos().col, "only '| None' is supported in a type (a multi-type union is not)"));
+                            }
+                            self.bump();
+                            self.bump();
+                            t = Type::Opt(Box::new(t));
+                        }
+                        return Ok(t);
+                    }
                     // `Any` — the runtime-tagged box (unreleased, B1). A
                     // capitalised builtin name: `Any` alone (not followed by a
                     // dot) is the type; `Any.x` stays a dotted struct path.
@@ -894,6 +919,15 @@ impl Parser {
                     let expr = self.expr()?;
                     Ok(Stmt::Return { expr: Some(expr), pos })
                 }
+            }
+            Tok::Yield => {
+                // `yield <expr>` (unreleased, language-gaps C3). The parser
+                // accepts the statement anywhere; the CHECKER decides whether
+                // the enclosing function is a generator and reports a named
+                // `type` error when it is not ("'yield' outside a generator").
+                self.bump();
+                let expr = self.expr()?;
+                Ok(Stmt::Yield { expr, pos })
             }
             Tok::Pass => {
                 self.bump();
@@ -1681,6 +1715,13 @@ impl Parser {
                 | Tok::LBracket
                 | Tok::LBrace
         ) {
+            if *self.peek() == Tok::Yield {
+                return Err(self.perr(
+                    pos.line,
+                    pos.col,
+                    "'yield' is a statement, not an expression: write `yield <expr>` as its own statement (a generator yields values, it never produces one)",
+                ));
+            }
             return Err(self.perr(pos.line, pos.col, format!("expected an expression, found {:?}", self.peek())));
         }
         match self.bump() {

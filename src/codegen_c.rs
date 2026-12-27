@@ -69,12 +69,36 @@ struct FnSig {
     defaults: Vec<Option<Expr>>,
 }
 
+/// does this type mention `generator[T]` anywhere? Used to decide, BEFORE any
+/// emission, whether the `ax_gen` runtime typedef must be emitted ahead of the
+/// type definitions (a struct field of type `generator[T]` spells `ax_gen*`).
+fn mentions_generator(t: &Type) -> bool {
+    match t {
+        Type::Generator(_) => true,
+        Type::Opt(i) | Type::Dict(i) | Type::Set(i) | Type::Ref(i) | Type::Array { elem: i, .. } => mentions_generator(i),
+        Type::Tuple(es) => es.iter().any(mentions_generator),
+        Type::FnPtr { ret, params } => mentions_generator(ret) || params.iter().any(mentions_generator),
+        _ => false,
+    }
+}
+
 /// which functions can raise, directly or through a callee (v0.40.0)? The
 /// payload is a string, so the runtime slot is two statics and the unwind is
 /// a `goto` — but every frame between the raise and the handler must check
 /// the slot, which needs this set. Keyed by the SOURCE name, so generic
 /// instances (whose calls spell the generic's name) resolve naturally.
+#[cfg(test)]
 fn compute_fn_raises(program: &Program) -> HashSet<String> {
+    compute_fn_raises_with(program, &HashSet::new())
+}
+
+/// `gen_sites` (unreleased, language-gaps C3): the AST addresses the checker
+/// recorded for generator consumption — `Stmt::For` nodes iterating a
+/// generator and `next(g)` calls. Stepping a generator runs its body inside
+/// the CALLER's frame, so the step may set the error slot; every site is
+/// therefore treated as raising (it gets a pending check, and the function
+/// gets an unwind target when it has none yet).
+fn compute_fn_raises_with(program: &Program, gen_sites: &HashSet<usize>) -> HashSet<String> {
     let mut raises = HashSet::new();
     let mut pending = Vec::new();
     let mut scans = Vec::with_capacity(program.funcs.len());
@@ -100,7 +124,7 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
         added
     };
     for f in &program.funcs {
-        let (direct, calls) = scan_fn_body(f);
+        let (direct, calls) = scan_fn_body_with(f, gen_sites);
         if direct {
             register(&mut raises, &mut pending, &f.name);
         }
@@ -160,45 +184,56 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
 /// names does it call? A raise inside a try body is caught by that try's
 /// handler, so it does not make the function a raiser — the handler's own
 /// raises do (its body is walked normally).
+#[cfg(test)]
 fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
-    fn walk_block(b: &Block, raised: &mut bool, calls: &mut Vec<String>) {
+    scan_fn_body_with(f, &HashSet::new())
+}
+
+fn scan_fn_body_with(f: &FnDecl, gen_sites: &HashSet<usize>) -> (bool, Vec<String>) {
+    fn walk_block(b: &Block, raised: &mut bool, calls: &mut Vec<String>, gen_sites: &HashSet<usize>) {
         for s in &b.stmts {
-            walk_stmt(s, raised, calls);
+            walk_stmt(s, raised, calls, gen_sites);
         }
     }
-    fn walk_stmt(s: &Stmt, raised: &mut bool, calls: &mut Vec<String>) {
+    fn walk_stmt(s: &Stmt, raised: &mut bool, calls: &mut Vec<String>, gen_sites: &HashSet<usize>) {
         match s {
-            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => walk_expr(expr, raised, calls),
-            Stmt::MultiLet { expr, .. } => walk_expr(expr, raised, calls),
-            Stmt::ExprStmt { expr } => walk_expr(expr, raised, calls),
-            Stmt::Return { expr: Some(e), .. } => walk_expr(e, raised, calls),
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
+            Stmt::MultiLet { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
+            Stmt::ExprStmt { expr } => walk_expr(expr, raised, calls, gen_sites),
+            Stmt::Return { expr: Some(e), .. } => walk_expr(e, raised, calls, gen_sites),
             Stmt::Raise { .. } => *raised = true,
             Stmt::If { cond, then_block, else_block, .. } => {
-                walk_expr(cond, raised, calls);
-                walk_block(then_block, raised, calls);
+                walk_expr(cond, raised, calls, gen_sites);
+                walk_block(then_block, raised, calls, gen_sites);
                 if let Some(eb) = else_block {
-                    walk_block(eb, raised, calls);
+                    walk_block(eb, raised, calls, gen_sites);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                walk_expr(cond, raised, calls);
-                walk_block(body, raised, calls);
+                walk_expr(cond, raised, calls, gen_sites);
+                walk_block(body, raised, calls, gen_sites);
             }
             Stmt::For { iter, body, .. } => {
                 match iter {
                     ForIter::Range(args) => {
                         for a in args {
-                            walk_expr(a, raised, calls);
+                            walk_expr(a, raised, calls, gen_sites);
                         }
                     }
-                    ForIter::Array(e) | ForIter::Dict(e) => walk_expr(e, raised, calls),
+                    ForIter::Array(e) | ForIter::Dict(e) => {
+                        walk_expr(e, raised, calls, gen_sites);
+                        // iterating a generator steps its body: it may raise
+                        if gen_sites.contains(&(s as *const Stmt as usize)) {
+                            *raised = true;
+                        }
+                    }
                 }
-                walk_block(body, raised, calls);
+                walk_block(body, raised, calls, gen_sites);
             }
             Stmt::Try { handler, .. } => {
                 // the body's raises land in the handler; only the handler's
                 // own raises escape this function
-                walk_block(handler, raised, calls);
+                walk_block(handler, raised, calls, gen_sites);
             }
             Stmt::With { expr, body, .. } => {
                 // the resource expression and the body run in this function;
@@ -206,25 +241,30 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                 // checker) is emitted by the emitter on every exit path, so
                 // record the `#close` wildcard to reach every close method
                 calls.push("#close".to_string());
-                walk_expr(expr, raised, calls);
-                walk_block(body, raised, calls);
+                walk_expr(expr, raised, calls, gen_sites);
+                walk_block(body, raised, calls, gen_sites);
             }
             Stmt::Match { scrutinee, arms, .. } => {
                 // the scrutinee and each arm body run in this function
-                walk_expr(scrutinee, raised, calls);
+                walk_expr(scrutinee, raised, calls, gen_sites);
                 for arm in arms {
-                    walk_block(&arm.body, raised, calls);
+                    walk_block(&arm.body, raised, calls, gen_sites);
                 }
             }
+            Stmt::Yield { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
             _ => {}
         }
     }
-    fn walk_expr(e: &Expr, raised: &mut bool, calls: &mut Vec<String>) {
+    fn walk_expr(e: &Expr, raised: &mut bool, calls: &mut Vec<String>, gen_sites: &HashSet<usize>) {
         match e {
             Expr::Call { name, args, .. } => {
+                // a `next(g)` step runs the generator's body in this frame
+                if gen_sites.contains(&(e as *const Expr as usize)) {
+                    *raised = true;
+                }
                 calls.push(name.clone());
                 for a in args {
-                    walk_expr(&a.value, raised, calls);
+                    walk_expr(&a.value, raised, calls, gen_sites);
                 }
             }
             // `p.norm(...)`: the receiver's type picks `Point.norm`, which
@@ -233,9 +273,9 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
             // ends in `.<name>`.
             Expr::MethodCall { recv, name, args, .. } => {
                 calls.push(format!("*.{name}"));
-                walk_expr(recv, raised, calls);
+                walk_expr(recv, raised, calls, gen_sites);
                 for a in args {
-                    walk_expr(&a.value, raised, calls);
+                    walk_expr(&a.value, raised, calls, gen_sites);
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
@@ -253,57 +293,57 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                 if let Some(proto) = op.overload_method() {
                     calls.push(format!("#{proto}"));
                 }
-                walk_expr(lhs, raised, calls);
-                walk_expr(rhs, raised, calls);
+                walk_expr(lhs, raised, calls, gen_sites);
+                walk_expr(rhs, raised, calls, gen_sites);
             }
             Expr::Unary { op, expr, .. } => {
                 if let Some(proto) = op.overload_method() {
                     calls.push(format!("#{proto}"));
                 }
-                walk_expr(expr, raised, calls);
+                walk_expr(expr, raised, calls, gen_sites);
             }
-            Expr::Cast { expr, .. } => walk_expr(expr, raised, calls),
+            Expr::Cast { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
             // `ref a[i()]`: the path to the object is an expression too
-            Expr::RefOf { expr, .. } => walk_expr(expr, raised, calls),
+            Expr::RefOf { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
             Expr::Index { arr, idx, .. } => {
-                walk_expr(arr, raised, calls);
-                walk_expr(idx, raised, calls);
+                walk_expr(arr, raised, calls, gen_sites);
+                walk_expr(idx, raised, calls, gen_sites);
             }
             Expr::Slice { base, from, to, .. } => {
-                walk_expr(base, raised, calls);
+                walk_expr(base, raised, calls, gen_sites);
                 if let Some(f) = from {
-                    walk_expr(f, raised, calls);
+                    walk_expr(f, raised, calls, gen_sites);
                 }
                 if let Some(t) = to {
-                    walk_expr(t, raised, calls);
+                    walk_expr(t, raised, calls, gen_sites);
                 }
             }
             Expr::IfExp { then_expr, cond, else_expr, .. } => {
-                walk_expr(cond, raised, calls);
-                walk_expr(then_expr, raised, calls);
-                walk_expr(else_expr, raised, calls);
+                walk_expr(cond, raised, calls, gen_sites);
+                walk_expr(then_expr, raised, calls, gen_sites);
+                walk_expr(else_expr, raised, calls, gen_sites);
             }
-            Expr::Field { obj, .. } => walk_expr(obj, raised, calls),
+            Expr::Field { obj, .. } => walk_expr(obj, raised, calls, gen_sites),
             Expr::ArrayLit { elems, .. } | Expr::TupleLit { elems, .. } => {
                 for e in elems {
-                    walk_expr(e, raised, calls);
+                    walk_expr(e, raised, calls, gen_sites);
                 }
             }
-            Expr::ArrayRep { elem, .. } => walk_expr(elem, raised, calls),
+            Expr::ArrayRep { elem, .. } => walk_expr(elem, raised, calls, gen_sites),
             Expr::DictLit { entries, .. } => {
                 for (k, v) in entries {
-                    walk_expr(k, raised, calls);
-                    walk_expr(v, raised, calls);
+                    walk_expr(k, raised, calls, gen_sites);
+                    walk_expr(v, raised, calls, gen_sites);
                 }
             }
             Expr::SetLit { elems, .. } => {
                 for e in elems {
-                    walk_expr(e, raised, calls);
+                    walk_expr(e, raised, calls, gen_sites);
                 }
             }
             Expr::StructLit { fields, .. } => {
                 for (_, v) in fields {
-                    walk_expr(v, raised, calls);
+                    walk_expr(v, raised, calls, gen_sites);
                 }
             }
             // A comprehension lowers to a generated helper, so a raise in its
@@ -313,13 +353,13 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
             // function pointer carried by the source array), so it counts as a
             // direct raise.
             Expr::Comp { key, expr, iter, cond, var, .. } => {
-                walk_expr(iter, raised, calls);
+                walk_expr(iter, raised, calls, gen_sites);
                 if let Some(k) = key {
-                    walk_expr(k, raised, calls);
+                    walk_expr(k, raised, calls, gen_sites);
                 }
-                walk_expr(expr, raised, calls);
+                walk_expr(expr, raised, calls, gen_sites);
                 if let Some(c) = cond {
-                    walk_expr(c, raised, calls);
+                    walk_expr(c, raised, calls, gen_sites);
                 }
                 if expr_calls_name(key.as_deref(), var)
                     || expr_calls_name(Some(expr), var)
@@ -333,7 +373,7 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
     }
     let mut raised = false;
     let mut calls = Vec::new();
-    walk_block(&f.body, &mut raised, &mut calls);
+    walk_block(&f.body, &mut raised, &mut calls, gen_sites);
     // A default value (v0.51.0) is emitted TEXTUALLY at every call site, so a
     // call it makes happens inside THIS function's body. Leaving it out would
     // make the raise fixpoint blind to it: `def g(n: int = boom())` called
@@ -343,7 +383,7 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
     // in.
     for p in &f.params {
         if let Some(d) = &p.default {
-            walk_expr(d, &mut raised, &mut calls);
+            walk_expr(d, &mut raised, &mut calls, gen_sites);
         }
     }
     (raised, calls)
@@ -543,8 +583,9 @@ pub fn generate_to_object(
     obj_path: &Path,
     opt_level: u8,
     call_map: &HashMap<usize, String>,
+    gen_sites: &HashSet<usize>,
 ) -> Result<(), Diag> {
-    let text = generate_c_text(program, call_map).map_err(Diag::internal)?;
+    let text = generate_c_text(program, call_map, gen_sites).map_err(Diag::internal)?;
     if std::env::var("AOXN_DUMP_C").is_ok() {
         eprintln!("{text}");
     }
@@ -615,8 +656,12 @@ pub fn generate_to_object(
     Ok(())
 }
 
-pub fn generate_c_text(program: &Program, call_map: &HashMap<usize, String>) -> Result<String, String> {
-    let mut g = GenC::new(program, call_map)?;
+pub fn generate_c_text(
+    program: &Program,
+    call_map: &HashMap<usize, String>,
+    gen_sites: &HashSet<usize>,
+) -> Result<String, String> {
+    let mut g = GenC::new(program, call_map, gen_sites)?;
     let mut protos: Vec<String> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
     for f in &program.funcs {
@@ -631,6 +676,10 @@ pub fn generate_c_text(program: &Program, call_map: &HashMap<usize, String>) -> 
 
 struct GenC<'a> {
     call_map: &'a HashMap<usize, String>,
+    /// generator consumption sites recorded by the checker (unreleased,
+    /// language-gaps C3). Drives the raise analysis: stepping a generator can
+    /// set the error slot.
+    gen_sites: &'a HashSet<usize>,
     /// every concrete function (user + monomorphized instances + externs)
     sigs: HashMap<String, FnSig, FastBuild>,
     struct_fields: HashMap<String, Vec<(String, Type)>, FastBuild>,
@@ -753,12 +802,49 @@ struct GenC<'a> {
     used_any: bool,
     /// an `enum` value appears (unreleased, B1): emit the ax_enum_* types
     used_enum: bool,
+    /// generator functions in this program (unreleased, language-gaps C3):
+    /// source name -> lowered to a heap frame + `*_step` function. Populated
+    /// from `fn_is_generator` (return type generator[T] + a yield in the body).
+    generator_fns: HashSet<String>,
+    /// the uniform `ax_gen` runtime typedef + `ax_gen_step` are needed
+    used_gen: bool,
+    /// while emitting a generator's step function: locals live in the heap
+    /// frame (`ax_g->name`) instead of C locals, so they survive a `yield`
+    in_gen_frame: bool,
+    /// fields of the generator frame being emitted (declarations)
+    gen_fields: Vec<String>,
+    /// number of `yield` statements emitted in the current generator (= number
+    /// of resume points)
+    gen_resumes: usize,
+    /// frame-struct definitions collected from every generator, emitted before
+    /// the prototypes/bodies
+    gen_defs: Vec<String>,
+    /// `next(g)` helpers, one per element type: key = element type token,
+    /// value = the helper's text. A BTreeMap so emission order is deterministic.
+    gen_next_helpers: BTreeMap<String, String>,
 }
 
 impl<'a> GenC<'a> {
-    fn new(program: &Program, call_map: &'a HashMap<usize, String>) -> Result<GenC<'a>, String> {
+    fn new(
+        program: &Program,
+        call_map: &'a HashMap<usize, String>,
+        gen_sites: &'a HashSet<usize>,
+    ) -> Result<GenC<'a>, String> {
+        let mut generator_fns: HashSet<String> = HashSet::new();
+        for f in &program.funcs {
+            if fn_is_generator(f) {
+                generator_fns.insert(f.name.clone());
+            }
+        }
+        let used_gen = !generator_fns.is_empty()
+            || program.funcs.iter().any(|f| {
+                f.params.iter().any(|p| mentions_generator(&p.ty)) || mentions_generator(&f.ret)
+            })
+            || program.structs.iter().any(|s| s.fields.iter().any(|f| mentions_generator(&f.ty)))
+            || program.enums.iter().any(|e| e.variants.iter().any(|v| v.fields.iter().any(|f| mentions_generator(&f.ty))));
         let mut g = GenC {
             call_map,
+            gen_sites,
             sigs: HashMap::default(),
             struct_fields: HashMap::default(),
             struct_names: HashSet::new(),
@@ -774,7 +860,7 @@ impl<'a> GenC<'a> {
             comp_helpers: BTreeMap::new(),
             comp_count: 0,
             narrowed: HashMap::default(),
-            fn_raises: compute_fn_raises(program),
+            fn_raises: compute_fn_raises_with(program, gen_sites),
             catch_labels: Vec::new(),
             exit_label: None,
             used_err: false,
@@ -804,6 +890,13 @@ impl<'a> GenC<'a> {
             enums: HashMap::default(),
             used_any: false,
             used_enum: false,
+            generator_fns,
+            used_gen,
+            in_gen_frame: false,
+            gen_fields: Vec::new(),
+            gen_resumes: 0,
+            gen_defs: Vec::new(),
+            gen_next_helpers: BTreeMap::new(),
         };
         for s in &program.structs {
             g.struct_names.insert(s.name.clone());
@@ -817,6 +910,13 @@ impl<'a> GenC<'a> {
                 .map(|v| (v.name.clone(), v.fields.iter().map(|f| f.ty.clone()).collect()))
                 .collect();
             g.enums.insert(e.name.clone(), variants);
+        }
+        // stepping a generator can raise inside the consumer's frame (the
+        // checker marked those sites in `gen_sites`): the function then gets
+        // an unwind target and pending checks, so the error slot must exist
+        // even if the program itself writes no `raise` / `try`
+        if !gen_sites.is_empty() {
+            g.used_err = true;
         }
         // reserved must be complete before any c_ident call renders a name
         for k in C_KEYWORDS {
@@ -941,6 +1041,9 @@ impl<'a> GenC<'a> {
             Type::Ref(inner) => format!("r{}", Self::type_token(inner)),
             // `y` for Any (unreleased, B1): one runtime representation
             Type::Any => "y".to_string(),
+            // `g` for a generator (unreleased, C3): one runtime representation
+            // (`ax_gen*`) for every element type
+            Type::Generator(inner) => format!("g{}", Self::type_token(inner)),
             Type::Struct(n) => n.clone(),
             // a tuple typedef is named after its element types, so two
             // structurally equal tuples share one C type
@@ -989,6 +1092,10 @@ impl<'a> GenC<'a> {
                     self.register_type(e);
                 }
             }
+            Type::Generator(inner) => {
+                self.used_gen = true;
+                self.register_type(inner);
+            }
             _ => {}
         }
     }
@@ -1033,6 +1140,13 @@ impl<'a> GenC<'a> {
             Type::Any => {
                 self.used_any = true;
                 "struct ax_any*".to_string()
+            }
+            // a generator is a HEAP HANDLE over a per-generator frame
+            // (unreleased, C3): one uniform C type for every element type, so
+            // it can sit in variables, parameters, arrays and struct fields
+            Type::Generator(_) => {
+                self.used_gen = true;
+                "ax_gen*".to_string()
             }
             // an enum is a HEAP HANDLE whose first word is the variant tag
             // (unreleased, B1); the struct is non-recursive by value because
@@ -1202,6 +1316,22 @@ impl<'a> GenC<'a> {
             s.push('\n');
         }
 
+        // generators (unreleased, language-gaps C3): one uniform heap handle
+        // for every generator function. A generator's C function allocates a
+        // per-function FRAME (declared in gen_defs below) whose first member is
+        // this header; `ax_step` is the generator's resumable state machine and
+        // `ax_state` is its program counter (-1 = done). The typedef must come
+        // before the type definitions because a struct field may be
+        // `generator[T]` (= `ax_gen*`).
+        if self.used_gen {
+            s.push_str(
+                "/* generators (unreleased, language-gaps C3): a lazy handle over a heap frame.\n   ax_step returns 1 and copies the next value through ax_out, or 0 at the end. */\n\
+                 typedef struct ax_gen ax_gen;\n\
+                 struct ax_gen { int (*ax_step)(ax_gen* ax_self, void* ax_out); int ax_state; };\n\
+                 static int ax_gen_step(ax_gen* ax_g, void* ax_out) { return ax_g->ax_step(ax_g, ax_out); }\n\n",
+            );
+        }
+
         // the exception slot (v0.40.0) must exist before anything that reads
         // or writes it — including the generated dict helpers, which report a
         // missing key through it. Two statics, no headers, no unwinder.
@@ -1250,6 +1380,15 @@ impl<'a> GenC<'a> {
                  return a->ax_v.s;\n}\n\n",
             );
             self.used_err = true;
+        }
+
+        // `next(g)` helpers, one per element type (unreleased, C3): each steps
+        // the handle into a local of the element type and answers `T | None`.
+        // Emitted after the type definitions / enum definitions / Any box they
+        // name, and in BTreeMap order so the text is reproducible.
+        for body in self.gen_next_helpers.values() {
+            s.push_str(body);
+            s.push('\n');
         }
 
         if self.used_concat {
@@ -1435,6 +1574,13 @@ impl<'a> GenC<'a> {
             );
         }
 
+        // generator frame structs (unreleased, C3): field types may name any
+        // user struct/enum/array typedef, so they come after the type graph and
+        // before the functions that use them.
+        for d in &self.gen_defs {
+            s.push_str(d);
+            s.push('\n');
+        }
         for p in &protos {
             s.push_str(p);
             s.push_str(";\n");
@@ -1918,6 +2064,12 @@ impl<'a> GenC<'a> {
     // ---- function emission ----
 
     fn gen_fn(&mut self, f: &FnDecl) -> Result<(String, String), String> {
+        // generators (unreleased, language-gaps C3): a function that declares
+        // `-> generator[T]` AND writes `yield` is lowered to a heap frame + a
+        // resumable step function; its C entry point becomes the factory.
+        if self.generator_fns.contains(&f.name) {
+            return self.gen_gen_fn(f);
+        }
         let sig = match self.sigs.get(&f.name) {
             Some(s) => (s.c_name.clone(), s.ret.clone()),
             None => return Err(format!("internal error: unknown function '{}' at codegen", f.name)),
@@ -1973,6 +2125,117 @@ impl<'a> GenC<'a> {
         Ok((proto, text))
     }
 
+    /// Lower a GENERATOR function (unreleased, language-gaps C3) to three
+    /// pieces of C:
+    ///
+    ///   * `struct ax_gen_frame_<c>` — the heap frame: the uniform `ax_gen`
+    ///     header, then ONE FIELD PER PARAMETER AND LOCAL, so every value
+    ///     survives the C `return` that suspends the generator;
+    ///   * `static int ax_gen_step_<c>(ax_gen* self, void* out)` — the
+    ///     resumable state machine. A `switch` on the saved state jumps to the
+    ///     label right after the `yield` that suspended it; each `yield` copies
+    ///     its value through `out`, saves the next resume point and returns 1;
+    ///     falling off the body (or a bare `return`) answers 0, which is "done";
+    ///   * `ax_gen* <c>(params...)` — the ordinary C entry point of the source
+    ///     function: allocate + zero the frame, seed the parameters, return the
+    ///     handle. THE BODY DOES NOT RUN HERE: nothing executes until the first
+    ///     step, which is what makes the iteration lazy.
+    ///
+    /// `goto` into the middle of loops/if-blocks is why the loop counters of a
+    /// `for` inside a generator are frame fields too (see `emit_for`): jumping
+    /// back into a loop must find its state intact.
+    fn gen_gen_fn(&mut self, f: &FnDecl) -> Result<(String, String), String> {
+        let sig = match self.sigs.get(&f.name) {
+            Some(s) => (s.c_name.clone(), s.ret.clone()),
+            None => return Err(format!("internal error: unknown function '{}' at codegen", f.name)),
+        };
+        let Type::Generator(_) = &sig.1 else {
+            return Err(format!("internal error: '{}' is not a generator at codegen", f.name));
+        };
+        let frame = format!("ax_gen_frame_{}", sig.0);
+        let step = format!("ax_gen_step_{}", sig.0);
+        self.out.clear();
+        self.decls.clear();
+        self.locals.clear();
+        self.narrowed.clear();
+        self.withs.clear();
+        self.try_with_marks.clear();
+        self.loop_with_marks.clear();
+        self.tmpn = 0;
+        self.gen_fields.clear();
+        self.gen_resumes = 0;
+        self.in_gen_frame = true;
+        for p in &f.params {
+            // a parameter is a frame field, seeded by the entry function
+            self.declare(&p.name, &p.ty);
+        }
+        self.cur_ret = sig.1.clone();
+        self.exit_label = if self.fn_raises.contains(&f.name) {
+            let n = self.tmpn;
+            self.tmpn += 1;
+            Some(format!("ax_exit_{n}"))
+        } else {
+            None
+        };
+        self.emit_block(&f.body, 1)?;
+        self.in_gen_frame = false;
+        let decls = std::mem::take(&mut self.decls);
+        let body = std::mem::take(&mut self.out);
+        let fields = std::mem::take(&mut self.gen_fields);
+        let resumes = self.gen_resumes;
+        let exit_label = self.exit_label.take();
+
+        // --- frame struct ---
+        let mut fdef = format!("/* generator frame for '{}' (unreleased, C3) */\nstruct {frame} {{\n    ax_gen ax_h;\n", f.name);
+        // a frame with no locals at all is still non-empty (the header)
+        for d in &fields {
+            fdef.push_str(&format!("    {d};\n"));
+        }
+        fdef.push_str("};\n");
+        self.gen_defs.push(fdef);
+
+        // --- resumable step function ---
+        let mut st = format!(
+            "static int {step}(ax_gen* ax_self, void* ax_out) {{\n    struct {frame}* ax_g = (struct {frame}*)ax_self;\n"
+        );
+        for d in &decls {
+            st.push_str(&format!("    {d}\n"));
+        }
+        if resumes > 0 {
+            st.push_str("    switch (ax_g->ax_h.ax_state) {\n    case 0: break;\n");
+            for k in 1..=resumes {
+                st.push_str(&format!("    case {k}: goto ax_resume_{k};\n"));
+            }
+            st.push_str("    default: return 0;\n    }\n");
+        }
+        st.push_str(&body);
+        st.push_str("    ax_g->ax_h.ax_state = -1;\n    return 0;\n");
+        if let Some(label) = exit_label {
+            // a raise inside the generator unwinds to here: the handle is
+            // finished and the caller's pending check propagates the error
+            st.push_str(&format!("    {label}:;\n    ax_g->ax_h.ax_state = -1;\n    return 0;\n"));
+        }
+        st.push_str("}\n");
+
+        // --- the entry point: allocate, seed, return the handle ---
+        let mut params: Vec<String> = f.params.iter().map(|p| self.c_decl(&p.ty, &self.c_ident(&p.name))).collect();
+        if params.is_empty() {
+            params.push("void".to_string());
+        }
+        let declarator = format!("{}({})", sig.0, params.join(", "));
+        let header = self.c_decl(&sig.1, &declarator);
+        let mut fac = format!(
+            "{header} {{\n    struct {frame}* ax_g = (struct {frame}*)__builtin_malloc(sizeof(struct {frame}));\n    __builtin_memset(ax_g, 0, sizeof(struct {frame}));\n    ax_g->ax_h.ax_step = {step};\n    ax_g->ax_h.ax_state = 0;\n"
+        );
+        for p in &f.params {
+            let id = self.c_ident(&p.name);
+            fac.push_str(&format!("    ax_g->{id} = {id};\n"));
+        }
+        fac.push_str("    return (ax_gen*)ax_g;\n}\n");
+        let proto = header;
+        Ok((proto, format!("{st}\n{fac}")))
+    }
+
     fn line(&mut self, indent: usize, text: &str) {
         for _ in 0..indent {
             self.out.push_str("    ");
@@ -1985,8 +2248,44 @@ impl<'a> GenC<'a> {
     fn declare(&mut self, name: &str, ty: &Type) {
         if !self.locals.contains_key(name) {
             let decl = self.c_decl(ty, &self.c_ident(name));
-            self.decls.push(format!("{decl};"));
+            if self.in_gen_frame {
+                // a generator local lives in the heap FRAME: its value must
+                // survive a `yield` (a C local would not)
+                self.gen_fields.push(decl);
+            } else {
+                self.decls.push(format!("{decl};"));
+            }
             self.locals.insert(name.to_string(), ty.clone());
+        }
+    }
+
+    /// The C expression that names a local variable: `name` in an ordinary
+    /// function, `ax_g->name` while emitting a generator's state-machine step
+    /// (the frame field holds the value across yields).
+    fn var_ref(&self, name: &str) -> String {
+        let id = self.c_ident(name);
+        if self.in_gen_frame {
+            format!("ax_g->{id}")
+        } else {
+            id
+        }
+    }
+
+    /// A fresh temporary that must survive a `yield`: a frame field while
+    /// emitting a generator (returned as `ax_g->name`), otherwise an ordinary
+    /// function-scope C local (returned as its name). Used by the generator
+    /// `for` loops and `with`'s hidden resource slot.
+    fn persistent_temp(&mut self, ty: &Type) -> String {
+        let n = self.tmpn;
+        self.tmpn += 1;
+        let ident = format!("ax_gt{n}");
+        let decl = self.c_decl(ty, &ident);
+        if self.in_gen_frame {
+            self.gen_fields.push(decl);
+            format!("ax_g->{ident}")
+        } else {
+            self.decls.push(format!("{decl};"));
+            ident
         }
     }
 
@@ -2115,7 +2414,9 @@ fn block_returns_all(block: &Block) -> bool {
         // leaves the slot set; every frame hops to its nearest handler or
         // its unwind exit. Raise/Try manage their own control flow and a
         // Return hands the flag to the caller's check.
-        let skip = matches!(stmt, Stmt::Try { .. } | Stmt::Raise { .. } | Stmt::Return { .. });
+        // `Yield` handles its own pending check (the raise must propagate
+        // BEFORE the value is copied out and the step returns 1)
+        let skip = matches!(stmt, Stmt::Try { .. } | Stmt::Raise { .. } | Stmt::Return { .. } | Stmt::Yield { .. });
         if !skip {
             // Test for an unwind target BEFORE walking the statement. With no
             // target the check below can never emit anything, so walking first
@@ -2179,7 +2480,11 @@ fn block_returns_all(block: &Block) -> bool {
             Stmt::If { cond, .. } | Stmt::While { cond, .. } => self.expr_may_raise(cond),
             Stmt::For { iter, .. } => match iter {
                 ForIter::Range(args) => args.iter().any(|a| self.expr_may_raise(a)),
-                ForIter::Array(e) | ForIter::Dict(e) => self.expr_may_raise(e),
+                // a `for` over a GENERATOR steps its body inside this frame:
+                // the checker marked the site, so it may raise
+                ForIter::Array(e) | ForIter::Dict(e) => {
+                    self.gen_sites.contains(&(s as *const Stmt as usize)) || self.expr_may_raise(e)
+                }
             },
             // a `with` statement's own emitted lines (the resource evaluation,
             // the body statements, the release call) manage their own
@@ -2192,6 +2497,10 @@ fn block_returns_all(block: &Block) -> bool {
     fn expr_may_raise(&self, e: &Expr) -> bool {
         match e {
             Expr::Call { name, args, .. } => {
+                // `next(g)` steps a generator in this frame: may raise
+                if self.gen_sites.contains(&(e as *const Expr as usize)) {
+                    return true;
+                }
                 if self.fn_raises.contains(name) || matches!(self.locals.get(name), Some(Type::FnPtr { .. })) {
                     return true;
                 }
@@ -2372,13 +2681,15 @@ fn block_returns_all(block: &Block) -> bool {
             // a narrowed Opt is captured as the value the branch SEES
             let (cap_ty, arg) = match (self.narrowed.get(name), &t) {
                 (Some(nt), Type::Opt(_)) if *nt == Type::None => (Type::None, "0LL".to_string()),
-                (Some(nt), Type::Opt(_)) => (nt.clone(), format!("{}.value", self.c_ident(name))),
-                _ => (t, self.c_ident(name)),
+                (Some(nt), Type::Opt(_)) => (nt.clone(), format!("{}.value", self.var_ref(name))),
+                _ => (t, self.var_ref(name)),
             };
             caps.push((name.clone(), cap_ty, arg));
         }
 
         // 3. emit the body in the helper's scope: captures + loop variable
+        // (the helper is a SEPARATE C function, so its locals are plain helper
+        // parameters even when the comprehension sits inside a generator)
         let mut helper_locals: Locals = HashMap::default();
         for (name, ty, _) in &caps {
             helper_locals.insert(name.clone(), ty.clone());
@@ -2386,6 +2697,7 @@ fn block_returns_all(block: &Block) -> bool {
         helper_locals.insert(var.to_string(), elem_ty.clone());
         let saved_locals = std::mem::replace(&mut self.locals, helper_locals);
         let saved_narrow = std::mem::take(&mut self.narrowed);
+        let saved_gen = std::mem::replace(&mut self.in_gen_frame, false);
         let built = (|| -> Result<(String, String, String, Type, bool, bool), String> {
             let key_text = match key {
                 Some(k) => {
@@ -2426,6 +2738,7 @@ fn block_returns_all(block: &Block) -> bool {
         })();
         self.locals = saved_locals;
         self.narrowed = saved_narrow;
+        self.in_gen_frame = saved_gen;
         let (key_text, val_text, cond_text, ret_ty, body_raise, cond_raise) = built?;
 
         // 4. the helper itself
@@ -2510,7 +2823,7 @@ fn block_returns_all(block: &Block) -> bool {
                     };
                     let (text, _) = self.emit_ref_text(target)?;
                     self.declare(name, &rt);
-                    self.line(indent, &format!("{} = {text};", self.c_ident(name)));
+                    self.line(indent, &format!("{} = {text};", self.var_ref(name)));
                     return Ok(());
                 }
                 // the binding type comes from a prior binding, else the
@@ -2523,8 +2836,8 @@ fn block_returns_all(block: &Block) -> bool {
                 // for a reference variable — the object it names (`p = e`
                 // writes THROUGH `p`; re-binding it needs `ref` on the right).
                 let (bind_ty, slot) = match self.locals.get(name).cloned() {
-                    Some(Type::Ref(inner)) => (*inner, format!("(*{})", self.c_ident(name))),
-                    Some(t) => (t, self.c_ident(name)),
+                    Some(Type::Ref(inner)) => (*inner, format!("(*{})", self.var_ref(name))),
+                    Some(t) => (t, self.var_ref(name)),
                     None => match ty.clone() {
                         // the checker rejects `r: ref T = <value>`: a pointer
                         // cannot start life by storing a value through itself
@@ -2534,10 +2847,10 @@ fn block_returns_all(block: &Block) -> bool {
                                 expr.pos().line
                             ));
                         }
-                        Some(t) => (t, self.c_ident(name)),
+                        Some(t) => (t, self.var_ref(name)),
                         None => {
                             let t = self.hint(expr)?;
-                            (t, self.c_ident(name))
+                            (t, self.var_ref(name))
                         }
                     },
                 };
@@ -2595,7 +2908,7 @@ fn block_returns_all(block: &Block) -> bool {
                 for (i, name) in names.iter().enumerate() {
                     let et = elems[i].clone();
                     self.declare(name, &et);
-                    self.line(indent, &format!("{} = {tmp}._{i};", self.c_ident(name)));
+                    self.line(indent, &format!("{} = {tmp}._{i};", self.var_ref(name)));
                     self.narrowed.remove(name);
                 }
             }
@@ -2735,6 +3048,19 @@ fn block_returns_all(block: &Block) -> bool {
                 self.line(indent, "continue;");
             }
             Stmt::Return { expr, .. } => {
+                // a generator's `return` (the checker allows only a bare one)
+                // ENDS the iteration: release any active `with` resources and
+                // answer "done" on the next step. The state is set to -1 so a
+                // later step never re-enters the frame.
+                if self.in_gen_frame {
+                    let pos = crate::typecheck::stmt_pos(stmt);
+                    if !self.withs.is_empty() {
+                        self.emit_with_cleanups(indent, 0, &pos)?;
+                    }
+                    self.line(indent, "ax_g->ax_h.ax_state = -1;");
+                    self.line(indent, "return 0;");
+                    return Ok(());
+                }
                 if self.withs.is_empty() {
                     // unchanged fast path (byte-identical C for programs
                     // without `with`, which the self-host fixed point needs)
@@ -2770,6 +3096,51 @@ fn block_returns_all(block: &Block) -> bool {
                         }
                     }
                 }
+            }
+            Stmt::Yield { expr, .. } => {
+                // `yield <expr>` (unreleased, language-gaps C3): the value is
+                // coerced into the generator's element type, copied through
+                // `ax_out`, the NEXT resume point is saved and the step function
+                // returns 1. On the next call the `switch` at the top of the
+                // step function jumps straight to the label after the yield.
+                let Type::Generator(elem) = self.cur_ret.clone() else {
+                    return Err(format!(
+                        "internal error: `yield` outside a generator at codegen (line {})",
+                        crate::typecheck::stmt_pos(stmt).line
+                    ));
+                };
+                let (val, _) = self.emit_coerced_expr(expr, &elem)?;
+                // a step-local (decls) holds the value long enough to copy it;
+                // it never spans a yield itself
+                let t = self.fresh_tmp();
+                let decl = self.c_decl(&elem, &t);
+                self.decls.push(format!("{decl};"));
+                self.line(indent, &format!("{t} = {val};"));
+                // if the yielded expression itself raised, the error must
+                // propagate from the CALLER'S frame: jumping to the handler /
+                // unwind exit here returns 0 without yielding a value, so the
+                // pending check after the consumer's step sees it. Releases any
+                // `with` entered in the same unwind region first, like every
+                // other raising statement.
+                if self.expr_may_raise(expr) {
+                    if let Some(target) = self.catch_labels.last().cloned().or_else(|| self.exit_label.clone()) {
+                        let mark = self.target_with_mark();
+                        if mark < self.withs.len() {
+                            self.line(indent, "if (ax_err_pending) {");
+                            self.emit_with_cleanups(indent + 1, mark, &crate::typecheck::stmt_pos(stmt))?;
+                            self.line(indent + 1, &format!("goto {target};"));
+                            self.line(indent, "}");
+                        } else {
+                            self.line(indent, &format!("if (ax_err_pending) {{ goto {target}; }}"));
+                        }
+                    }
+                }
+                self.line(indent, &format!("__builtin_memcpy(ax_out, &{t}, sizeof({t}));"));
+                let k = self.gen_resumes + 1;
+                self.gen_resumes = k;
+                self.line(indent, &format!("ax_g->ax_h.ax_state = {k};"));
+                self.line(indent, "return 1;");
+                self.line(indent, &format!("ax_resume_{k}:;"));
             }
             Stmt::Raise { expr, .. } => {
                 self.used_err = true;
@@ -2811,7 +3182,7 @@ fn block_returns_all(block: &Block) -> bool {
                 match err_name {
                     Some(name) => {
                         self.declare(name, &Type::Str);
-                        self.line(indent, &format!("{} = ax_err_msg; ax_err_pending = 0;", self.c_ident(name)));
+                        self.line(indent, &format!("{} = ax_err_msg; ax_err_pending = 0;", self.var_ref(name)));
                     }
                     None => {
                         self.line(indent, "ax_err_msg = 0; ax_err_pending = 0;");
@@ -2836,12 +3207,19 @@ fn block_returns_all(block: &Block) -> bool {
                 // the resource is captured in a HIDDEN slot the release reads:
                 // the body may re-assign the user's binding, and the release
                 // must still close what was acquired on entry
-                let slot = self.fresh_tmp();
-                let sdecl = self.c_decl(&rty, &slot);
-                self.decls.push(format!("{sdecl};"));
+                // (inside a generator the slot must survive a `yield` in the
+                // body, so it is a frame field rather than a C local)
+                let slot = if self.in_gen_frame {
+                    self.persistent_temp(&rty)
+                } else {
+                    let s = self.fresh_tmp();
+                    let sdecl = self.c_decl(&rty, &s);
+                    self.decls.push(format!("{sdecl};"));
+                    s
+                };
                 self.line(indent, &format!("{slot} = {val};"));
                 self.declare(name, &rty);
-                self.line(indent, &format!("{} = {slot};", self.c_ident(name)));
+                self.line(indent, &format!("{} = {slot};", self.var_ref(name)));
                 // if the resource expression itself raised, the resource was
                 // never acquired: propagate without running the body or a
                 // release (the release call would read an uninitialised slot),
@@ -2921,7 +3299,7 @@ fn block_returns_all(block: &Block) -> bool {
                     for (i, b) in arm.bindings.iter().enumerate() {
                         let ft = fields[i].clone();
                         self.declare(b, &ft);
-                        self.line(indent + 1, &format!("{} = {tmp}->ax_u.v{vi}.f{i};", self.c_ident(b)));
+                        self.line(indent + 1, &format!("{} = {tmp}->ax_u.v{vi}.f{i};", self.var_ref(b)));
                     }
                     self.emit_block(&arm.body, indent + 1)?;
                 }
@@ -2937,6 +3315,12 @@ fn block_returns_all(block: &Block) -> bool {
     /// as the LLVM backend), and array elements are copied into it per
     /// iteration.
     fn emit_for(&mut self, var: &str, iter: &ForIter, body: &Block, indent: usize) -> Result<(), String> {
+        // inside a GENERATOR every loop counter must live in the heap frame so
+        // a `yield` in the body can suspend and resume the loop (unreleased,
+        // language-gaps C3). The ordinary path below is left byte-identical.
+        if self.in_gen_frame {
+            return self.emit_for_gen(var, iter, body, indent);
+        }
         match iter {
             ForIter::Range(args) => {
                 // range(n) -> 0..n, range(a, b) -> a..b, range(a, b, step)
@@ -2976,6 +3360,12 @@ fn block_returns_all(block: &Block) -> bool {
             }
             ForIter::Array(e) | ForIter::Dict(e) => {
                 let ty = self.hint(e)?;
+                // `for x in g` (unreleased, language-gaps C3): pull one value
+                // per step from the generator handle; the source is evaluated
+                // once at loop entry, like every other `for` source.
+                if let Type::Generator(elem) = &ty {
+                    return self.emit_for_generator(var, &(**elem).clone(), e, body, indent);
+                }
                 if let Type::Set(elem) = &ty {
                     // `for x in s` walks the ELEMENT array in insertion order
                     // (unreleased, E7)
@@ -3071,6 +3461,161 @@ fn block_returns_all(block: &Block) -> bool {
         Ok(())
     }
 
+    /// `for x in <generator>:` (unreleased, language-gaps C3). Works in an
+    /// ordinary function and inside a generator alike: the handle and the
+    /// current element are persistent temporaries (frame fields when emitting
+    /// a step function), and the loop is a plain `while (ax_gen_step(...))`.
+    /// The source expression is evaluated ONCE, before the first step.
+    /// A step that raises returns 0 and leaves `ax_err_pending` set; the
+    /// statement-level propagation check (the checker marked this For node in
+    /// `gen_sites`) jumps to the handler / unwind exit after the loop ends.
+    fn emit_for_generator(
+        &mut self,
+        var: &str,
+        elem: &Type,
+        e: &Expr,
+        body: &Block,
+        indent: usize,
+    ) -> Result<(), String> {
+        self.used_gen = true;
+        let h = self.persistent_temp(&Type::Generator(Box::new(elem.clone())));
+        let v = self.persistent_temp(elem);
+        let (val, _) = self.emit_expr(e)?;
+        self.line(indent, "{");
+        self.line(indent + 1, &format!("{h} = {val};"));
+        self.declare(var, elem);
+        let vi = self.var_ref(var);
+        self.line(indent + 1, &format!("while (ax_gen_step({h}, &{v})) {{"));
+        self.line(indent + 2, &format!("{vi} = {v};"));
+        self.emit_block(body, indent + 2)?;
+        self.line(indent + 1, "}");
+        self.line(indent, "}");
+        Ok(())
+    }
+
+    /// The `for` loop inside a GENERATOR function (unreleased, language-gaps
+    /// C3): identical semantics to [`Self::emit_for`], but the loop counters are
+    /// frame fields (`ax_g->ax_gtN`) because a `yield` in the body returns from
+    /// the C step function and the next step `goto`s back into the loop — a C
+    /// block local would be gone. Non-lvalue sources are materialized into a
+    /// frame field as well (evaluated exactly once).
+    fn emit_for_gen(&mut self, var: &str, iter: &ForIter, body: &Block, indent: usize) -> Result<(), String> {
+        match iter {
+            ForIter::Range(args) => {
+                let (s_text, e_text, st_text) = match args.len() {
+                    1 => {
+                        let (e, _) = self.emit_expr(&args[0])?;
+                        ("0LL".to_string(), e, "1LL".to_string())
+                    }
+                    2 => {
+                        let (s, _) = self.emit_expr(&args[0])?;
+                        let (e, _) = self.emit_expr(&args[1])?;
+                        (s, e, "1LL".to_string())
+                    }
+                    _ => {
+                        let (s, _) = self.emit_expr(&args[0])?;
+                        let (e, _) = self.emit_expr(&args[1])?;
+                        let (st, _) = self.emit_expr(&args[2])?;
+                        (s, e, st)
+                    }
+                };
+                self.declare(var, &Type::Int);
+                let tv = self.persistent_temp(&Type::Int);
+                let te = self.persistent_temp(&Type::Int);
+                let ts = self.persistent_temp(&Type::Int);
+                let vi = self.var_ref(var);
+                self.line(indent, "{");
+                self.line(indent + 1, &format!("{tv} = {s_text};"));
+                self.line(indent + 1, &format!("{te} = {e_text};"));
+                self.line(indent + 1, &format!("{ts} = {st_text};"));
+                self.line(
+                    indent + 1,
+                    &format!("for ({vi} = {tv}; ({ts} > 0) ? ({vi} < {te}) : ({vi} > {te}); {vi} = {vi} + {ts}) {{"),
+                );
+                self.emit_block(body, indent + 2)?;
+                self.line(indent + 1, "}");
+                self.line(indent, "}");
+            }
+            ForIter::Array(e) | ForIter::Dict(e) => {
+                let ty = self.hint(e)?;
+                if let Type::Generator(elem) = &ty {
+                    return self.emit_for_generator(var, &(**elem).clone(), e, body, indent);
+                }
+                if let Type::Set(elem) = &ty {
+                    let tmp = self.persistent_temp(&ty);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{tmp} = {val};"));
+                    self.declare(var, &(**elem).clone());
+                    let idx = self.persistent_temp(&Type::Int);
+                    let vi = self.var_ref(var);
+                    self.line(indent, "{");
+                    self.line(indent + 1, &format!("for ({idx} = 0; {idx} < {tmp}->len; {idx}++) {{"));
+                    self.line(indent + 2, &format!("{vi} = {tmp}->items[{idx}];"));
+                    self.emit_block(body, indent + 2)?;
+                    self.line(indent + 1, "}");
+                    self.line(indent, "}");
+                    return Ok(());
+                }
+                if let Type::Dict(_) = &ty {
+                    let tmp = self.persistent_temp(&ty);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{tmp} = {val};"));
+                    self.declare(var, &Type::Str);
+                    let idx = self.persistent_temp(&Type::Int);
+                    let vi = self.var_ref(var);
+                    self.line(indent, "{");
+                    self.line(indent + 1, &format!("for ({idx} = 0; {idx} < {tmp}->len; {idx}++) {{"));
+                    self.line(indent + 2, &format!("{vi} = {tmp}->keys[{idx}];"));
+                    self.emit_block(body, indent + 2)?;
+                    self.line(indent + 1, "}");
+                    self.line(indent, "}");
+                    return Ok(());
+                }
+                if ty == Type::Str {
+                    self.used_str_seq = true;
+                    let tmp = self.persistent_temp(&Type::Str);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{tmp} = {val};"));
+                    self.declare(var, &Type::Str);
+                    let len = self.persistent_temp(&Type::Int);
+                    let idx = self.persistent_temp(&Type::Int);
+                    let vi = self.var_ref(var);
+                    self.line(indent, "{");
+                    self.line(indent + 1, &format!("{len} = (long long)__builtin_strlen({tmp});"));
+                    self.line(indent + 1, &format!("for ({idx} = 0; {idx} < {len}; {idx}++) {{"));
+                    self.line(indent + 2, &format!("{vi} = ax_str_at({tmp}, {idx});"));
+                    self.emit_block(body, indent + 2)?;
+                    self.line(indent + 1, "}");
+                    self.line(indent, "}");
+                    return Ok(());
+                }
+                let (elem, len) = match &ty {
+                    Type::Array { elem, len } => ((**elem).clone(), *len),
+                    other => return Err(format!("internal error: iterating {other} at codegen")),
+                };
+                let base = if e.is_lvalue() {
+                    let (text, _) = self.emit_lvalue_text(e)?;
+                    text
+                } else {
+                    let tmp = self.persistent_temp(&ty);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{tmp} = {val};"));
+                    tmp
+                };
+                self.declare(var, &elem);
+                let idx = self.persistent_temp(&Type::Int);
+                let vi = self.var_ref(var);
+                self.line(indent, "{");
+                self.line(indent + 1, &format!("for ({idx} = 0; {idx} < {len}LL; {idx}++) {{"));
+                self.line(indent + 2, &format!("{vi} = {base}.data[{idx}];"));
+                self.emit_block(body, indent + 2)?;
+                self.line(indent + 1, "}");
+                self.line(indent, "}");
+            }
+        }
+        Ok(())
+    }
+
     // ---- expression emission (writes C text into self.out, returns the type) ----
 
     /// capturing form of [`Self::emit_lvalue`]: returns the rendered text
@@ -3092,7 +3637,7 @@ fn block_returns_all(block: &Block) -> bool {
             if matches!(self.locals.get(name), Some(Type::Opt(_))) {
                 if let Some(nt) = self.narrowed.get(name).cloned() {
                     if nt != Type::None {
-                        self.out.push_str(&format!("{}.value", self.c_ident(name)));
+                        self.out.push_str(&format!("{}.value", self.var_ref(name)));
                         return Ok(nt);
                     }
                 }
@@ -3112,7 +3657,7 @@ fn block_returns_all(block: &Block) -> bool {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| format!("internal error: unknown variable '{name}' at codegen"))?;
-                let n = self.c_ident(name);
+                let n = self.var_ref(name);
                 // a reference variable's OBJECT is the lvalue (unreleased,
                 // A1): `p.x = 1` and `p = 1` both write the object `p` names,
                 // so the path starts at `(*p)`. The pointer itself is never
@@ -3284,7 +3829,7 @@ fn block_returns_all(block: &Block) -> bool {
                 // A1): every value position sees `(*p)` typed `T`, so no
                 // other arm needs to know a reference exists
                 Some(Type::Ref(inner)) => {
-                    let n = self.c_ident(name);
+                    let n = self.var_ref(name);
                     self.out.push_str(&format!("(*{n})"));
                     Ok((*inner).clone())
                 }
@@ -3298,13 +3843,13 @@ fn block_returns_all(block: &Block) -> bool {
                                 self.out.push_str("0LL");
                                 Ok(Type::None)
                             } else {
-                                let n = self.c_ident(name);
+                                let n = self.var_ref(name);
                                 self.out.push_str(&format!("{n}.value"));
                                 Ok(nt)
                             }
                         }
                         _ => {
-                            let n = self.c_ident(name);
+                            let n = self.var_ref(name);
                             self.out.push_str(&n);
                             Ok(t)
                         }
@@ -3600,7 +4145,7 @@ fn block_returns_all(block: &Block) -> bool {
     fn emit_ref_text(&mut self, target: &Expr) -> Result<(String, Type), String> {
         if let Expr::Var { name, .. } = target {
             if let Some(Type::Ref(inner)) = self.locals.get(name).cloned() {
-                return Ok((self.c_ident(name), Type::Ref(inner)));
+                return Ok((self.var_ref(name), Type::Ref(inner)));
             }
         }
         let (text, t) = self.emit_lvalue_text(target)?;
@@ -3643,12 +4188,52 @@ fn block_returns_all(block: &Block) -> bool {
         Ok(Type::Struct(name.to_string()))
     }
 
+    /// `next(g)` (unreleased, language-gaps C3): one helper per element type
+    /// (keyed by its type token, emitted in BTreeMap order):
+    ///
+    ///     static struct ax_opt_T ax_gen_next_T(ax_gen* g) {
+    ///         struct ax_opt_T r; T v;
+    ///         memset(&r, 0, sizeof(r)); memset(&v, 0, sizeof(v));
+    ///         if (ax_gen_step(g, &v)) { r.has = 1; r.value = v; }
+    ///         return r;
+    ///     }
+    ///
+    /// so `next(g)` is a plain C expression of type `T | None`.
+    fn emit_gen_next(&mut self, elem: &Type, arg: &Expr) -> Result<Type, String> {
+        self.used_gen = true;
+        let opt = Type::Opt(Box::new(elem.clone()));
+        let opt_c = self.c_type(&opt);
+        let tok = Self::type_token(elem);
+        let helper = format!("ax_gen_next_{tok}");
+        if !self.gen_next_helpers.contains_key(&tok) {
+            let decl_v = self.c_decl(elem, "ax_v");
+            let text = format!(
+                "static {opt_c} {helper}(ax_gen* ax_g) {{\n    {opt_c} ax_r;\n    {decl_v};\n    __builtin_memset(&ax_r, 0, sizeof(ax_r));\n    __builtin_memset(&ax_v, 0, sizeof(ax_v));\n    if (ax_gen_step(ax_g, &ax_v)) {{ ax_r.has = 1; ax_r.value = ax_v; }}\n    return ax_r;\n}}\n"
+            );
+            self.gen_next_helpers.insert(tok.clone(), text);
+        }
+        self.out.push_str(&format!("{helper}("));
+        self.emit_expr_inner(arg)?;
+        self.out.push(')');
+        Ok(opt)
+    }
+
     fn emit_call(&mut self, name: &str, args: &[Arg], pos: &Pos, expr: &Expr) -> Result<Type, String> {
         // generic calls are routed to their monomorphized instance
         let node = expr as *const Expr as usize;
         let routed = self.call_map.get(&node).map(|s| s.as_str());
         let name: &str = routed.unwrap_or(name);
         let _ = pos;
+
+        // `next(g)` (unreleased, language-gaps C3): step a generator once.
+        // Contextual by ARGUMENT TYPE, mirroring the checker: a generator
+        // argument selects the builtin (`T | None`); anything else is an
+        // ordinary call, so a user-defined `next` keeps working.
+        if name == "next" && args.len() == 1 {
+            if let Type::Generator(elem) = self.hint(&args[0].value)? {
+                return self.emit_gen_next(&elem, &args[0].value);
+            }
+        }
 
         // assert / exit / command-line arguments (v0.42.0)
         if name == "assert" {
@@ -4255,7 +4840,7 @@ fn block_returns_all(block: &Block) -> bool {
                 let cast_args = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
                 let rt = self.c_type(&ret);
                 // `((T)callee)(args...)`: the cast parentheses are the whole trick
-                self.out.push_str(&format!("(({rt} (*)({cast_args})){})(", self.c_ident(name)));
+                self.out.push_str(&format!("(({rt} (*)({cast_args})){})(", self.var_ref(name)));
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
@@ -4728,6 +5313,16 @@ if matches!(op, Is | IsNot) {
                     .get(&node)
                     .map(|s| s.as_str())
                     .unwrap_or(name.as_str());
+                // `next(g)` (unreleased, language-gaps C3): `T | None` when the
+                // argument is a generator — checked BEFORE the signature table
+                // so a user `next(x: int)` cannot hide the builtin
+                if eff == "next" && args.len() == 1 {
+                    if let Some(a) = args.first() {
+                        if let Type::Generator(elem) = self.hint(&a.value)? {
+                            return Ok(Type::Opt(elem));
+                        }
+                    }
+                }
                 if let Some(sig) = self.sigs.get(eff) {
                     return Ok(sig.ret.clone());
                 }

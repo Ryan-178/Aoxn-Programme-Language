@@ -840,6 +840,11 @@ def parse_ty(p: PState) -> PState:
         return perr(p, REF_UNSUPPORTED())
     k = pk(p)
     base = -1
+    if k == TK_IDENT() and tk_sval(p.st, p.idx) == "generator" and pk2(p) == TK_LBRACKET():
+        # `generator[T]` (unreleased, language-gaps C3): Rust-compiler-only.
+        # Refuse BY NAME so stage 2 never reads it as a struct named
+        # `generator` followed by an array suffix.
+        return perr(p, "the `generator` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
     if k == TK_IDENT() and tk_sval(p.st, p.idx) == "set" and pk2(p) == TK_LBRACKET():
         # `set[T]` (unreleased, language-gaps E7): refused by name so stage 2
         # never reads it as a struct named `set` with an array suffix
@@ -1107,6 +1112,12 @@ def parse_stmt(p: PState) -> PState:
         p.res_node = n
         return p
     if k == TK_IDENT():
+        if tk_sval(p.st, p.idx) == "yield":
+            # `yield <expr>` (unreleased, language-gaps C3): the Rust lexer
+            # makes `yield` a keyword; stage 2 refuses it BY NAME so a
+            # generator program (or a statement starting with a variable called
+            # `yield`) is never silently read as something else.
+            return perr(p, "`yield` statements (generators) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
         if tk_sval(p.st, p.idx) == "with":
             # `with <expr> as <name>:` (unreleased, language-gaps C6): the
             # Rust lexer makes `with` a keyword. Refuse BY NAME so stage 2

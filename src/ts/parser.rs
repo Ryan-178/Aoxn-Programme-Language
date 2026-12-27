@@ -1755,6 +1755,9 @@ fn fill_stmt(st: &mut Stmt, opts: &HashMap<String, Vec<(usize, Expr)>>, totals: 
                 fill_block(&mut arm.body, opts, totals);
             }
         }
+        // `yield` is an Aoxn-only statement (unreleased, C3); the TS front end
+        // never produces one. Walk its expression to keep the traversal total.
+        Stmt::Yield { expr, .. } => fill_expr(expr, opts, totals),
         Stmt::Return { expr: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Raise { .. } | Stmt::Try { .. } => {}
         Stmt::ExprStmt { expr } => fill_expr(expr, opts, totals),
         // tuples are an Aoxn-only form; the TS front end never produces one

@@ -45,6 +45,9 @@ pub enum Tok {
     Match,
     /// `case Variant(a, b):` — one arm of a `match` (unreleased, B1)
     Case,
+    /// `yield <expr>` — emit one value from a generator (unreleased, C3).
+    /// A real keyword: nothing in the tree spells `yield` as an identifier.
+    Yield,
     TyInt,
     TyFloat,
     TyBool,
@@ -413,6 +416,9 @@ impl<'c> Lexer<'c> {
             "enum" => Tok::Enum,
             "match" => Tok::Match,
             "case" => Tok::Case,
+            // generators (unreleased, language-gaps C3). A real keyword: no
+            // source in the tree uses `yield` as a name.
+            "yield" => Tok::Yield,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,

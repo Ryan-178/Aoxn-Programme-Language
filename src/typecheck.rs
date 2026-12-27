@@ -110,6 +110,14 @@ pub struct Tc<'a> {
     /// checked on saved copies of this set and intersected afterwards; a
     /// loop or `try` body keeps nothing it binds.
     ref_bound: HashSet<String, FastBuild>,
+    /// is the function being checked a GENERATOR (unreleased, language-gaps
+    /// C3)? Set once per body from the return type + the presence of a
+    /// `yield`; `return` and `yield` rules read it.
+    cur_is_generator: bool,
+    /// AST node addresses the emitter must treat as raising because a
+    /// GENERATOR runs there: `Stmt::For` nodes iterating a generator (its
+    /// step may raise) and `next(g)` calls. Keyed by address, like call_map.
+    gen_sites: HashSet<usize>,
 }
 
 pub struct CheckOutput {
@@ -118,6 +126,9 @@ pub struct CheckOutput {
     pub sigs: SigMap,
     pub instances: Vec<FnDecl>,
     pub call_map: HashMap<usize, String>,
+    /// generator consumption sites (For statements and `next` calls) whose
+    /// step function may raise (unreleased, language-gaps C3)
+    pub gen_sites: HashSet<usize>,
 }
 
 pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
@@ -347,6 +358,8 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         local_decls: Vec::new(),
         local_reads: HashSet::new(),
         ref_bound: HashSet::default(),
+        cur_is_generator: false,
+        gen_sites: HashSet::new(),
     };
 
     // pass 3: check concrete non-extern bodies
@@ -367,7 +380,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         tc.check_fn_body(&inst)?;
         tc.instances.push(inst);
     }
-    let Tc { sigs, call_map, instances, .. } = tc;
+    let Tc { sigs, call_map, instances, gen_sites, .. } = tc;
 
     Ok(CheckOutput {
         structs,
@@ -375,6 +388,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         sigs,
         instances,
         call_map,
+        gen_sites,
     })
 }
 
@@ -388,6 +402,32 @@ impl<'a> Tc<'a> {
         if self.trace {
             eprintln!("[tc] {}", f.name);
         }
+        // generators (unreleased, language-gaps C3): a function that writes
+        // `yield` is a generator and MUST declare `generator[T]` as its return
+        // type; a function that declares `generator[T]` WITHOUT a `yield` is
+        // an ordinary function returning a generator handle (a factory:
+        // `def wrap() -> generator[int]: return count(3)`).
+        let first_yield = block_first_yield(&f.body);
+        let is_gen = matches!(f.ret, Type::Generator(_)) && first_yield.is_some();
+        if let Some(yp) = first_yield {
+            if !matches!(f.ret, Type::Generator(_)) {
+                return Err(self.err(yp.line, yp.col, format!(
+                    "'yield' outside a generator: function '{}' has return type {}, and a function that yields must declare `-> generator[T]` (for example `-> generator[int]`)",
+                    f.name, f.ret
+                )));
+            }
+        }
+        if is_gen {
+            for p in &f.params {
+                if contains_ref(&p.ty) {
+                    return Err(self.err(p.pos.line, p.pos.col, format!(
+                        "generator function '{}' cannot take a reference parameter: its frame outlives the call, so the reference would outlive the object it names",
+                        f.name
+                    )));
+                }
+            }
+        }
+        self.cur_is_generator = is_gen;
         // Aoxn bindings are function-scoped (Python-like): blocks never pop,
         // `let` on an existing name is a re-assignment — names are unique,
         // so a map preserves the old reversed-linear-scan semantics
@@ -433,6 +473,12 @@ impl<'a> Tc<'a> {
         // per-function warning state (W001): what was bound, what was read
         self.local_decls.clear();
         self.local_reads.clear();
+        // branch narrowing (`is None` / `is not None`) is PER-FUNCTION state:
+        // the emitter clears its mirror in gen_fn, and the checker must too —
+        // otherwise a variable narrowed in one function stays flagged as
+        // "declared nullable" in the next function that happens to reuse the
+        // name (breaking `ref x` / `addr_of(x)` there)
+        self.narrowed.clear();
         // a `ref` parameter is bound by the call; nothing else is yet
         self.ref_bound = f
             .params
@@ -442,12 +488,14 @@ impl<'a> Tc<'a> {
             .collect();
         let returns_all = self.check_block(&f.body, f, &mut scopes, 0, 0)?;
         // strict rule: non-void functions must return a value on every path
-        if f.ret != Type::Void && !returns_all {
+        // (a GENERATOR may reach the end of its body: that is `StopIteration`)
+        if f.ret != Type::Void && !returns_all && !is_gen {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!(
                     "function '{}' returns {} but does not return a value on all paths",
                     f.name, f.ret
                 )));
         }
+        self.cur_is_generator = false;
         // W001 — a binding that is never read. Typechecking a local that is
         // only ever written is almost always a leftover from an edit, and
         // "unused" is the one lint the AI repair loop wants most: it is
@@ -820,6 +868,15 @@ impl<'a> Tc<'a> {
                             // iterating a set walks its ELEMENTS in insertion
                             // order (unreleased, E7)
                             Type::Set(elem) => *elem,
+                            // iterating a GENERATOR pulls one value per step
+                            // (unreleased, language-gaps C3): the body runs
+                            // lazily, one `yield` per iteration. Mark the For
+                            // node so the emitter/raise analysis knows the
+                            // step function may raise.
+                            Type::Generator(elem) => {
+                                self.gen_sites.insert(stmt as *const Stmt as usize);
+                                *elem
+                            }
                             // iterating a string walks its BYTES, one one-byte
                             // string each (v0.51.2) — the same byte-wise
                             // contract `len(s)` and `s[i]` already have.
@@ -861,6 +918,17 @@ impl<'a> Tc<'a> {
                 Ok(())
             }
             Stmt::Return { expr, pos } => {
+                // a generator's `return` ENDS the iteration; it cannot carry a
+                // value (a generator yields values, it does not return one)
+                if self.cur_is_generator {
+                    return match expr {
+                        None => Ok(()),
+                        Some(_) => Err(self.err(pos.line, pos.col, format!(
+                            "generator '{}' cannot return a value: use `yield` to emit a value, or a bare `return` to stop the iteration early",
+                            f.name
+                        ))),
+                    };
+                }
                 match (expr, &f.ret) {
                     (None, Type::Void) => Ok(()),
                     (None, ret) => Err(self.err(pos.line, pos.col, format!("'return' must return a value of type {ret}"))),
@@ -878,6 +946,35 @@ impl<'a> Tc<'a> {
                 let t = self.check_expr(expr, scopes)?;
                 if t != Type::Str {
                     return Err(self.err(pos.line, pos.col, format!("raise requires a string message, found {t}")));
+                }
+                Ok(())
+            }
+            Stmt::Yield { expr, pos } => {
+                // `yield <expr>` (unreleased, language-gaps C3). The parser
+                // accepts the statement anywhere; here is where it is gated:
+                // the enclosing function must be a generator and the value
+                // must fit the declared `generator[T]` element type.
+                if !self.cur_is_generator {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "'yield' outside a generator: function '{}' must declare `-> generator[T]` to yield (for example `-> generator[int]`)",
+                        f.name
+                    )));
+                }
+                let Type::Generator(elem) = f.ret.clone() else {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "'yield' outside a generator: function '{}' returns {}, not generator[T]",
+                        f.name, f.ret
+                    )));
+                };
+                let t = self.check_expr(expr, scopes)?;
+                if t == Type::Void {
+                    return Err(self.err(pos.line, pos.col, "'yield' needs a value: a void expression cannot be yielded"));
+                }
+                if !assignable(&elem, &t) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "generator '{}' yields {elem}, but this `yield` has type {t}: every yield in one generator must match its `generator[T]` return type",
+                        f.name
+                    )));
                 }
                 Ok(())
             }
@@ -2098,6 +2195,45 @@ impl<'a> Tc<'a> {
                     }
                     return Ok(Type::Int);
                 }
+                // `next(g)` (unreleased, language-gaps C3): pull the next
+                // value out of a generator. CONTEXTUAL BY ARGUMENT TYPE: when
+                // the single argument is a generator the builtin applies and
+                // answers `T | None` (`None` = exhausted, so `x = next(g)`
+                // narrows with the ordinary `is None` / `is not None` rules);
+                // for every other argument the name is an ordinary call, so a
+                // program that declares its own `next` keeps working
+                // unchanged — and can coexist with the builtin.
+                if name == "next" {
+                    let user_defined = self.sigs.contains_key("next") || self.generics.contains_key("next");
+                    // a `ref x` argument can never be a generator: leave it to
+                    // ordinary resolution (check_expr would reject the `ref`
+                    // spelling outside a `ref` parameter's argument)
+                    let probe = args.len() == 1
+                        && args[0].name.is_none()
+                        && !matches!(args[0].value, Expr::RefOf { .. });
+                    if !probe {
+                        if !user_defined {
+                            return Err(self.err(pos.line, pos.col, "next expects exactly 1 positional argument (a generator)"));
+                        }
+                        // fall through: a user function named `next` may take
+                        // any signature; ordinary resolution reports arity
+                    } else {
+                        let t = self.check_expr(&args[0].value, scopes)?;
+                        if let Type::Generator(elem) = t {
+                            // remember the site: stepping the generator runs
+                            // its body, which may raise
+                            self.gen_sites.insert(expr as *const Expr as usize);
+                            return Ok(Type::Opt(elem));
+                        }
+                        if !user_defined {
+                            return Err(self.err(pos.line, pos.col, format!("next(g) requires a generator, found {t}")));
+                        }
+                        // a user-defined `next(...)` handles non-generator
+                        // arguments; fall through to ordinary resolution (the
+                        // argument was checked once already — checking it
+                        // again is side-effect free)
+                    }
+                }
                 // generic call: unify arguments, monomorphize
                 if self.sigs.get(name).is_none() {
                     if self.generics.contains_key(name) {
@@ -2873,6 +3009,7 @@ fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, len_subst: &HashMap<usi
         }
         Type::Set(inner) => Ok(Type::Set(Box::new(subst_type(inner, subst_t, len_subst)?))),
         Type::Dict(inner) => Ok(Type::Dict(Box::new(subst_type(inner, subst_t, len_subst)?))),
+        Type::Generator(inner) => Ok(Type::Generator(Box::new(subst_type(inner, subst_t, len_subst)?))),
         other => Ok(other.clone()),
     }
 }
@@ -2975,7 +3112,7 @@ fn has_generic_len(t: &Type) -> bool {
         Type::Array { elem, len } => is_generic_len(*len) || has_generic_len(elem),
         Type::Tuple(elems) => elems.iter().any(has_generic_len),
         Type::Ref(inner) => has_generic_len(inner),
-        Type::Set(inner) | Type::Dict(inner) | Type::Opt(inner) => has_generic_len(inner),
+        Type::Set(inner) | Type::Dict(inner) | Type::Opt(inner) | Type::Generator(inner) => has_generic_len(inner),
         _ => false,
     }
 }
@@ -2992,6 +3129,7 @@ fn unrefable_why(t: &Type) -> &'static str {
     match t {
         Type::Dict(_) => "a dict is already a shared handle (every copy sees the same entries), so passing it by value already shares it",
         Type::Set(_) => "a set is already a shared handle (every copy sees the same elements), so passing it by value already shares it",
+        Type::Generator(_) => "a generator is already a shared handle (every copy resumes the same iteration), so passing it by value already shares it",
         Type::Opt(_) | Type::None => "a nullable slot is a tagged carrier, not the value — bind the value to a plain local first (`v = x` inside an `is not None` branch)",
         Type::FnPtr { .. } => "a function pointer is a plain value (its raw address is to_int(f))",
         Type::Void => "void has no value to name",
@@ -3005,7 +3143,7 @@ fn unrefable_why(t: &Type) -> &'static str {
 fn contains_ref(t: &Type) -> bool {
     match t {
         Type::Ref(_) => true,
-        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) | Type::Set(elem) => contains_ref(elem),
+        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) | Type::Set(elem) | Type::Generator(elem) => contains_ref(elem),
         Type::Tuple(elems) => elems.iter().any(contains_ref),
         Type::FnPtr { ret, params } => contains_ref(ret) || params.iter().any(contains_ref),
         _ => false,
@@ -3126,6 +3264,7 @@ fn subst_stmt_types(
             subst_expr(expr, subst_t, len_subst, len_params)?;
             subst_block_types(body, subst_t, len_subst, len_params)
         }
+        Stmt::Yield { expr, .. } => subst_expr(expr, subst_t, len_subst, len_params),
         _ => Ok(()),
     }
 }
@@ -3268,6 +3407,7 @@ fn type_slug(t: &Type) -> String {
         Type::Opt(inner) => format!("n{}", type_slug(inner)),
         Type::Dict(inner) => format!("d{}", type_slug(inner)),
         Type::Set(inner) => format!("e{}", type_slug(inner)),
+        Type::Generator(inner) => format!("g{}", type_slug(inner)),
         // a reference to T is `r` + T's slug: `swap[T](a: ref T)` and a
         // by-value twin never share an instance name
         Type::Ref(inner) => format!("r{}", type_slug(inner)),
@@ -3623,6 +3763,15 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
                 resolve_ty_at(inner, structs, false)
             }
         }
+        Type::Generator(inner) => {
+            if **inner == Type::Void {
+                return Err("void cannot be a generator element type".into());
+            }
+            if contains_ref(inner) {
+                return Err(REF_NOT_STORED.into());
+            }
+            resolve_ty_at(inner, structs, false)
+        }
         Type::Struct(name) => {
             if structs.contains_key(name) {
                 Ok(())
@@ -3716,6 +3865,7 @@ pub(crate) fn stmt_pos(s: &Stmt) -> Pos {
         | Stmt::Try { pos, .. }
         | Stmt::With { pos, .. }
         | Stmt::Match { pos, .. }
+        | Stmt::Yield { pos, .. }
         | Stmt::Return { pos, .. } => *pos,
         Stmt::Pass => Pos { line: 0, col: 0, file: u32::MAX },
         Stmt::ExprStmt { expr } => expr.pos(),
@@ -3769,9 +3919,3 @@ fn op_str(op: BinOp) -> &'static str {
         Or => "||",
     }
 }
-
-
-
-
-
-

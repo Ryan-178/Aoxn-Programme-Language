@@ -98,6 +98,7 @@ impl Flattened {
             Type::Opt(i) => Type::Opt(Box::new(self.source_type(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.source_type(i))),
             Type::Set(i) => Type::Set(Box::new(self.source_type(i))),
+            Type::Generator(i) => Type::Generator(Box::new(self.source_type(i))),
             Type::Ref(i) => Type::Ref(Box::new(self.source_type(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.source_type(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.source_type(elem)), len: *len },
@@ -678,6 +679,7 @@ fn collect_locals(blk: &Block, out: &mut HashSet<String>) {
             }
             Stmt::Return { expr: Some(e), .. } => collect_comp_vars(e, out),
             Stmt::Raise { expr, .. } => collect_comp_vars(expr, out),
+            Stmt::Yield { expr, .. } => collect_comp_vars(expr, out),
             _ => {}
         }
     }
@@ -850,6 +852,7 @@ impl<'a> Ctx<'a> {
             Type::Opt(i) => Type::Opt(Box::new(self.ty(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.ty(i))),
             Type::Set(i) => Type::Set(Box::new(self.ty(i))),
+            Type::Generator(i) => Type::Generator(Box::new(self.ty(i))),
             Type::Ref(i) => Type::Ref(Box::new(self.ty(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.ty(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.ty(elem)), len: *len },
@@ -918,6 +921,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             Stmt::Raise { expr, .. } => self.expr(expr),
+            Stmt::Yield { expr, .. } => self.expr(expr),
             Stmt::Try { body, handler, .. } => {
                 self.block(body);
                 self.block(handler);

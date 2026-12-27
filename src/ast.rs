@@ -33,6 +33,14 @@ pub enum Type {
     /// `fn(int, string) -> int` in diagnostics — the surface grammar has no
     /// `fn` type annotation yet, so the type is inferred, never spelled.
     FnPtr { ret: Box<Type>, params: Vec<Type> },
+    /// `generator[T]` (unreleased, language-gaps C3) — a LAZY generator
+    /// handle whose element type is `T`. A function declares it as its return
+    /// type and writes `yield e` in its body; calling the function does NOT
+    /// run the body — it returns a handle whose state machine is resumed one
+    /// value at a time by `for x in g:` or `next(g)`. The C representation
+    /// is the uniform heap handle `ax_gen*`, so a generator can be stored in
+    /// a variable, passed to a function and returned like any handle type.
+    Generator(Box<Type>),
     /// `ref T` (unreleased, language-gaps A1) — a NON-ESCAPING reference to
     /// one live `T`. It may only be a parameter type or a local binding, so
     /// every reference points into the frame that holds it or into an outer
@@ -96,6 +104,7 @@ impl std::fmt::Display for Type {
                 write!(f, ") -> {ret}")
             }
             Type::Ref(inner) => write!(f, "ref {inner}"),
+            Type::Generator(inner) => write!(f, "generator[{inner}]"),
             Type::Any => write!(f, "Any"),
         }
     }
@@ -108,7 +117,7 @@ impl Type {
     }
 
     pub fn is_compound(&self) -> bool {
-        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_) | Type::Any)
+        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_) | Type::Any | Type::Generator(_))
     }
 }
 
@@ -398,6 +407,16 @@ pub enum Stmt {
         body: Block,
         pos: Pos,
     },
+    /// `yield <expr>` (unreleased, language-gaps C3) — emit one value from a
+    /// GENERATOR function and suspend until the consumer asks for the next
+    /// one. Only legal in a function whose return type is `generator[T]` and
+    /// whose body contains at least one `yield`; there the expression must be
+    /// assignable to `T` (the checker names both types on a mismatch) and
+    /// reaching the end of the body (or a bare `return`) ends the iteration.
+    Yield {
+        expr: Expr,
+        pos: Pos,
+    },
     /// `match <scrutinee>:` with `case Variant(binding, ...):` arms
     /// (unreleased, language-gaps B1). The scrutinee must have an `enum`
     /// type; each arm must name one of its variants with exactly as many
@@ -612,3 +631,37 @@ impl Expr {
     }
 }
 
+/// First `yield` in a block (depth-first, source order). This is what makes a
+/// function a GENERATOR: a function returning `generator[T]` *with* a `yield`
+/// anywhere in its body is lowered to a resumable state machine, while one
+/// without a `yield` is an ordinary function that returns a generator handle
+/// (`return other_generator()` — a factory). Shared by the checker and the
+/// emitter so the two can never disagree about which functions are generators.
+pub fn block_first_yield(block: &Block) -> Option<Pos> {
+    for stmt in &block.stmts {
+        let hit = match stmt {
+            Stmt::Yield { pos, .. } => Some(*pos),
+            Stmt::If { then_block, else_block, .. } => {
+                block_first_yield(then_block).or_else(|| else_block.as_ref().and_then(block_first_yield))
+            }
+            Stmt::While { body, .. } => block_first_yield(body),
+            Stmt::For { body, .. } => block_first_yield(body),
+            Stmt::Try { body, handler, .. } => block_first_yield(body).or_else(|| block_first_yield(handler)),
+            Stmt::With { body, .. } => block_first_yield(body),
+            Stmt::Match { arms, .. } => arms.iter().find_map(|a| block_first_yield(&a.body)),
+            _ => None,
+        };
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
+}
+
+/// Is `f` a GENERATOR function? Its declared return type is `generator[T]`
+/// AND its body contains a `yield`. A function returning `generator[T]` with
+/// no `yield` is an ordinary function (a factory: `def wrap(...) ->
+/// generator[int]: return count(...)`).
+pub fn fn_is_generator(f: &FnDecl) -> bool {
+    matches!(f.ret, Type::Generator(_)) && block_first_yield(&f.body).is_some()
+}

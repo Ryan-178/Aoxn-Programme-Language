@@ -282,7 +282,7 @@ fn finish_to_object(program: Program, obj_path: &Path, opt_level: u8) -> Result<
     program.funcs.retain(|f| f.type_params.is_empty());
     program.funcs.extend(out.instances);
     timed("codegen", || {
-        codegen_c::generate_to_object(&program, obj_path, opt_level, &out.call_map)
+        codegen_c::generate_to_object(&program, obj_path, opt_level, &out.call_map, &out.gen_sites)
     })
     .map_err(|d| vec![d])?;
     Ok(())
@@ -296,7 +296,7 @@ fn finish_to_c(program: Program, _opt_level: u8) -> Result<String, Vec<Diag>> {
     // `aoxn c` had no codegen timer at all — finish_to_object wraps it and
     // this arm did not, so the one command whose whole job IS codegen could
     // not be measured. Wrapping it changes stderr only, never the C text.
-    timed("codegen", || codegen_c::generate_c_text(&program, &out.call_map))
+    timed("codegen", || codegen_c::generate_c_text(&program, &out.call_map, &out.gen_sites))
         .map_err(|m| vec![Diag::internal(m)])
 }
 
@@ -1261,6 +1261,5 @@ fn link_inner(obj_path: &Path, exe_path: &Path, libs: &[String], lib_paths: &[St
     }
     Ok(())
 }
-
 
 
