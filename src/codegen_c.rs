@@ -56,6 +56,348 @@ const RUNTIME_NAMES: &[&str] = &[
     "system",
 ];
 
+/// Runtime reflection helpers (unreleased, language-gaps A4), emitted only
+/// when `used_reflect` is set. No header is included: allocation, copying and
+/// formatting go through the same `__builtin_*` surface the rest of the
+/// generated C uses. Every fallible lookup reports through the ordinary
+/// `ax_err_msg` / `ax_err_pending` slot, so a dynamic field name, index,
+/// variant or kind that does not match is a CATCHABLE runtime error — never
+/// a misread union or an out-of-bounds read.
+const REFLECT_HELPERS: &str = r##"/* runtime reflection helpers: descriptors -> answers.
+   Error reporting is FIRST-ERROR-WINS: once a lookup has set the slot, a
+   later operation in the same expression must not overwrite the message
+   with a derived wrong-kind error (it still returns its safe fallback). */
+static void ax_reflect_err(const char* msg) { if (!ax_err_pending) { ax_err_msg = (char*)msg; ax_err_pending = 1; } }
+static void ax_reflect_err2(const char* a, const char* b, const char* c) {
+    if (ax_err_pending) return;
+    unsigned long long la = (unsigned long long)__builtin_strlen(a);
+    unsigned long long lb = (unsigned long long)__builtin_strlen(b);
+    unsigned long long lc = (unsigned long long)__builtin_strlen(c);
+    char* buf = (char*)__builtin_malloc(la + lb + lc + 1);
+    __builtin_memcpy(buf, a, la);
+    __builtin_memcpy(buf + la, b, lb);
+    __builtin_memcpy(buf + la + lb, c, lc);
+    buf[la + lb + lc] = 0;
+    ax_err_msg = buf; ax_err_pending = 1;
+}
+static void ax_reflect_err_index(const char* what, long long i, const struct ax_typeinfo* t) {
+    if (ax_err_pending) return;
+    char* buf = (char*)__builtin_malloc(192);
+    __builtin_snprintf(buf, 192, "reflection: %s index %lld is out of range for type %s", what, i, t->name);
+    ax_err_msg = buf; ax_err_pending = 1;
+}
+static void ax_reflect_err_field(const char* name, const struct ax_typeinfo* t) {
+    if (ax_err_pending) return;
+    char* buf = (char*)__builtin_malloc(256);
+    __builtin_snprintf(buf, 256, "reflection: no field '%s' on type %s", name, t->name);
+    ax_err_msg = buf; ax_err_pending = 1;
+}
+static void ax_reflect_err_kind(const char* what, const char* want, const char* got) {
+    if (ax_err_pending) return;
+    char* buf = (char*)__builtin_malloc(256);
+    __builtin_snprintf(buf, 256, "reflection: %s requires a field of kind '%s', found '%s'", what, want, got);
+    ax_err_msg = buf; ax_err_pending = 1;
+}
+static const struct ax_fieldinfo* ax_ti_field_by_name(const struct ax_typeinfo* t, char* name) {
+    for (long long i = 0; i < t->field_count; i++)
+        if (__builtin_strcmp(t->fields[i].name, name) == 0) return &t->fields[i];
+    return 0;
+}
+static const struct ax_fieldinfo* ax_ti_field_at(const struct ax_typeinfo* t, long long i) {
+    if (i < 0 || i >= t->field_count) { ax_reflect_err_index("field", i, t); return 0; }
+    return &t->fields[i];
+}
+static const struct ax_variantinfo* ax_ti_variant_at(const struct ax_typeinfo* t, long long i) {
+    if (i < 0 || i >= t->variant_count) { ax_reflect_err_index("variant", i, t); return 0; }
+    return &t->variants[i];
+}
+static const struct ax_fieldinfo* ax_ti_variant_field_at(const struct ax_typeinfo* t, long long vi, long long fi) {
+    const struct ax_variantinfo* v = ax_ti_variant_at(t, vi);
+    if (!v) return 0;
+    if (fi < 0 || fi >= v->field_count) { ax_reflect_err_index("variant field", fi, t); return 0; }
+    return &v->fields[fi];
+}
+static char* ax_ti_name(const struct ax_typeinfo* t) { return t->name; }
+static char* ax_ti_kind(const struct ax_typeinfo* t) { return t->kind; }
+static long long ax_ti_size(const struct ax_typeinfo* t) { return t->size; }
+static long long ax_ti_field_count(const struct ax_typeinfo* t) { return t->field_count; }
+static char* ax_ti_field_name(const struct ax_typeinfo* t, long long i) {
+    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);
+    return f ? f->name : "";
+}
+static char* ax_ti_field_kind(const struct ax_typeinfo* t, long long i) {
+    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);
+    return f ? f->type->kind : "";
+}
+static const struct ax_typeinfo* ax_ti_field_type(const struct ax_typeinfo* t, long long i) {
+    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);
+    return f ? f->type : t;
+}
+static long long ax_ti_field_index(const struct ax_typeinfo* t, char* name) {
+    const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);
+    return f ? (long long)(f - t->fields) : -1;
+}
+static long long ax_ti_variant_count(const struct ax_typeinfo* t) { return t->variant_count; }
+static char* ax_ti_variant_name(const struct ax_typeinfo* t, long long i) {
+    const struct ax_variantinfo* v = ax_ti_variant_at(t, i);
+    return v ? v->name : "";
+}
+static long long ax_ti_variant_arity(const struct ax_typeinfo* t, long long i) {
+    const struct ax_variantinfo* v = ax_ti_variant_at(t, i);
+    return v ? v->field_count : 0;
+}
+static char* ax_ti_variant_field_name(const struct ax_typeinfo* t, long long vi, long long fi) {
+    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);
+    return f ? f->name : "";
+}
+static char* ax_ti_variant_field_kind(const struct ax_typeinfo* t, long long vi, long long fi) {
+    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);
+    return f ? f->type->kind : "";
+}
+static const struct ax_typeinfo* ax_ti_variant_field_type(const struct ax_typeinfo* t, long long vi, long long fi) {
+    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);
+    return f ? f->type : t;
+}
+static long long ax_ti_variant_index(const struct ax_typeinfo* t, char* name) {
+    for (long long i = 0; i < t->variant_count; i++)
+        if (__builtin_strcmp(t->variants[i].name, name) == 0) return i;
+    return -1;
+}
+static const struct ax_typeinfo* ax_ti_elem_type(const struct ax_typeinfo* t) {
+    if (!t->elem) {
+        ax_reflect_err2("reflection: elem_type requires an array, dict, set or nullable, found kind '", t->kind, "'");
+        return t;
+    }
+    return t->elem;
+}
+static long long ax_ti_array_len(const struct ax_typeinfo* t) { return t->array_len; }
+static long long ax_ti_tuple_len(const struct ax_typeinfo* t) { return t->tuple_len; }
+static const struct ax_typeinfo* ax_ti_tuple_type(const struct ax_typeinfo* t, long long i) {
+    if (i < 0 || i >= t->tuple_len) {
+        if (t->tuple_len == 0) ax_reflect_err2("reflection: tuple_type requires a tuple, found kind '", t->kind, "'");
+        else ax_reflect_err_index("tuple element", i, t);
+        return t;
+    }
+    return t->tuple_elems[i];
+}
+static long long ax_ti_fn_param_count(const struct ax_typeinfo* t) { return t->param_count; }
+static const struct ax_typeinfo* ax_ti_fn_param_type(const struct ax_typeinfo* t, long long i) {
+    if (i < 0 || i >= t->param_count) {
+        if (t->param_count == 0 && !t->ret) ax_reflect_err2("reflection: fn_param_type requires a function type, found kind '", t->kind, "'");
+        else ax_reflect_err_index("function parameter", i, t);
+        return t;
+    }
+    return t->param_types[i];
+}
+static const struct ax_typeinfo* ax_ti_fn_ret_type(const struct ax_typeinfo* t) {
+    if (!t->ret) {
+        ax_reflect_err2("reflection: fn_ret_type requires a function type, found kind '", t->kind, "'");
+        return t;
+    }
+    return t->ret;
+}
+static void* ax_ti_field_addr(const struct ax_typeinfo* t, void* base, char* name, const char* what, const char* want_kind) {
+    const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);
+    if (!f) { ax_reflect_err_field(name, t); return 0; }
+    if (__builtin_strcmp(f->type->kind, want_kind) != 0) { ax_reflect_err_kind(what, want_kind, f->type->kind); return 0; }
+    return (void*)((char*)base + f->offset);
+}
+static long long ax_ti_get_int(const struct ax_typeinfo* t, void* base, char* name, const char* what) {
+    void* p = ax_ti_field_addr(t, base, name, what, "int");
+    return p ? *(long long*)p : 0;
+}
+static double ax_ti_get_float(const struct ax_typeinfo* t, void* base, char* name, const char* what) {
+    void* p = ax_ti_field_addr(t, base, name, what, "float");
+    return p ? *(double*)p : 0.0;
+}
+static long long ax_ti_get_bool(const struct ax_typeinfo* t, void* base, char* name, const char* what) {
+    void* p = ax_ti_field_addr(t, base, name, what, "bool");
+    return p ? (long long)(*(int*)p) : 0;
+}
+static char* ax_ti_get_str(const struct ax_typeinfo* t, void* base, char* name, const char* what) {
+    void* p = ax_ti_field_addr(t, base, name, what, "string");
+    return p ? *(char**)p : "";
+}
+static void ax_ti_set_int(const struct ax_typeinfo* t, void* base, char* name, long long v) {
+    void* p = ax_ti_field_addr(t, base, name, "set_field_int", "int");
+    if (p) *(long long*)p = v;
+}
+static void ax_ti_set_float(const struct ax_typeinfo* t, void* base, char* name, double v) {
+    void* p = ax_ti_field_addr(t, base, name, "set_field_float", "float");
+    if (p) *(double*)p = v;
+}
+static void ax_ti_set_bool(const struct ax_typeinfo* t, void* base, char* name, long long v) {
+    void* p = ax_ti_field_addr(t, base, name, "set_field_bool", "bool");
+    if (p) *(int*)p = (int)v;
+}
+static void ax_ti_set_str(const struct ax_typeinfo* t, void* base, char* name, char* v) {
+    void* p = ax_ti_field_addr(t, base, name, "set_field_str", "string");
+    if (p) *(char**)p = v;
+}
+static struct ax_reflect* ax_reflect_box(const struct ax_typeinfo* ti, void* src) {
+    struct ax_reflect* r = (struct ax_reflect*)__builtin_malloc(sizeof(struct ax_reflect));
+    r->ti = ti;
+    long long sz = ti->size;
+    r->data = __builtin_malloc((unsigned long long)(sz > 0 ? sz : 1));
+    if (sz > 0) __builtin_memcpy(r->data, src, (unsigned long long)sz);
+    return r;
+}
+static const struct ax_typeinfo* ax_reflect_type(struct ax_reflect* r) { return r->ti; }
+static char* ax_reflect_kind(struct ax_reflect* r) { return r->ti->kind; }
+static long long ax_reflect_int(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "int") != 0) {
+        ax_reflect_err2("reflection: reflect_int requires an int value, found kind '", r->ti->kind, "'");
+        return 0;
+    }
+    return *(long long*)r->data;
+}
+static double ax_reflect_float(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "float") != 0) {
+        ax_reflect_err2("reflection: reflect_float requires a float value, found kind '", r->ti->kind, "'");
+        return 0.0;
+    }
+    return *(double*)r->data;
+}
+static long long ax_reflect_bool(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "bool") != 0) {
+        ax_reflect_err2("reflection: reflect_bool requires a bool value, found kind '", r->ti->kind, "'");
+        return 0;
+    }
+    return (long long)(*(int*)r->data);
+}
+static char* ax_reflect_str(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "string") != 0) {
+        ax_reflect_err2("reflection: reflect_str requires a string value, found kind '", r->ti->kind, "'");
+        return "";
+    }
+    return *(char**)r->data;
+}
+static long long ax_reflect_len(struct ax_reflect* r) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "array") == 0) return t->array_len;
+    if (__builtin_strcmp(t->kind, "tuple") == 0) return t->tuple_len;
+    if (__builtin_strcmp(t->kind, "string") == 0) return (long long)__builtin_strlen(*(char**)r->data);
+    ax_reflect_err2("reflection: reflect_len requires an array, tuple or string, found kind '", t->kind, "'");
+    return 0;
+}
+static long long ax_reflect_variant_index(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "enum") != 0) return -1;
+    return *(long long*)(*(void**)r->data);
+}
+static char* ax_reflect_variant_name(struct ax_reflect* r) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "enum") != 0) {
+        ax_reflect_err2("reflection: reflect_variant_name requires an enum, found kind '", t->kind, "'");
+        return "";
+    }
+    long long tag = *(long long*)(*(void**)r->data);
+    if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index("variant", tag, t); return ""; }
+    return t->variants[tag].name;
+}
+static long long ax_reflect_is_none(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "nullable") != 0) {
+        ax_reflect_err2("reflection: reflect_is_none requires a nullable, found kind '", r->ti->kind, "'");
+        return 0;
+    }
+    return (*(int*)((char*)r->data + r->ti->tag_offset) == 0) ? 1 : 0;
+}
+static struct ax_reflect* ax_reflect_unwrap(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "nullable") != 0) {
+        ax_reflect_err2("reflection: reflect_unwrap requires a nullable, found kind '", r->ti->kind, "'");
+        return r;
+    }
+    if (*(int*)((char*)r->data + r->ti->tag_offset) == 0) {
+        ax_reflect_err("reflection: unwrap of None");
+        return r;
+    }
+    return ax_reflect_box(r->ti->elem, r->data);
+}
+static struct ax_reflect* ax_reflect_field(struct ax_reflect* r, char* name) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "struct") == 0) {
+        const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);
+        if (!f) { ax_reflect_err_field(name, t); return r; }
+        return ax_reflect_box(f->type, (char*)r->data + f->offset);
+    }
+    if (__builtin_strcmp(t->kind, "enum") == 0) {
+        void* e = *(void**)r->data;
+        long long tag = *(long long*)e;
+        if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index("variant", tag, t); return r; }
+        const struct ax_variantinfo* v = &t->variants[tag];
+        for (long long i = 0; i < v->field_count; i++)
+            if (__builtin_strcmp(v->fields[i].name, name) == 0)
+                return ax_reflect_box(v->fields[i].type, (char*)e + v->fields[i].offset);
+        ax_reflect_err_field(name, t);
+        return r;
+    }
+    ax_reflect_err2("reflection: reflect_field requires a struct or enum, found kind '", t->kind, "'");
+    return r;
+}
+static struct ax_reflect* ax_reflect_elem(struct ax_reflect* r, long long i) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "array") == 0) {
+        if (i < 0 || i >= t->array_len) { ax_reflect_err_index("array element", i, t); return r; }
+        return ax_reflect_box(t->elem, (char*)r->data + i * t->elem->size);
+    }
+    if (__builtin_strcmp(t->kind, "tuple") == 0) {
+        if (i < 0 || i >= t->tuple_len) { ax_reflect_err_index("tuple element", i, t); return r; }
+        return ax_reflect_box(t->tuple_elems[i], (char*)r->data + t->tuple_offsets[i]);
+    }
+    ax_reflect_err2("reflection: reflect_elem requires an array or tuple, found kind '", t->kind, "'");
+    return r;
+}
+static struct ax_reflect* ax_reflect_variant_field(struct ax_reflect* r, long long i) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "enum") != 0) {
+        ax_reflect_err2("reflection: reflect_variant_field requires an enum, found kind '", t->kind, "'");
+        return r;
+    }
+    void* e = *(void**)r->data;
+    long long tag = *(long long*)e;
+    if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index("variant", tag, t); return r; }
+    const struct ax_variantinfo* v = &t->variants[tag];
+    if (i < 0 || i >= v->field_count) { ax_reflect_err_index("variant field", i, t); return r; }
+    return ax_reflect_box(v->fields[i].type, (char*)e + v->fields[i].offset);
+}
+static long long ax_reflect_has_field(struct ax_reflect* r, char* name) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "struct") == 0) return ax_ti_field_by_name(t, name) != 0;
+    if (__builtin_strcmp(t->kind, "enum") == 0) {
+        void* e = *(void**)r->data;
+        long long tag = *(long long*)e;
+        if (tag < 0 || tag >= t->variant_count) return 0;
+        const struct ax_variantinfo* v = &t->variants[tag];
+        for (long long i = 0; i < v->field_count; i++)
+            if (__builtin_strcmp(v->fields[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+static void ax_reflect_set_field(struct ax_reflect* r, char* name, struct ax_reflect* v) {
+    const struct ax_typeinfo* t = r->ti;
+    const struct ax_fieldinfo* f = 0;
+    void* base = 0;
+    if (__builtin_strcmp(t->kind, "struct") == 0) {
+        f = ax_ti_field_by_name(t, name);
+        base = (void*)r->data;
+    } else if (__builtin_strcmp(t->kind, "enum") == 0) {
+        void* e = *(void**)r->data;
+        long long tag = *(long long*)e;
+        if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index("variant", tag, t); return; }
+        const struct ax_variantinfo* var = &t->variants[tag];
+        for (long long i = 0; i < var->field_count; i++)
+            if (__builtin_strcmp(var->fields[i].name, name) == 0) f = &var->fields[i];
+        base = e;
+    } else {
+        ax_reflect_err2("reflection: reflect_set_field requires a struct or enum, found kind '", t->kind, "'");
+        return;
+    }
+    if (!f) { ax_reflect_err_field(name, t); return; }
+    if (f->type != v->ti) { ax_reflect_err("reflection: reflect_set_field value has a different type than the field"); return; }
+    __builtin_memcpy((char*)base + f->offset, v->data, (unsigned long long)f->type->size);
+}
+
+"##;
+
 struct FnSig {
     c_name: String,
     ret: Type,
@@ -222,6 +564,11 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
     fn walk_expr(e: &Expr, raised: &mut bool, calls: &mut Vec<String>) {
         match e {
             Expr::Call { name, args, .. } => {
+                // a fallible reflection builtin reports through the error
+                // slot, so its caller is a raiser (unreleased, A4)
+                if crate::reflection::may_raise(name) {
+                    *raised = true;
+                }
                 calls.push(name.clone());
                 for a in args {
                     walk_expr(&a.value, raised, calls);
@@ -905,6 +1252,11 @@ struct GenC<'a> {
     /// An enum value is a HEAP HANDLE `struct ax_enum_<name>*` whose first
     /// word is the variant index, so recursion is fine.
     enums: HashMap<String, Vec<(String, Vec<Type>)>, FastBuild>,
+    /// enum name -> per-variant field NAMES (parallel to `enums`), kept for
+    /// the reflection metadata only: the emitter itself addresses variant
+    /// fields positionally (`f0`, `f1`, ...), while reflection reports the
+    /// names the declaration spelled.
+    enum_field_names: HashMap<String, Vec<Vec<String>>, FastBuild>,
     /// the `ax_any*` runtime helpers are needed (unreleased, B1)
     used_any: bool,
     /// an `enum` value appears (unreleased, B1): emit the ax_enum_* types
@@ -917,6 +1269,23 @@ struct GenC<'a> {
     /// validated `(trait, struct)` impl pairs in declaration order: the list
     /// of vtable/box/shims `trait_defs_text` emits.
     impls: Vec<(String, String)>,
+    /// runtime reflection (unreleased, language-gaps A4): a reflection
+    /// builtin or the `TypeInfo` / `ReflectValue` type was actually used.
+    /// Gates the whole metadata table + helper block, so a program that
+    /// never reflects emits byte-identical C (and no error slot).
+    used_reflect: bool,
+    /// reflection type registry: canonical type key -> descriptor id. Ids are
+    /// handed out in first-use order while bodies are emitted, which is
+    /// deterministic (AST emission order, no hash iteration).
+    reflect_ids: BTreeMap<String, usize>,
+    /// descriptor id -> type
+    reflect_list: Vec<Type>,
+    /// ids boxed by `reflect(x)`: each needs an `ax_reflect_make_<id>` helper
+    /// that takes its value BY VALUE (so a temporary needs no address)
+    reflect_boxed: BTreeSet<usize>,
+    /// struct ids used by `get_field_*`: each needs the four by-value getter
+    /// shims (`ax_reflect_get_<kind>_<id>`)
+    reflect_getters: BTreeSet<usize>,
 }
 
 impl<'a> GenC<'a> {
@@ -978,10 +1347,16 @@ impl<'a> GenC<'a> {
             try_with_marks: Vec::new(),
             loop_with_marks: Vec::new(),
             enums: HashMap::default(),
+            enum_field_names: HashMap::default(),
             used_any: false,
             used_enum: false,
             traits: BTreeMap::new(),
             impls: Vec::new(),
+            used_reflect: false,
+            reflect_ids: BTreeMap::new(),
+            reflect_list: Vec::new(),
+            reflect_boxed: BTreeSet::new(),
+            reflect_getters: BTreeSet::new(),
         };
         for t in &program.traits {
             // the receiver is parameter 0 (always the trait itself); the
@@ -1014,6 +1389,12 @@ impl<'a> GenC<'a> {
                 .map(|v| (v.name.clone(), v.fields.iter().map(|f| f.ty.clone()).collect()))
                 .collect();
             g.enums.insert(e.name.clone(), variants);
+            let vnames: Vec<Vec<String>> = e
+                .variants
+                .iter()
+                .map(|v| v.fields.iter().map(|f| f.name.clone()).collect())
+                .collect();
+            g.enum_field_names.insert(e.name.clone(), vnames);
         }
         // reserved must be complete before any c_ident call renders a name
         for k in C_KEYWORDS {
@@ -1168,6 +1549,11 @@ impl<'a> GenC<'a> {
             Type::Ref(inner) => format!("r{}", Self::type_token(inner)),
             // `y` for Any (unreleased, B1): one runtime representation
             Type::Any => "y".to_string(),
+            // `q` for TypeInfo, `j` for ReflectValue (unreleased, A4): both
+            // are pointer handles; the tokens must not collide with the
+            // other type tokens (they do not: none uses q or j)
+            Type::TypeInfo => "q".to_string(),
+            Type::ReflectValue => "j".to_string(),
             Type::Struct(n) => n.clone(),
             // a tuple typedef is named after its element types, so two
             // structurally equal tuples share one C type
@@ -1279,6 +1665,18 @@ impl<'a> GenC<'a> {
             // vtable slots name the concrete impl functions).
             Type::Struct(n) if self.traits.contains_key(n) => {
                 format!("struct ax_trait_{}*", self.c_ident(n))
+            }
+            // runtime reflection (unreleased, language-gaps A4): an opaque
+            // runtime type descriptor handle and a boxed any-value handle.
+            // Both are C pointers; entering either type is what turns the
+            // metadata block on.
+            Type::TypeInfo => {
+                self.used_reflect = true;
+                "const struct ax_typeinfo*".to_string()
+            }
+            Type::ReflectValue => {
+                self.used_reflect = true;
+                "struct ax_reflect*".to_string()
             }
             // an enum is a HEAP HANDLE whose first word is the variant tag
             // (unreleased, B1); the struct is non-recursive by value because
@@ -1419,6 +1817,404 @@ impl<'a> GenC<'a> {
         name
     }
 
+    // ---- runtime reflection (unreleased, language-gaps A4) ----
+
+    /// A unique, unambiguous key for a type in the reflection registry.
+    /// NOT `type_token`: that maps int and bool to the same C token (`i`),
+    /// while the metadata table must tell them apart (names, kinds, sizes).
+    fn reflect_key(t: &Type) -> String {
+        match t {
+            Type::Int => "int".into(),
+            Type::Float => "float".into(),
+            Type::Bool => "bool".into(),
+            Type::Str => "string".into(),
+            Type::Void => "void".into(),
+            Type::None => "none".into(),
+            Type::Any => "any".into(),
+            Type::TypeInfo => "typeinfo".into(),
+            Type::ReflectValue => "reflectvalue".into(),
+            Type::Struct(n) => format!("struct:{n}"),
+            Type::Opt(i) => format!("opt({})", Self::reflect_key(i)),
+            Type::Dict(i) => format!("dict({})", Self::reflect_key(i)),
+            Type::Set(i) => format!("set({})", Self::reflect_key(i)),
+            Type::Array { elem, len } => format!("array({},{len})", Self::reflect_key(elem)),
+            Type::Ref(i) => format!("ref({})", Self::reflect_key(i)),
+            Type::Tuple(es) => {
+                let mut s = String::from("tuple(");
+                for (i, e) in es.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&Self::reflect_key(e));
+                }
+                s.push(')');
+                s
+            }
+            Type::FnPtr { ret, params } => {
+                let mut s = String::from("fn(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&Self::reflect_key(p));
+                }
+                s.push_str(")->");
+                s.push_str(&Self::reflect_key(ret));
+                s
+            }
+            // closures (unreleased, language-gaps C2) are a distinct type
+            // (a callable value carrying an environment), so they get their
+            // own key/kind; the signature metadata below still treats them
+            // as function-like (parameter types + return type).
+            Type::Closure { ret, params } => {
+                let mut s = String::from("closure(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&Self::reflect_key(p));
+                }
+                s.push_str(")->");
+                s.push_str(&Self::reflect_key(ret));
+                s
+            }
+        }
+    }
+
+    /// Register `t` and every type its metadata mentions; answer its id.
+    ///
+    /// Registration runs while function bodies are emitted and forces the C
+    /// representation into existence (`c_type` / `register_type`) BEFORE
+    /// `assemble` builds `type_defs_text` — the metadata block is emitted
+    /// after the type definitions, so a metadata-only mention of an array /
+    /// tuple / nullable / dict / set type must already have its typedef or
+    /// struct registered.
+    ///
+    /// Ids are handed out in first-use order. Every later step iterates with
+    /// `0..reflect_list.len()` (a Vec), never over a hash map, so the emitted
+    /// C is deterministic across runs.
+    fn reflect_register(&mut self, t: &Type) -> Result<usize, String> {
+        let key = Self::reflect_key(t);
+        if let Some(id) = self.reflect_ids.get(&key) {
+            return Ok(*id);
+        }
+        let id = self.reflect_list.len();
+        self.reflect_ids.insert(key, id);
+        self.reflect_list.push(t.clone());
+        let _ = self.c_type(t);
+        self.register_type(t);
+        match t {
+            Type::Struct(n) => {
+                if let Some(variants) = self.enums.get(n).cloned() {
+                    for (_, fields) in &variants {
+                        for ft in fields {
+                            self.reflect_register(ft)?;
+                        }
+                    }
+                } else if let Some(fields) = self.struct_fields.get(n).cloned() {
+                    for (_, ft) in &fields {
+                        self.reflect_register(ft)?;
+                    }
+                }
+            }
+            Type::Array { elem, .. } => {
+                self.reflect_register(elem)?;
+            }
+            Type::Tuple(elems) => {
+                for e in elems {
+                    self.reflect_register(e)?;
+                }
+            }
+            Type::Opt(inner) | Type::Dict(inner) | Type::Set(inner) | Type::Ref(inner) => {
+                self.reflect_register(inner)?;
+            }
+            Type::FnPtr { ret, params } | Type::Closure { ret, params } => {
+                self.reflect_register(ret)?;
+                for p in params {
+                    self.reflect_register(p)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(id)
+    }
+
+    /// The metadata `kind` string for a registered type. Scalars use the
+    /// same spelling `any_tag` has always answered ("int", "float", "bool",
+    /// "string"); declared types and containers get their structural kind.
+    fn reflect_kind_of(&self, t: &Type) -> &'static str {
+        match t {
+            Type::Int => "int",
+            Type::Float => "float",
+            Type::Bool => "bool",
+            Type::Str => "string",
+            Type::Void => "void",
+            Type::None => "none",
+            Type::Any => "any",
+            Type::TypeInfo => "typeinfo",
+            Type::ReflectValue => "reflectvalue",
+            Type::Struct(n) => {
+                if self.enums.contains_key(n) {
+                    "enum"
+                } else {
+                    "struct"
+                }
+            }
+            Type::Opt(_) => "nullable",
+            Type::Dict(_) => "dict",
+            Type::Set(_) => "set",
+            Type::Array { .. } => "array",
+            Type::Tuple(_) => "tuple",
+            Type::FnPtr { .. } => "fn",
+            Type::Closure { .. } => "closure",
+            Type::Ref(_) => "ref",
+        }
+    }
+
+    /// The C expression for the byte size of a registered type's value
+    /// representation (mirrors `sizeof(T)`; the void/None placeholders are
+    /// only reachable through a function signature's return type).
+    fn reflect_size_expr(&mut self, t: &Type) -> String {
+        match t {
+            Type::Void => "0".to_string(),
+            _ => format!("(long long)sizeof({})", self.c_type(t)),
+        }
+    }
+
+    /// The lookup id of a type that `reflect_register` has already walked.
+    fn reflect_id_of(&self, t: &Type) -> Result<usize, String> {
+        let key = Self::reflect_key(t);
+        self.reflect_ids
+            .get(&key)
+            .copied()
+            .ok_or_else(|| format!("internal error: reflection type '{key}' was not registered"))
+    }
+
+    /// The metadata tables, the runtime helpers and the per-type shims.
+    /// Emitted only when `used_reflect` is set; a program that never
+    /// reflects emits none of this text and no error slot.
+    fn reflect_defs_text(&mut self) -> Result<String, String> {
+        let n = self.reflect_list.len();
+        let mut out = String::new();
+        out.push_str(
+            "/* ---- runtime reflection (unreleased, language-gaps A4) ----\n   \
+             Metadata lives in static tables, so every query below is a real\n   \
+             run-time lookup of a descriptor value — never a compile-time\n   \
+             constant pasted into the call site. */\n",
+        );
+        out.push_str("struct ax_typeinfo;\nstruct ax_fieldinfo;\nstruct ax_variantinfo;\n");
+        out.push_str("struct ax_fieldinfo { char* name; const struct ax_typeinfo* type; long long offset; };\n");
+        out.push_str("struct ax_variantinfo { char* name; long long field_count; const struct ax_fieldinfo* fields; };\n");
+        out.push_str(
+            "struct ax_typeinfo {\n    \
+             char* name;\n    char* kind;\n    long long size;\n    \
+             long long field_count;\n    const struct ax_fieldinfo* fields;\n    \
+             long long variant_count;\n    const struct ax_variantinfo* variants;\n    \
+             const struct ax_typeinfo* elem;\n    long long array_len;\n    \
+             long long tuple_len;\n    const struct ax_typeinfo* const* tuple_elems;\n    \
+             const long long* tuple_offsets;\n    long long param_count;\n    \
+             const struct ax_typeinfo* const* param_types;\n    \
+             const struct ax_typeinfo* ret;\n    long long tag_offset;\n};\n",
+        );
+        out.push_str("struct ax_reflect { const struct ax_typeinfo* ti; void* data; };\n\n");
+        // Tentative definitions first: any descriptor may point at any other
+        // (enums are recursive), and a pointer to an incomplete object is a
+        // valid static initializer in C. The real definitions follow.
+        for id in 0..n {
+            out.push_str(&format!("static const struct ax_typeinfo ax_ti_{id};\n"));
+        }
+        if n > 0 {
+            out.push('\n');
+        }
+
+        // 1. field tables: struct fields and enum variant fields
+        for id in 0..n {
+            let t = self.reflect_list[id].clone();
+            let Type::Struct(sname) = &t else { continue };
+            if let Some(variants) = self.enums.get(sname).cloned() {
+                let cname = self.c_ident(sname);
+                let field_names = self.enum_field_names.get(sname).cloned().unwrap_or_default();
+                for (vi, (_, fields)) in variants.iter().enumerate() {
+                    if fields.is_empty() {
+                        continue;
+                    }
+                    let mut entries = Vec::with_capacity(fields.len());
+                    for (fi, fty) in fields.iter().enumerate() {
+                        let fname = field_names
+                            .get(vi)
+                            .and_then(|names| names.get(fi))
+                            .cloned()
+                            .unwrap_or_else(|| format!("f{fi}"));
+                        let fid = self.reflect_id_of(fty)?;
+                        entries.push(format!(
+                            "{{ {}, &ax_ti_{fid}, __builtin_offsetof(struct ax_enum_{cname}, ax_u.v{vi}.f{fi}) }}",
+                            Self::c_string_lit(&fname)
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "static const struct ax_fieldinfo ax_fi_{id}_v{vi}[] = {{ {} }};\n",
+                        entries.join(", ")
+                    ));
+                }
+                let mut ventries = Vec::with_capacity(variants.len());
+                for (vi, (vname, fields)) in variants.iter().enumerate() {
+                    let arr = if fields.is_empty() { "0".to_string() } else { format!("ax_fi_{id}_v{vi}") };
+                    ventries.push(format!("{{ {}, {}, {} }}", Self::c_string_lit(vname), fields.len(), arr));
+                }
+                out.push_str(&format!(
+                    "static const struct ax_variantinfo ax_vi_{id}[] = {{ {} }};\n",
+                    ventries.join(", ")
+                ));
+            } else if let Some(fields) = self.struct_fields.get(sname).cloned() {
+                if fields.is_empty() {
+                    continue;
+                }
+                let cname = self.c_ident(sname);
+                let mut entries = Vec::with_capacity(fields.len());
+                for (fname, fty) in &fields {
+                    let fid = self.reflect_id_of(fty)?;
+                    let cf = self.c_ident(fname);
+                    entries.push(format!(
+                        "{{ {}, &ax_ti_{fid}, __builtin_offsetof(struct {cname}, {cf}) }}",
+                        Self::c_string_lit(fname)
+                    ));
+                }
+                out.push_str(&format!(
+                    "static const struct ax_fieldinfo ax_fi_{id}[] = {{ {} }};\n",
+                    entries.join(", ")
+                ));
+            }
+        }
+
+        // 2. tuple element descriptor arrays + byte-offset arrays
+        for id in 0..n {
+            let t = self.reflect_list[id].clone();
+            let Type::Tuple(elems) = &t else { continue };
+            let tname = format!("ax_tuple_{}", Self::type_token(&t));
+            let mut pents = Vec::with_capacity(elems.len());
+            let mut oents = Vec::with_capacity(elems.len());
+            for (i, e) in elems.iter().enumerate() {
+                let eid = self.reflect_id_of(e)?;
+                pents.push(format!("&ax_ti_{eid}"));
+                oents.push(format!("__builtin_offsetof({tname}, _{i})"));
+            }
+            out.push_str(&format!(
+                "static const struct ax_typeinfo* const ax_te_{id}[] = {{ {} }};\n",
+                pents.join(", ")
+            ));
+            out.push_str(&format!(
+                "static const long long ax_to_{id}[] = {{ {} }};\n",
+                oents.join(", ")
+            ));
+        }
+
+        // 3. function-type parameter descriptor arrays
+        for id in 0..n {
+            let t = self.reflect_list[id].clone();
+            let (Type::FnPtr { params, .. } | Type::Closure { params, .. }) = &t else { continue };
+            if params.is_empty() {
+                continue;
+            }
+            let mut pents = Vec::with_capacity(params.len());
+            for p in params {
+                let pid = self.reflect_id_of(p)?;
+                pents.push(format!("&ax_ti_{pid}"));
+            }
+            out.push_str(&format!(
+                "static const struct ax_typeinfo* const ax_fp_{id}[] = {{ {} }};\n",
+                pents.join(", ")
+            ));
+        }
+
+        // 4. the descriptors themselves
+        for id in 0..n {
+            let t = self.reflect_list[id].clone();
+            let name = format!("{t}");
+            let kind = self.reflect_kind_of(&t);
+            let size = self.reflect_size_expr(&t);
+            let mut init = format!(
+                ".name = {}, .kind = {}, .size = {size}",
+                Self::c_string_lit(&name),
+                Self::c_string_lit(kind)
+            );
+            match &t {
+                Type::Struct(sname) if self.enums.contains_key(sname) => {
+                    let count = self.enums.get(sname).map(|e| e.len()).unwrap_or(0);
+                    init.push_str(&format!(", .variant_count = {count}, .variants = ax_vi_{id}"));
+                }
+                Type::Struct(sname) => {
+                    let count = self.struct_fields.get(sname).map(|f| f.len()).unwrap_or(0);
+                    if count > 0 {
+                        init.push_str(&format!(", .field_count = {count}, .fields = ax_fi_{id}"));
+                    }
+                }
+                Type::Array { elem, len } => {
+                    let eid = self.reflect_id_of(elem)?;
+                    init.push_str(&format!(", .elem = &ax_ti_{eid}, .array_len = {len}"));
+                }
+                Type::Dict(inner) | Type::Set(inner) => {
+                    let iid = self.reflect_id_of(inner)?;
+                    init.push_str(&format!(", .elem = &ax_ti_{iid}"));
+                }
+                Type::Opt(inner) => {
+                    let iid = self.reflect_id_of(inner)?;
+                    let inner_tok = Self::type_token(inner);
+                    init.push_str(&format!(
+                        ", .elem = &ax_ti_{iid}, .tag_offset = __builtin_offsetof(struct ax_opt_{inner_tok}, has)"
+                    ));
+                }
+                Type::Tuple(elems) => {
+                    init.push_str(&format!(
+                        ", .tuple_len = {}, .tuple_elems = ax_te_{id}, .tuple_offsets = ax_to_{id}",
+                        elems.len()
+                    ));
+                }
+                Type::FnPtr { ret, params } | Type::Closure { ret, params } => {
+                    let rid = self.reflect_id_of(ret)?;
+                    init.push_str(&format!(", .param_count = {}, .ret = &ax_ti_{rid}", params.len()));
+                    if !params.is_empty() {
+                        init.push_str(&format!(", .param_types = ax_fp_{id}"));
+                    }
+                }
+                _ => {}
+            }
+            out.push_str(&format!("static const struct ax_typeinfo ax_ti_{id} = {{ {init} }};\n"));
+        }
+        out.push('\n');
+
+        // 5. runtime helpers: every lookup validates the runtime index /
+        // name / kind and reports through the ordinary catchable error slot.
+        out.push_str(REFLECT_HELPERS);
+
+        // 6. per-type by-value box helpers for `reflect(x)`: a C function
+        // parameter is a copy, so a struct literal or call result needs no
+        // address at the call site.
+        let boxed: Vec<usize> = self.reflect_boxed.iter().copied().collect();
+        for id in boxed {
+            let t = self.reflect_list[id].clone();
+            let param = self.c_decl(&t, "v");
+            out.push_str(&format!(
+                "static struct ax_reflect* ax_reflect_make_{id}({param}) {{\n    return ax_reflect_box(&ax_ti_{id}, (void*)&v);\n}}\n"
+            ));
+        }
+        // 7. per-struct by-value getter shims for `get_field_*`
+        let getter_ids: Vec<usize> = self.reflect_getters.iter().copied().collect();
+        for id in getter_ids {
+            let Type::Struct(sname) = self.reflect_list[id].clone() else {
+                return Err("internal error: a getter shim was requested for a non-struct type".into());
+            };
+            let cname = self.c_ident(&sname);
+            out.push_str(&format!(
+                "static long long ax_reflect_get_int_{id}(struct {cname} v, char* name) {{ return ax_ti_get_int(&ax_ti_{id}, (void*)&v, name, \"get_field_int\"); }}\n\
+                 static double ax_reflect_get_float_{id}(struct {cname} v, char* name) {{ return ax_ti_get_float(&ax_ti_{id}, (void*)&v, name, \"get_field_float\"); }}\n\
+                 static long long ax_reflect_get_bool_{id}(struct {cname} v, char* name) {{ return ax_ti_get_bool(&ax_ti_{id}, (void*)&v, name, \"get_field_bool\"); }}\n\
+                 static char* ax_reflect_get_str_{id}(struct {cname} v, char* name) {{ return ax_ti_get_str(&ax_ti_{id}, (void*)&v, name, \"get_field_str\"); }}\n"
+            ));
+        }
+        out.push('\n');
+        Ok(out)
+    }
+
     // ---- module assembly ----
 
     fn assemble(mut self, protos: Vec<String>, bodies: Vec<String>) -> Result<String, String> {
@@ -1437,6 +2233,12 @@ impl<'a> GenC<'a> {
         // the `ax_any_*` accessors report a wrong-tag read through the slot
         // (unreleased, B1)
         if self.used_any {
+            self.used_err = true;
+        }
+        // runtime reflection (unreleased, A4): the dynamic field/index/kind
+        // checks report through the same slot, so the statics and the main
+        // wrapper check are needed whenever reflection is in play
+        if self.used_reflect {
             self.used_err = true;
         }
         let main_ret = self.sigs["main"].ret.clone();
@@ -1517,6 +2319,16 @@ impl<'a> GenC<'a> {
                  return a->ax_v.s;\n}\n\n",
             );
             self.used_err = true;
+        }
+
+        if self.used_reflect {
+            // runtime reflection (unreleased, language-gaps A4): the metadata
+            // tables, helpers and per-type shims. Emitted only when used, so
+            // a program without reflection emits byte-identical C and no
+            // error slot.
+            let rtext = self.reflect_defs_text()?;
+            s.push_str(&rtext);
+            s.push('\n');
         }
 
         // closure helpers (unreleased, C2) may be called from any later
@@ -2739,6 +3551,9 @@ fn block_returns_all(block: &Block) -> bool {
         }
         match e {
             Expr::Call { name, args, .. } => {
+                if crate::reflection::may_raise(name) {
+                    return true;
+                }
                 if self.fn_raises.contains(name) || matches!(self.locals.get(name), Some(Type::FnPtr { .. })) {
                     return true;
                 }
@@ -4408,12 +5223,216 @@ fn block_returns_all(block: &Block) -> bool {
         Ok(Type::Struct(name.to_string()))
     }
 
+    /// Runtime reflection (unreleased, language-gaps A4) builtins. Returns
+    /// `Ok(None)` when `name` is not a reflection builtin, so the ordinary
+    /// call machinery keeps handling every other call unchanged.
+    fn emit_reflect_call(&mut self, name: &str, args: &[Arg]) -> Result<Option<Type>, String> {
+        if !crate::reflection::is_builtin(name) {
+            return Ok(None);
+        }
+        // `type_of(value)`: the operand is evaluated for its effects and the
+        // answer is the static descriptor's address — a real runtime handle
+        // the program can store, pass around, compare and query later.
+        // `(void)(expr)` is valid C for every value type, aggregates and
+        // function designators included.
+        if name == "type_of" {
+            let t = self.hint(&args[0].value)?;
+            let id = self.reflect_register(&t)?;
+            self.used_reflect = true;
+            self.out.push_str("((void)(");
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push_str(&format!("), &ax_ti_{id})"));
+            return Ok(Some(Type::TypeInfo));
+        }
+        // `reflect(value)`: box a copy of the value together with its
+        // descriptor. A per-type helper takes the value BY VALUE, so a
+        // struct/array literal or call result needs no address at the call.
+        if name == "reflect" {
+            let t = self.hint(&args[0].value)?;
+            let id = self.reflect_register(&t)?;
+            self.used_reflect = true;
+            self.reflect_boxed.insert(id);
+            self.out.push_str(&format!("ax_reflect_make_{id}("));
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push(')');
+            return Ok(Some(Type::ReflectValue));
+        }
+        // value-level struct field access: the struct is read by a by-value
+        // shim, so any struct expression works (temporary, narrowed nullable
+        // read, call result); the field NAME is runtime data.
+        if matches!(name, "has_field" | "get_field_int" | "get_field_float" | "get_field_bool" | "get_field_str") {
+            let t = self.hint(&args[0].value)?;
+            let Type::Struct(sname) = &t else {
+                return Err(format!("internal error: {name} on {t} at codegen"));
+            };
+            if self.enums.contains_key(sname) {
+                return Err(format!("internal error: {name} on enum {sname} at codegen"));
+            }
+            let id = self.reflect_register(&t)?;
+            self.used_reflect = true;
+            if name == "has_field" {
+                // evaluates the value for its effects, then asks the metadata
+                // table whether the struct has that field
+                self.out.push_str("((void)(");
+                self.emit_expr_inner(&args[0].value)?;
+                self.out.push_str(&format!("), (ax_ti_field_index(&ax_ti_{id}, "));
+                self.emit_expr_inner(&args[1].value)?;
+                self.out.push_str(") >= 0))");
+                return Ok(Some(Type::Bool));
+            }
+            self.reflect_getters.insert(id);
+            let helper = match name {
+                "get_field_int" => format!("ax_reflect_get_int_{id}"),
+                "get_field_float" => format!("ax_reflect_get_float_{id}"),
+                "get_field_bool" => format!("ax_reflect_get_bool_{id}"),
+                _ => format!("ax_reflect_get_str_{id}"),
+            };
+            self.out.push_str(&helper);
+            self.out.push('(');
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push_str(", ");
+            self.emit_expr_inner(&args[1].value)?;
+            self.out.push(')');
+            let ret = match name {
+                "get_field_int" => Type::Int,
+                "get_field_float" => Type::Float,
+                "get_field_bool" => Type::Bool,
+                _ => Type::Str,
+            };
+            return Ok(Some(ret));
+        }
+        // set_field_*: the checker proved the first argument is a struct
+        // lvalue, so `&(lvalue)` is a genuine address of the caller's slot.
+        if matches!(name, "set_field_int" | "set_field_float" | "set_field_bool" | "set_field_str") {
+            let t = self.hint(&args[0].value)?;
+            let Type::Struct(sname) = &t else {
+                return Err(format!("internal error: {name} on {t} at codegen"));
+            };
+            if self.enums.contains_key(sname) {
+                return Err(format!("internal error: {name} on enum {sname} at codegen"));
+            }
+            let id = self.reflect_register(&t)?;
+            self.used_reflect = true;
+            let helper = match name {
+                "set_field_int" => "ax_ti_set_int",
+                "set_field_float" => "ax_ti_set_float",
+                "set_field_bool" => "ax_ti_set_bool",
+                _ => "ax_ti_set_str",
+            };
+            self.out.push_str(&format!("{helper}(&ax_ti_{id}, (void*)&("));
+            self.emit_lvalue(&args[0].value)?;
+            self.out.push_str("), ");
+            self.emit_expr_inner(&args[1].value)?;
+            self.out.push_str(", ");
+            self.emit_expr_inner(&args[2].value)?;
+            self.out.push(')');
+            return Ok(Some(Type::Void));
+        }
+        // metadata queries on a TypeInfo: the arguments are a descriptor
+        // pointer plus int/string indexes, so they emit straight through.
+        let query = match name {
+            "type_name" => Some("ax_ti_name"),
+            "type_kind" => Some("ax_ti_kind"),
+            "type_size" => Some("ax_ti_size"),
+            "field_count" => Some("ax_ti_field_count"),
+            "field_name" => Some("ax_ti_field_name"),
+            "field_kind" => Some("ax_ti_field_kind"),
+            "field_type" => Some("ax_ti_field_type"),
+            "field_index" => Some("ax_ti_field_index"),
+            "variant_count" => Some("ax_ti_variant_count"),
+            "variant_name" => Some("ax_ti_variant_name"),
+            "variant_arity" => Some("ax_ti_variant_arity"),
+            "variant_field_name" => Some("ax_ti_variant_field_name"),
+            "variant_field_kind" => Some("ax_ti_variant_field_kind"),
+            "variant_field_type" => Some("ax_ti_variant_field_type"),
+            "variant_index" => Some("ax_ti_variant_index"),
+            "elem_type" => Some("ax_ti_elem_type"),
+            "array_len" => Some("ax_ti_array_len"),
+            "tuple_len" => Some("ax_ti_tuple_len"),
+            "tuple_type" => Some("ax_ti_tuple_type"),
+            "fn_param_count" => Some("ax_ti_fn_param_count"),
+            "fn_param_type" => Some("ax_ti_fn_param_type"),
+            "fn_ret_type" => Some("ax_ti_fn_ret_type"),
+            _ => None,
+        };
+        if let Some(helper) = query {
+            self.used_reflect = true;
+            self.out.push_str(helper);
+            self.out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.emit_expr_inner(&a.value)?;
+            }
+            self.out.push(')');
+            let ret = match name {
+                "type_name" | "type_kind" | "field_name" | "field_kind" | "variant_name"
+                | "variant_field_name" | "variant_field_kind" => Type::Str,
+                "field_type" | "variant_field_type" | "elem_type" | "tuple_type" | "fn_param_type"
+                | "fn_ret_type" => Type::TypeInfo,
+                _ => Type::Int,
+            };
+            return Ok(Some(ret));
+        }
+        // boxed ReflectValue accessors: handles and scalars, emitted straight
+        // through to the matching helper.
+        let rv = match name {
+            "reflect_type" => Some("ax_reflect_type"),
+            "reflect_kind" => Some("ax_reflect_kind"),
+            "reflect_int" => Some("ax_reflect_int"),
+            "reflect_float" => Some("ax_reflect_float"),
+            "reflect_bool" => Some("ax_reflect_bool"),
+            "reflect_str" => Some("ax_reflect_str"),
+            "reflect_len" => Some("ax_reflect_len"),
+            "reflect_field" => Some("ax_reflect_field"),
+            "reflect_elem" => Some("ax_reflect_elem"),
+            "reflect_variant_index" => Some("ax_reflect_variant_index"),
+            "reflect_variant_name" => Some("ax_reflect_variant_name"),
+            "reflect_variant_field" => Some("ax_reflect_variant_field"),
+            "reflect_has_field" => Some("ax_reflect_has_field"),
+            "reflect_is_none" => Some("ax_reflect_is_none"),
+            "reflect_unwrap" => Some("ax_reflect_unwrap"),
+            "reflect_set_field" => Some("ax_reflect_set_field"),
+            _ => None,
+        };
+        if let Some(helper) = rv {
+            self.used_reflect = true;
+            self.out.push_str(helper);
+            self.out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.emit_expr_inner(&a.value)?;
+            }
+            self.out.push(')');
+            let ret = match name {
+                "reflect_type" => Type::TypeInfo,
+                "reflect_kind" | "reflect_str" | "reflect_variant_name" => Type::Str,
+                "reflect_float" => Type::Float,
+                "reflect_int" | "reflect_len" | "reflect_variant_index" => Type::Int,
+                "reflect_bool" | "reflect_is_none" | "reflect_has_field" => Type::Bool,
+                "reflect_set_field" => Type::Void,
+                _ => Type::ReflectValue,
+            };
+            return Ok(Some(ret));
+        }
+        Err(format!("internal error: unhandled reflection builtin '{name}' at codegen"))
+    }
+
     fn emit_call(&mut self, name: &str, args: &[Arg], pos: &Pos, expr: &Expr) -> Result<Type, String> {
         // generic calls are routed to their monomorphized instance
         let node = expr as *const Expr as usize;
         let routed = self.call_map.get(&node).map(|s| s.as_str());
         let name: &str = routed.unwrap_or(name);
         let _ = pos;
+
+        // runtime reflection (unreleased, language-gaps A4): the names are
+        // reserved builtins, routed before every other call form.
+        if let Some(t) = self.emit_reflect_call(name, args)? {
+            return Ok(t);
+        }
 
         // assert / exit / command-line arguments (v0.42.0)
         if name == "assert" {
@@ -5634,6 +6653,34 @@ if matches!(op, Is | IsNot) {
                 }
                 if eff == "load_f64" {
                     return Ok(Type::Float);
+                }
+                // runtime reflection (unreleased, language-gaps A4): the
+                // static result type of every reflection builtin. The checker
+                // has already validated the call; this mirrors its answer for
+                // bindings, nested calls and `hint`-driven emission.
+                let reflect_ret = match eff {
+                    "type_of" => Some(Type::TypeInfo),
+                    "reflect" | "reflect_unwrap" | "reflect_field" | "reflect_elem" | "reflect_variant_field" => {
+                        Some(Type::ReflectValue)
+                    }
+                    "type_name" | "type_kind" | "field_name" | "field_kind" | "variant_name"
+                    | "variant_field_name" | "variant_field_kind" | "get_field_str" | "reflect_kind"
+                    | "reflect_str" | "reflect_variant_name" => Some(Type::Str),
+                    "field_type" | "variant_field_type" | "elem_type" | "tuple_type" | "fn_param_type"
+                    | "fn_ret_type" | "reflect_type" => Some(Type::TypeInfo),
+                    "get_field_float" | "reflect_float" => Some(Type::Float),
+                    "has_field" | "get_field_bool" | "reflect_bool" | "reflect_is_none" | "reflect_has_field" => {
+                        Some(Type::Bool)
+                    }
+                    "set_field_int" | "set_field_float" | "set_field_bool" | "set_field_str"
+                    | "reflect_set_field" => Some(Type::Void),
+                    "type_size" | "field_count" | "field_index" | "variant_count" | "variant_arity"
+                    | "variant_index" | "array_len" | "tuple_len" | "fn_param_count" | "get_field_int"
+                    | "reflect_int" | "reflect_len" | "reflect_variant_index" => Some(Type::Int),
+                    _ => None,
+                };
+                if let Some(t) = reflect_ret {
+                    return Ok(t);
                 }
                 Err(format!("internal error: unknown call '{eff}' in type hint"))
             }

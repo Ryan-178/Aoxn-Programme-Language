@@ -529,9 +529,22 @@ cargo test --test classes_traits     -> 13 passed; 0 failed (38.04 s)
 cargo test --test closures           ->  7 passed; 0 failed (6.45 s, smoke)
 ```
 
-Working tree clean; final commits on `classes-c4`:
+After merging the latest `gaps-next` again (commit `8c205b1`, reflection A4:
+`src/reflection.rs`, `tests/reflection.rs`, `docs/reflection-notes.md` plus
+large additions to `src/codegen_c.rs` / `src/typecheck.rs` / `src/ast.rs`;
+one conflict in `src/codegen_c.rs` — `GenC` fields, their initializer and the
+`c_type` arms — resolved by keeping BOTH features' fields/arms):
+
+```
+cargo test --test classes_traits     -> 13 passed; 0 failed (18.57 s)
+```
+
+The full suite was not re-run after the reflection merge (the lead's
+integration does that); the previous merge's pipeline (`264/264`) and closures
+(`7/7`) runs were green. Working tree clean; final commits on `classes-c4`:
 `668c9e7` (traits feature) → `e1e54aa` (merge closures C2) → `046756e`
-(evidence note) → `eaa1170` (merge gc-a3 arena) → the note-update commit.
+(evidence note) → `eaa1170` (merge gc-a3 arena) → `d4f4fb7` (note update) →
+the reflection merge commit → this note update.
 
 ### Merge with C2 closures (gaps-next, commit `d90907a`)
 

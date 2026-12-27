@@ -2117,6 +2117,13 @@ impl<'a> Tc<'a> {
                     };
                     return Ok(ret);
                 }
+                // runtime reflection (unreleased, language-gaps A4): type
+                // metadata queries, value-level struct field access and the
+                // boxed ReflectValue layer. Routed BEFORE user signatures —
+                // the names are reserved builtins, exactly like `len`.
+                if let Some(t) = self.check_reflection_call(name, args, *pos, scopes)? {
+                    return Ok(t);
+                }
                 // builtins first (they are not in the function table)
                 // assert / exit / command-line arguments (v0.42.0)
                 if name == "assert" {
@@ -2805,6 +2812,317 @@ impl<'a> Tc<'a> {
                 self.check_if_exp(then_expr, cond, else_expr, *pos, scopes, None)
             }
         }
+    }
+
+    // ---- runtime reflection (unreleased, language-gaps A4) ----
+
+    /// Check one call to a reflection builtin; `Ok(None)` means `name` is not
+    /// one of them and the ordinary call machinery should handle it.
+    ///
+    /// This is where "unknown / wrong-type" becomes a NAMED compile
+    /// diagnostic: a TypeInfo query on an int, a field getter on an enum, a
+    /// setter on a temporary, a wrong value type. What only run time can
+    /// judge — a field NAME that does not exist, an index out of range, the
+    /// active variant, the boxed value's runtime kind — is a catchable
+    /// runtime error raised through the ordinary error slot.
+    fn check_reflection_call(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        pos: Pos,
+        scopes: &mut Scopes,
+    ) -> Result<Option<Type>, Diag> {
+        if !crate::reflection::is_builtin(name) {
+            return Ok(None);
+        }
+        if args.iter().any(|a| a.name.is_some()) {
+            return Err(self.err(pos.line, pos.col, format!("{name} takes positional arguments only")));
+        }
+        // ---- type queries: one TypeInfo argument ----
+        if matches!(
+            name,
+            "type_name"
+                | "type_kind"
+                | "type_size"
+                | "field_count"
+                | "variant_count"
+                | "array_len"
+                | "tuple_len"
+                | "fn_param_count"
+                | "elem_type"
+                | "fn_ret_type"
+        ) {
+            if args.len() != 1 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a TypeInfo)")));
+            }
+            self.reflect_ti_arg(name, 0, args, scopes)?;
+            let ret = match name {
+                "type_name" | "type_kind" => Type::Str,
+                "elem_type" | "fn_ret_type" => Type::TypeInfo,
+                _ => Type::Int,
+            };
+            return Ok(Some(ret));
+        }
+        // ---- (TypeInfo, int) ----
+        if matches!(
+            name,
+            "field_name" | "field_kind" | "field_type" | "variant_name" | "variant_arity" | "tuple_type" | "fn_param_type"
+        ) {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a TypeInfo, index: int)")));
+            }
+            self.reflect_ti_arg(name, 0, args, scopes)?;
+            self.reflect_int_arg(name, 1, args, scopes, "index")?;
+            let ret = match name {
+                "field_type" | "tuple_type" | "fn_param_type" => Type::TypeInfo,
+                "field_name" | "field_kind" | "variant_name" => Type::Str,
+                _ => Type::Int,
+            };
+            return Ok(Some(ret));
+        }
+        // ---- (TypeInfo, name: string) ----
+        if name == "field_index" || name == "variant_index" {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a TypeInfo, name: string)")));
+            }
+            self.reflect_ti_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "name")?;
+            return Ok(Some(Type::Int));
+        }
+        // ---- (TypeInfo, variant index, field index) ----
+        if matches!(name, "variant_field_name" | "variant_field_kind" | "variant_field_type") {
+            if args.len() != 3 {
+                return Err(self.err(
+                    pos.line,
+                    pos.col,
+                    format!("{name} expects (a TypeInfo, variant_index: int, field_index: int)"),
+                ));
+            }
+            self.reflect_ti_arg(name, 0, args, scopes)?;
+            self.reflect_int_arg(name, 1, args, scopes, "variant index")?;
+            self.reflect_int_arg(name, 2, args, scopes, "field index")?;
+            let ret = if name == "variant_field_type" { Type::TypeInfo } else { Type::Str };
+            return Ok(Some(ret));
+        }
+        // ---- type_of(value) / reflect(value) ----
+        if name == "type_of" || name == "reflect" {
+            if args.len() != 1 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a value)")));
+            }
+            let t = self.check_expr(&args[0].value, scopes)?;
+            // void is not a value and `None` has no type of its own: it is
+            // the absence of one, only meaningful in a nullable slot.
+            if t == Type::Void || t == Type::None {
+                return Err(self.err(pos.line, pos.col, format!("{name} requires a value, found {t}")));
+            }
+            if name == "reflect" && t == Type::ReflectValue {
+                return Err(self.err(pos.line, pos.col, "reflect expects an Aoxn value, found ReflectValue (it is already boxed)".to_string()));
+            }
+            return Ok(Some(if name == "type_of" { Type::TypeInfo } else { Type::ReflectValue }));
+        }
+        // ---- value-level struct field access: (struct, name) ----
+        if matches!(name, "has_field" | "get_field_int" | "get_field_float" | "get_field_bool" | "get_field_str") {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a struct value, field name: string)")));
+            }
+            self.reflect_struct_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "field name")?;
+            let ret = match name {
+                "has_field" | "get_field_bool" => Type::Bool,
+                "get_field_int" => Type::Int,
+                "get_field_float" => Type::Float,
+                _ => Type::Str,
+            };
+            return Ok(Some(ret));
+        }
+        // ---- set_field_*: (struct lvalue, name, value) ----
+        if matches!(name, "set_field_int" | "set_field_float" | "set_field_bool" | "set_field_str") {
+            if args.len() != 3 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a struct lvalue, field name: string, value)")));
+            }
+            self.reflect_struct_lvalue_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "field name")?;
+            let want = match name {
+                "set_field_int" => Type::Int,
+                "set_field_float" => Type::Float,
+                "set_field_bool" => Type::Bool,
+                _ => Type::Str,
+            };
+            let vt = self.check_expr(&args[2].value, scopes)?;
+            if vt != want {
+                let p = args[2].value.pos();
+                return Err(self.err(p.line, p.col, format!("{name} value must be {want}, found {vt}")));
+            }
+            return Ok(Some(Type::Void));
+        }
+        // ---- ReflectValue accessors: (rv) ----
+        if matches!(
+            name,
+            "reflect_type"
+                | "reflect_kind"
+                | "reflect_int"
+                | "reflect_float"
+                | "reflect_bool"
+                | "reflect_str"
+                | "reflect_len"
+                | "reflect_variant_index"
+                | "reflect_variant_name"
+                | "reflect_is_none"
+                | "reflect_unwrap"
+        ) {
+            if args.len() != 1 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a ReflectValue)")));
+            }
+            self.reflect_rv_arg(name, 0, args, scopes)?;
+            let ret = match name {
+                "reflect_type" => Type::TypeInfo,
+                "reflect_kind" | "reflect_str" | "reflect_variant_name" => Type::Str,
+                "reflect_float" => Type::Float,
+                "reflect_int" | "reflect_len" | "reflect_variant_index" => Type::Int,
+                "reflect_bool" | "reflect_is_none" => Type::Bool,
+                _ => Type::ReflectValue,
+            };
+            return Ok(Some(ret));
+        }
+        // ---- ReflectValue accessors: (rv, name: string) ----
+        if name == "reflect_field" || name == "reflect_has_field" {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a ReflectValue, name: string)")));
+            }
+            self.reflect_rv_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "name")?;
+            return Ok(Some(if name == "reflect_has_field" { Type::Bool } else { Type::ReflectValue }));
+        }
+        // ---- ReflectValue accessors: (rv, index: int) ----
+        if name == "reflect_elem" || name == "reflect_variant_field" {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a ReflectValue, index: int)")));
+            }
+            self.reflect_rv_arg(name, 0, args, scopes)?;
+            self.reflect_int_arg(name, 1, args, scopes, "index")?;
+            return Ok(Some(Type::ReflectValue));
+        }
+        // ---- reflect_set_field(rv, name, value: ReflectValue) ----
+        if name == "reflect_set_field" {
+            if args.len() != 3 {
+                return Err(self.err(
+                    pos.line,
+                    pos.col,
+                    "reflect_set_field expects (a ReflectValue, name: string, value: ReflectValue)".to_string(),
+                ));
+            }
+            self.reflect_rv_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "name")?;
+            self.reflect_rv_arg(name, 2, args, scopes)?;
+            return Ok(Some(Type::Void));
+        }
+        // Every name in reflection::BUILTIN_NAMES is handled above; reaching
+        // here would mean the two lists drifted apart.
+        Err(self.err(pos.line, pos.col, format!("internal error: reflection builtin '{name}' has no checker rule")))
+    }
+
+    /// Check that argument `i` is a `TypeInfo` (from `type_of`).
+    fn reflect_ti_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes) -> Result<(), Diag> {
+        let t = self.check_expr(&args[i].value, scopes)?;
+        if t != Type::TypeInfo {
+            let p = args[i].value.pos();
+            return Err(self.err(
+                p.line,
+                p.col,
+                format!("argument {} of '{name}' must be a TypeInfo (from type_of(x)), found {t}", i + 1),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check that argument `i` is an `int` (an index) — `what` names it.
+    fn reflect_int_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes, what: &str) -> Result<(), Diag> {
+        let t = self.check_expr(&args[i].value, scopes)?;
+        if t != Type::Int {
+            let p = args[i].value.pos();
+            return Err(self.err(p.line, p.col, format!("{name} {what} must be int, found {t}")));
+        }
+        Ok(())
+    }
+
+    /// Check that argument `i` is a `string` — `what` names it.
+    fn reflect_str_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes, what: &str) -> Result<(), Diag> {
+        let t = self.check_expr(&args[i].value, scopes)?;
+        if t != Type::Str {
+            let p = args[i].value.pos();
+            return Err(self.err(p.line, p.col, format!("{name} {what} must be a string, found {t}")));
+        }
+        Ok(())
+    }
+
+    /// Check that argument `i` is a `ReflectValue` (from `reflect`).
+    fn reflect_rv_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes) -> Result<(), Diag> {
+        let t = self.check_expr(&args[i].value, scopes)?;
+        if t != Type::ReflectValue {
+            let p = args[i].value.pos();
+            return Err(self.err(p.line, p.col, format!("{name} expects a ReflectValue (from reflect(x)), found {t}")));
+        }
+        Ok(())
+    }
+
+    /// Check that argument `i` is a STRUCT value (an enum is `Type::Struct`
+    /// internally too, so the enum table decides): the value-level field
+    /// getters only know plain structs.
+    fn reflect_struct_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes) -> Result<(), Diag> {
+        let p = args[i].value.pos();
+        let t = self.check_expr(&args[i].value, scopes)?;
+        match &t {
+            Type::Struct(s) if !self.enums.contains_key(s) => Ok(()),
+            Type::Struct(s) => Err(self.err(
+                p.line,
+                p.col,
+                format!(
+                    "{name} requires a struct value, found enum {s} (an enum is a handle: read its variant metadata from type_of(v) — variant_count / variant_name / variant_field_* — or box the value with reflect(v))"
+                ),
+            )),
+            other => Err(self.err(p.line, p.col, format!("{name} requires a struct value, found {other}"))),
+        }
+    }
+
+    /// Like `reflect_struct_arg`, and argument `i` must be an LVALUE the
+    /// write can reach (variable, struct field or array element), not a
+    /// temporary. A narrowed nullable root is refused for the same reason
+    /// `addr_of` refuses it: the C slot is the tagged carrier, not the
+    /// struct.
+    fn reflect_struct_lvalue_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes) -> Result<(), Diag> {
+        let target = &args[i].value;
+        let p = target.pos();
+        if !target.is_lvalue() {
+            return Err(self.err(
+                p.line,
+                p.col,
+                format!("{name} first argument must be an lvalue (a variable, a struct field or an array element) so the write reaches the caller's value; a temporary has no address"),
+            ));
+        }
+        self.reflect_struct_arg(name, i, args, scopes)?;
+        let mut root = target;
+        loop {
+            match root {
+                Expr::Field { obj, .. } => root = obj,
+                Expr::Index { arr, .. } => root = arr,
+                _ => break,
+            }
+        }
+        if let Expr::Var { name: vname, .. } = root {
+            let declared_opt = matches!(self.narrowed.get(vname), Some(Type::Opt(_)));
+            let shown = scopes.get(vname).cloned();
+            if declared_opt && !matches!(shown, Some(Type::Opt(_))) {
+                return Err(self.err(
+                    p.line,
+                    p.col,
+                    format!(
+                        "cannot write a field of '{vname}' here: it is narrowed to {} in this branch, and a narrowed nullable has no single address (a read is its payload, a write also sets the tag). Work on a plain copy and assign it back, or write the whole value with `{vname} = ...`",
+                        shown.unwrap_or(Type::Void)
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// One argument of a direct call against its parameter (unreleased, A1
@@ -3754,6 +4072,7 @@ fn unrefable_why(t: &Type) -> &'static str {
         Type::Opt(_) | Type::None => "a nullable slot is a tagged carrier, not the value — bind the value to a plain local first (`v = x` inside an `is not None` branch)",
         Type::FnPtr { .. } => "a function pointer is a plain value (its raw address is to_int(f))",
         Type::Void => "void has no value to name",
+        Type::TypeInfo | Type::ReflectValue => "a reflection handle is a plain pointer value: copy the binding instead of taking a reference to it",
         _ => "only an int, float, bool, string, struct, array, tuple or closure value can be named",
     }
 }
@@ -4154,6 +4473,11 @@ fn type_slug(t: &Type) -> String {
         Type::Struct(n) => format!("s_{n}"),
         // `Any` has one runtime representation for every element type
         Type::Any => "y".into(),
+        // the reflection handles (unreleased, language-gaps A4) are pointers;
+        // each gets its own generic-instance slug so `show[T](x: T)` over
+        // `TypeInfo` and over `int` never share an instance name
+        Type::TypeInfo => "ti".into(),
+        Type::ReflectValue => "ry".into(),
         // two structurally equal tuples ARE the same type, so the slug has to
         // be built from the element slugs
         Type::Tuple(elems) => {
@@ -4811,7 +5135,15 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
             }
             resolve_ty_at(inner, structs, false)
         }
-        Type::Int | Type::Float | Type::Bool | Type::Str | Type::Void | Type::None | Type::Any => Ok(()),
+        Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Str
+        | Type::Void
+        | Type::None
+        | Type::Any
+        | Type::TypeInfo
+        | Type::ReflectValue => Ok(()),
         // an enum name shares the struct table (it is reserved there empty),
         // so a `Type::Struct(enum_name)` resolves the same way
         Type::Array { elem, .. } => resolve_ty_at(elem, structs, false),

@@ -57,6 +57,20 @@ pub enum Type {
     /// enum table so the two share the type-name space without a new type
     /// node.
     Any,
+    /// `TypeInfo` (unreleased, language-gaps A4) — an opaque RUNTIME type
+    /// descriptor: a pointer into the static metadata table the compiler
+    /// emits for every type a reflection call touches. Produced by
+    /// `type_of(value)` and queried with `type_name` / `type_kind` /
+    /// `field_count` / `field_name` / `field_kind` / `field_type` / ... .
+    /// It is a plain handle value: bindable, passable, comparable with
+    /// `==`/`!=`, and storable in arrays/dicts/struct fields.
+    TypeInfo,
+    /// `ReflectValue` (unreleased, language-gaps A4) — a heap box holding a
+    /// COPY of any Aoxn value together with its `TypeInfo`; built with
+    /// `reflect(x)` and traversed dynamically with `reflect_field` /
+    /// `reflect_elem` / `reflect_variant_field` and the `reflect_*`
+    /// accessors. A handle, so copies share the boxed value.
+    ReflectValue,
 }
 
 impl std::fmt::Display for Type {
@@ -115,6 +129,8 @@ impl std::fmt::Display for Type {
             }
             Type::Ref(inner) => write!(f, "ref {inner}"),
             Type::Any => write!(f, "Any"),
+            Type::TypeInfo => write!(f, "TypeInfo"),
+            Type::ReflectValue => write!(f, "ReflectValue"),
         }
     }
 }
@@ -126,7 +142,15 @@ impl Type {
     }
 
     pub fn is_compound(&self) -> bool {
-        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_) | Type::Any | Type::Closure { .. })
+        matches!(
+            self,
+            Type::Array { .. }
+                | Type::Struct(_)
+                | Type::Tuple(_)
+                | Type::Any
+                | Type::ReflectValue
+                | Type::Closure { .. }
+        )
     }
 }
 

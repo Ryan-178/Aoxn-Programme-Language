@@ -12,6 +12,7 @@ pub mod parser;
 pub mod paths;
 pub mod pkg_manifest;
 pub mod platform;
+pub mod reflection;
 pub mod resolve;
 pub mod rust;
 pub mod symbols;
