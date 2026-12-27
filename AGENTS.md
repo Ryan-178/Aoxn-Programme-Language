@@ -355,6 +355,7 @@ def main() -> int:            # FIXED shape: no parameters, -> int or -> void
 | `dict[V]` | string-keyed map of one value type; heap handle |
 | `T \| None` | nullable T; the ONLY union form |
 | `fn(A, ...) -> R` | function pointer |
+| `closure(A, ...) -> R` (unreleased) | callable value carrying a by-value captured environment; distinct from raw `fn` |
 | `ref T` (unreleased) | non-escaping reference to one live `T`; ONLY a parameter type or a local binding; reads as `T` |
 | `Vec` (stdlib) | growable array of 8-byte slots (int/bool/string-ptr, f64 via views); heap handle |
 
@@ -517,6 +518,63 @@ TAKES function-pointer parameters since the unreleased gaps batch (C1): the
 prototype uses the parenthesised `c_decl` declarator and a call passes the
 function's address, so `qsort` / `CreateThread` callbacks need no `to_int`
 cast (`to_int(f)` still works).
+
+### Closures / lambdas (unreleased, language-gaps C2)
+
+```Aoxn
+def apply(f: closure(int) -> int, x: int) -> int:
+    return f(x)
+
+def make_adder(n: int) -> closure(int) -> int:
+    return lambda x: x + n            # parameter type comes from the return type
+
+def main() -> int:
+    k = 10
+    f: closure(int) -> int = lambda x: x + k
+    k = 100                           # capture was BY VALUE: f still sees 10
+    print(f(5))                       # 15
+    g: closure(int) -> int = twice    # named function -> closure (same signature)
+    raw: fn(int) -> int = lambda x: x + 1   # non-capturing lambda -> raw fn
+    p = lambda (x: int, y: int) -> int: x * y   # explicit, stands alone
+    print(p(6, 7))                    # 42
+    print(apply(lambda x: x + 1, 41)) # 42
+    return 0
+```
+
+- Types: `closure(A, ...) -> R` is a two-word value `{code, env}` and a
+  DIFFERENT type from `fn(...) -> ...` (raw C function pointer). Both work as
+  values in arrays/structs/dicts/tuples; call a closure through a local or
+  parameter name (`f(args)`).
+- Syntax: `lambda x, y: expr` (untyped, gets parameter/return types from the
+  expected `closure(...) -> ...` or `fn(...) -> ...`: binding annotation,
+  parameter, return type, struct field, dict value, array element), or
+  `lambda (x: int, y: int) -> int: expr` (explicit; annotations optional,
+  but a standalone lambda with unannotated params is a named error). Zero
+  params: `lambda: expr` / `lambda () -> R: expr`. Body is ONE expression.
+- Capture: free outer locals are copied into a heap environment at creation
+  (not late-bound). Reassigning the outer variable later does not affect the
+  closure. Heap handles (dict/set/Vec/TVec) still share their storage. A
+  narrowed nullable captures the payload; a `ref` variable captures the
+  object's value. Lambda params may shadow outer locals.
+- `ref` is refused inside a lambda body: captures are copies, so a reference
+  would name the thunk's private copy. Put refs outside or use a heap handle.
+- A lambda body that calls a raiser / divides / indexes can propagate the
+  pending error through a closure call; `try` around the call catches it.
+- `fn` <-> closure coercions: a named function coerces implicitly to a
+  `closure` of the exact same signature; a NON-capturing lambda in an
+  expected `fn(...)` context compiles as a raw static function; a capturing
+  lambda in a `fn` context is a named error. Closure -> `fn` is not allowed.
+- Generic calls: non-lambda args are inferred first, then an unannotated
+  lambda arg gets the concrete expected type (`apply(lambda x: x + 1, 41)`
+  with `def apply[T](f: closure(T) -> T, x: T)`). Annotate a lambda that must
+  infer T only from itself.
+- C emission: per-site static thunk `(void* env, args...)`, optional env
+  struct (captures sorted by name), and factory; uniform `struct ax_closure`
+  emitted only when closures are used, so closure-free C is byte-identical.
+  Rust-compiler-only: stage-2 parser refuses `lambda` and `closure(...)` BY
+  NAME (`tests/selfhost_cli.rs`). Tests: `tests/closures.rs`.
+- Still missing: decorators (`@`), statement bodies/local vars in lambdas,
+  capture-by-reference/late binding.
 
 ### References (unreleased, language-gaps A1) -- explicit, non-escaping
 
@@ -841,7 +899,9 @@ if target_os() == "windows":
 
 ### Does NOT exist (do not try it, do not probe for it)
 
-Closures/lambdas; classes/inheritance/traits (struct METHODS landed in the
+(closures/lambdas landed in the unreleased gaps batch — see Closures above;
+decorators and lambda statement bodies still do not exist.)
+classes/inheritance/traits (struct METHODS landed in the
 unreleased gaps batch — see Methods above; there is no class system);
 storable or returnable references (`ref` is
 only ever a parameter type or a local binding) and `ref` on `extern def`;
@@ -862,6 +922,8 @@ Landed in the unreleased gaps batch (NOT in the missing list): `enum`
 tagged unions + `match` (exhaustive; no `is Variant` narrowing, no `default`
 arm, no enum indexing/`==`/`print`), and `Any` (a runtime-tagged SCALAR box —
 arrays/dicts/structs cannot be wrapped). See the Enums/`Any` block above.
+Also landed: closures/lambdas (`closure(...) -> ...` + `lambda`, C2) — see
+the Closures block above.
 
 ## Environment facts (non-obvious, verified)
 

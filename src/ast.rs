@@ -33,6 +33,14 @@ pub enum Type {
     /// `fn(int, string) -> int` in diagnostics — the surface grammar has no
     /// `fn` type annotation yet, so the type is inferred, never spelled.
     FnPtr { ret: Box<Type>, params: Vec<Type> },
+    /// `closure(A, ...) -> R` (unreleased, language-gaps C2) — a callable
+    /// VALUE that carries an environment. It is deliberately a different type
+    /// from `fn(...) -> ...`: `fn` is a raw C function pointer (one word, no
+    /// capture, directly usable as a C callback), while a closure is a
+    /// two-word value `{ code, env }`. A named function coerces implicitly to
+    /// a closure when one is expected; a non-capturing lambda also coerces to
+    /// `fn` because it needs no environment.
+    Closure { ret: Box<Type>, params: Vec<Type> },
     /// `ref T` (unreleased, language-gaps A1) — a NON-ESCAPING reference to
     /// one live `T`. It may only be a parameter type or a local binding, so
     /// every reference points into the frame that holds it or into an outer
@@ -95,6 +103,16 @@ impl std::fmt::Display for Type {
                 }
                 write!(f, ") -> {ret}")
             }
+            Type::Closure { ret, params } => {
+                write!(f, "closure(")?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
             Type::Ref(inner) => write!(f, "ref {inner}"),
             Type::Any => write!(f, "Any"),
         }
@@ -108,8 +126,38 @@ impl Type {
     }
 
     pub fn is_compound(&self) -> bool {
-        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_) | Type::Any)
+        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_) | Type::Any | Type::Closure { .. })
     }
+}
+
+/// One parameter of a `lambda` expression (unreleased, language-gaps C2).
+/// `ty` is `None` for the Python-style `lambda x, y: ...` spelling, where the
+/// parameter types come from the expected `closure(...) -> ...` type; the
+/// parenthesised spelling `lambda (x: int, y: int) -> int: ...` can spell
+/// them itself and therefore stands alone.
+#[derive(Debug, Clone)]
+pub struct LambdaParam {
+    pub name: String,
+    pub ty: Option<Type>,
+    pub pos: Pos,
+}
+
+/// What the checker learned about one lambda expression, keyed by the
+/// expression's AST address. The emitter reads this instead of re-deriving
+/// parameter/capture types from scratch (and it carries the expected return
+/// widening and the raw-`fn` choice, which are context-dependent).
+#[derive(Debug, Clone)]
+pub struct ClosureInfo {
+    /// the expression's static type: `Type::Closure` normally, or
+    /// `Type::FnPtr` for a non-capturing lambda in a `fn(...)` context
+    pub ty: Type,
+    pub params: Vec<Type>,
+    pub ret: Type,
+    /// captured locals in name order, with the VALUE type each carries into
+    /// the environment (a `ref` variable captures the object it names)
+    pub captures: Vec<(String, Type)>,
+    /// true when this lambda is emitted as a plain C function pointer
+    pub raw: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,6 +625,17 @@ pub enum Expr {
     /// stored in a field or an array, put in a dict or handed to a function
     /// pointer, so it never outlives the object it names.
     RefOf { expr: Box<Expr>, pos: Pos },
+    /// `lambda x, y: expr` or `lambda (x: int, y: int) -> int: expr`
+    /// (unreleased, language-gaps C2) — an anonymous function value that
+    /// captures the free locals it reads BY VALUE. It is an expression, so
+    /// its body is one expression (use a named `def` for multi-statement
+    /// bodies).
+    Lambda {
+        params: Vec<LambdaParam>,
+        ret: Option<Type>,
+        body: Box<Expr>,
+        pos: Pos,
+    },
 }
 
 impl Expr {
@@ -602,7 +661,8 @@ impl Expr {
             | Expr::SizeOf { pos, .. }
             | Expr::TupleLit { pos, .. }
             | Expr::Comp { pos, .. }
-            | Expr::RefOf { pos, .. } => *pos,
+            | Expr::RefOf { pos, .. }
+            | Expr::Lambda { pos, .. } => *pos,
         }
     }
 
@@ -611,4 +671,3 @@ impl Expr {
         matches!(self, Expr::Var { .. } | Expr::Index { .. } | Expr::Field { .. })
     }
 }
-
