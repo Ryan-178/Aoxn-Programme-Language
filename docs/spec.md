@@ -117,8 +117,11 @@ print("apple" < "banana")      # true (byte-wise lexicographic)
   `strlen`, so everything after the NUL is invisible to the string builtins 闁?
   use it for buffers you then address with `as_ptr`/`store_u8`.
 - Strings are **immutable**. Literals live in static storage; concatenation
-  results are heap-allocated and intentionally not freed (no GC yet 闂?safe
-  because strings never mutate, so sharing/aliasing is sound).
+  results are heap-allocated. In a GC-enabled build (`aoxn run`/`build`/`test`;
+  see [Memory management](#memory-management-unreleased-language-gaps-a3))
+  unreachable string blocks are reclaimed conservatively; in GC-free builds
+  (`aoxn c` + manual clang, the selfhost CLI/driver, `AOXN_NO_GC=1`) they are
+  never freed. Immutability makes sharing/aliasing sound either way.
 - Strings may appear in struct fields, array elements, parameters, and
   returns; copies share the underlying bytes (safe: immutability).
 - String indexing, slicing and iteration are byte-based (v0.51.2), not a `char`
@@ -764,6 +767,20 @@ moves its elements (see
 [Variable-length containers](#variable-length-containers-v0390)). The typed
 and checked way to name a caller's object is a `ref` parameter (see
 [References](#references-unreleased)); `addr_of` stays the untyped one.
+
+In a GC-enabled build, raw addresses do **not** root the block they name:
+`as_ptr(s)` / `addr_of(x)` / an integer stored with `store_i64` are not pinned.
+A block survives only while a pointer to its payload or interior is found in
+scanned memory (owner stack, callee-saved registers, `ax_err_msg`, explicit
+roots, pinned blocks, or a marked heap block). An address kept only in foreign
+memory, another thread's stack, a non-scanned static, or an encoded/bit-packed
+integer can be reclaimed; pin it (`ax_gc_pin_ll`) or register it
+(`ax_gc_root_add_ll`), or keep a scanned reference. Unaligned pointer copies in
+scanned memory are found by byte-stride scanning, but the GC cannot tell a
+pointer from an integer that merely looks like one (conservative retention).
+GC-free builds (`aoxn c` + manual clang, selfhost, `AOXN_NO_GC=1`) have no
+collector and keep the old never-freed behaviour. See
+[Memory management](#memory-management-unreleased-language-gaps-a3).
 
 ## Error channel (v0.39.0)
 
@@ -1466,16 +1483,19 @@ def main() -> int:
   handle suspended after the last value it handed out.
 - **`with` inside a generator** closes the resource when the generator is
   resumed across the exit, or on a raise. Dropping a handle mid-iteration does
-  not run cleanup (no GC/finalizers).
+  not run cleanup: a GC-enabled build can reclaim the unreachable frame, but
+  there are no finalizers, so pending `with` releases are skipped.
 - **Lowering**: per-function heap frame `ax_gen_frame_<c>` (parameters + all
   locals + persistent loop state), step function `ax_gen_step_<c>` with
   `switch(state)`/`goto resume_k`, entry point kept as the factory returning
   `ax_gen*`; loop state lives in the frame. Runtime helpers are emitted only
   when generators exist, so non-generator C is byte-identical. Rust-only:
   stage 2 refuses `generator[` and `yield` by name. Boundaries: no `send()`,
-  `yield from`, generator expressions, comprehensions over generators, explicit
-  `close`, or frame reclamation; `while` conditions do not narrow nullables.
-  See `docs/generators-notes.md`; tests `tests/generators.rs` (11).
+  `yield from`, generator expressions, comprehensions over generators or
+  explicit `close`; an unreachable frame is reclaimable by the automatic GC in
+  GC-enabled builds (never in GC-free builds), but there is no finalizer to run
+  pending cleanup; `while` conditions do not narrow nullables. See
+  `docs/generators-notes.md`; tests `tests/generators.rs` (11).
 
 ## References (unreleased)
 
@@ -1709,7 +1729,10 @@ def main() -> int:
   construction, `match`, `with`, `==`/ordering, `print`, `in`, `len`,
   operator overloading and downcasts are refused). Methods take `self` by
   value; mutating through a trait handle needs a heap handle field or
-  returning a new value. Boxes are never freed (like other handles).
+  returning a new value. There is no user-facing free: in GC-enabled builds an
+  unreachable box is reclaimed by the automatic GC (and in GC-free builds it
+  is never freed), like other handles. See
+  [Memory management](#memory-management-unreleased-language-gaps-a3).
 - C vtable/box/shim/dispatch helpers are emitted only when traits/impls are
   declared, so programs without traits emit byte-identical C. Rust-only:
   `selfhost/parser.ax` refuses `trait`/`impl` by name (and `where` by its
@@ -1835,11 +1858,80 @@ def main() -> int:
   `target_os()` itself, whose value was burned in by whatever compiler built
   it - so every stage of the fixed-point chain folds the same host OS, and
   the fixed point (stage 1 and stage 2 built and run on the same machine)
-  stays byte-identical by construction.
+stays byte-identical by construction.
+
+## Memory management (unreleased, language-gaps A3)
+
+Aoxn has **automatic memory reclamation** for ordinary programs built by the
+Rust compiler. `aoxn run`, `aoxn build` and `aoxn test` compile the generated C
+with a header-only conservative mark-sweep GC runtime (`runtime/aoxn_gc.h`)
+injected through clang `-include`; the emitted C text is unchanged. The runtime
+redirects generated-code and stdlib `malloc`/`realloc`/`free`/`calloc` sites to
+the collector, so strings (`+`, f-strings, `str()`, `s[i]`, slices, ...),
+`dict`/`set`/enum/`Any` handles, closure environments, generator frames, trait
+boxes, `ReflectValue` boxes, `Vec`/`TVec`/`StrBuf` buffers and other stdlib
+allocations are reclaimed once unreachable — cycles included. Collection is
+automatic at `max(2 × live bytes, 1 MiB)` and may be requested explicitly with
+`ax_gc_collect()` (declared as an `extern def` with a `long long` signature).
+
+- **Switches.** `AOXN_NO_GC=1` disables injection (old never-freed behaviour);
+  `AOXN_GC_RUNTIME=<path>` selects an alternate header (development). Both are
+  part of the executable cache key.
+- **Conservative, non-moving.** Stale pointer-sized values in scanned stack
+  slots or callee-saved registers can retain dead blocks longer; there is no
+  compaction. Collection happens at allocation points or an explicit safe
+  point, not at last use.
+- **Roots are scanned memory only.** The owner thread's native stack,
+  callee-saved registers captured with `_setjmp`, the error slot `ax_err_msg`,
+  an explicit root array and pinned blocks are scanned; reachable payloads are
+  traced. `as_ptr` / `addr_of` / `store_i64` do not pin or root, and pointers
+  hidden in foreign/Rust/OS memory, non-scanned statics, another thread's
+  stack, or encoded/bit-packed integers are not roots. Use `ax_gc_pin_ll` /
+  `ax_gc_root_add_ll` when a pointer must survive outside scanned memory.
+  Pointers at unaligned offsets inside scanned memory are found by byte-stride
+  scanning.
+- **Threads.** Thread creation through `CreateThread`/`pthread_create` sets a
+  sticky latch that turns automatic collection off for the rest of the run;
+  `ax_gc_threads_enter`/`leave` and `ax_gc_set_thread_count(n > 1)` also latch
+  it. Only the owner thread can collect, and only when no worker is counted
+  live (`ax_gc_threads_enter/leave`, or all workers joined). Worker allocations
+  are tracked and can be collected explicitly by the owner after join; worker
+  stacks/registers are never scanned. Fibers/stack switching are unsupported.
+- **FFI ownership.** Aoxn `malloc` pointers are GC blocks with hidden headers:
+  foreign code must not `libc-free`/`libc-realloc` them and must pin/root any
+  Aoxn pointer it keeps across collections. Foreign-allocated memory is owned
+  by the foreign side; Rust-bridge libc allocations (for example macOS HTTP
+  `leak_bytes`) stay uncollected.
+- **No finalizers or weak references.** `with`, `Arena.close`, `vec_free`,
+  `tvec_free` and other explicit cleanup still run. A dropped generator handle
+  can have its frame reclaimed without pending `with` cleanup running.
+- **Build paths without GC.** `aoxn c` output compiled manually, binaries built
+  by the selfhost CLI/driver, and `AOXN_NO_GC=1` builds do not inject the
+  header and retain the old malloc/free (never-freed) behaviour. The emitted C
+  text is identical across all paths, so emitter parity and the selfhost fixed
+  point are unaffected.
+- **Not a memory-safety guarantee.** Use-after-free, double-free, freeing or
+  reallocating an interior pointer, wrong FFI declarations, out-of-bounds array
+  indexing and unchecked raw memory remain undefined behaviour. The GC is
+  conservative and non-moving; ASan fake stacks and fibers are unsupported; on
+  Linux before glibc 2.34 weak pthread symbols may be unavailable and the
+  collector declines to sweep (it still allocates but never collects);
+  unsupported targets likewise degrade to never collecting.
+- **Arena remains opt-in.** `stdlib/arena` is a deterministic region allocator
+  with `with arena_new() as a:` / `arena_reset`; it is unchanged and remains
+  useful for known-boundary memory and GC-free builds. GC never makes a pointer
+  used after `arena_reset`/`Arena.close` valid.
+
+This closes language-gaps A3 for ordinary single-threaded Rust-built programs
+**with these boundaries**, not as a claim that all memory is fully managed.
+See [gc notes](gc-notes.md) for the design and test evidence.
+
 ## Tooling contract (AI-native)
 
 - `Aoxn build file.ax [-o out] [--O0|--O1|--O2|--O3]` 闁?native executable
   (O3 default: the level selects the clang `-O` used to compile the generated C).
+  The clang compile includes the injected GC runtime header by default
+  (`AOXN_NO_GC=1` opts out); see [Memory management](#memory-management-unreleased-language-gaps-a3).
 - `Aoxn run file.ax [-- args...]` 闁?compile and run; the arguments after `--`
   reach the program through `argc()`/`arg(i)` (v0.42.0).
 - `Aoxn test <file.ax|dir> [--O0|--O1] [-l lib] [--json] [-- args...]` (unreleased)
@@ -1854,7 +1946,9 @@ def main() -> int:
   entry is imported by absolute path, so the file may also declare `main`.
   Rust CLI only: the selfhost loader does not resolve selective imports.
 - `Aoxn c file.ax` 闁?print the generated C text (v0.29.0: the C-emitting
-  backend is the only backend; `Aoxn ir` is kept as a deprecated alias).
+  backend is the only backend; `Aoxn ir` is kept as a deprecated alias). The
+  printed text does not contain the injected GC runtime header and compiling it
+  by hand stays GC-free.
 - `Aoxn doctor [--json] [--no-smoke]` (v0.30.0) 闁?report the install root,
   the stdlib, the resolved clang and its version, then compile and run a
   one-line program that imports the stdlib; exit code 0 means the toolchain
@@ -1873,7 +1967,8 @@ def main() -> int:
 - `Aoxn run` and `Aoxn build` share one content-hash cache of the built
   executable: the key covers the content of the entry file *and all
   transitive imports*, plus the compiler binary, every codegen-affecting
-  option (`--O*`, `--cpu`, `AOXN_CPU`, `-l`/`-L`, resolved clang path) and the
+  option (`--O*`, `--cpu`, `AOXN_CPU`, `-l`/`-L`, resolved clang path,
+  `AOXN_NO_GC` and `AOXN_GC_RUNTIME`) and the
   output-relevant link flags. `target/cache` holds the entries
   (`AOXN_CACHE_DIR` to relocate, `AOXN_NO_CACHE=1` to disable, 64-entry
   approximate LRU). Re-running or re-building an unchanged program skips
@@ -1899,7 +1994,9 @@ def main() -> int:
   wall clock; `AOXN_TC_TRACE=1` - per-function typecheck markers;
   `AOXN_CLANG=<path>` - select the clang executable;
   `AOXN_CLANG_ARGS` - newline-separated flags, the env-var form of
-  `--clang-arg`; `AOXN_CC_WARNINGS=1` - same as `--cc-warnings`.
+  `--clang-arg`; `AOXN_CC_WARNINGS=1` - same as `--cc-warnings`;
+  `AOXN_NO_GC=1` - opt out of GC runtime injection; `AOXN_GC_RUNTIME=<path>` -
+  use an alternate GC runtime header (development).
 
 Diagnostics stages: `lex`, `parse`, `type`, `internal`, `link`, `io`, `asset`,
 `cc`.
@@ -1920,6 +2017,10 @@ pointers or exceptions, nor implement parameter defaults or namespace bindings.
 See [C compatibility and emitter parity](c-compatibility.md) for the mapping,
 intentional semantic differences, tests and limits. This does not change the
 language's existing unsafe-memory or FFI contract.
+The Rust compiler injects the GC runtime header at compile time (`-include`),
+not into the emitted C; `aoxn c`/manual-clang and selfhost-built binaries are
+GC-free, and the FFI ownership/rooting rules are in
+[Memory management](#memory-management-unreleased-language-gaps-a3).
 
 ## Platform support
 
@@ -1983,9 +2084,13 @@ Ordered by how much they cost the language's Python parity.
    for `int`/`float` (`{x:.2f}`, `{n:08x}`, `{n:b}`), mirrored in the
    selfhost compiler with byte-identical C. Raw newlines are accepted inside
    string literals, so multi-line f-strings work in both front ends.
-6. Memory: string interning or arena freeing (currently concatenation leaks);
-   dict values are never freed either (a dict lives as long as the program,
-   like every other heap block in the language).
+6. ~~Memory~~ — **automatic conservative mark-sweep GC shipped (unreleased,
+   language-gaps A3)** for ordinary single-threaded programs built by the Rust
+   compiler (`aoxn run`/`build`/`test`); `AOXN_NO_GC=1` opts out, and
+   `stdlib/arena` remains an opt-in deterministic region allocator. GC-free
+   builds (`aoxn c` + manual clang, selfhost) keep the old never-freed
+   behaviour, and the documented conservative/thread/FFI boundaries apply (see
+   §Memory management). String interning is not part of this.
 7. Standard library expansion: containers, IO, crypto 闁?the module-by-module
    plan (all 31 Python stdlib modules, batched and feasibility-rated, plus the
    15 third-party libraries in 閹?) is in `docs/stdlib-todo.md`; its 閹? lists the
@@ -2013,6 +2118,9 @@ Ordered by how much they cost the language's Python parity.
    `set[T]`/set literals, `with`, `enum`/`match`/`Any`, **closures / lambdas**
    (unreleased, language-gaps C2: `closure(...) -> ...` values and `lambda`
    expressions), **generators** (unreleased, C3: `generator[T]`, `yield`,
-   `for`/`next`) and **traits/interfaces** (unreleased, C4 residual: `trait` +
-   `impl`, static `where` and dynamic dispatch). Decorators, classes/
-   inheritance/default trait methods, and automatic GC remain open.
+   `for`/`next`), **traits/interfaces** (unreleased, C4 residual: `trait` +
+   `impl`, static `where` and dynamic dispatch) and **automatic GC**
+   (unreleased, A3: injected conservative mark-sweep for ordinary
+   single-threaded Rust-built programs; see §Memory management). Decorators,
+   classes/inheritance/default trait methods, a precise/moving GC and
+   multi-threaded automatic collection remain open.

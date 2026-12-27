@@ -18,6 +18,16 @@ All modules are **plain Aoxn** except `hmac.ax` (function pointers, marked
 APIs used (kernel32 time/filesystem) and the CRT math functions all link
 through the default set, and Linux links libc (plus the compiler's `-lm`).
 
+**Memory note (unreleased, A3).** Since the automatic-GC change, `aoxn run`,
+`aoxn build` and `aoxn test` inject a conservative mark-sweep GC runtime into
+the compiled C, so the ordinary string/container allocations the notes below
+call "leaked" or "never freed" are collectable once unreachable in Rust-built
+single-threaded programs. Statements below that call an allocation
+"leaked by design" describe the old/GC-free builds (`aoxn c` + manual clang,
+selfhost, `AOXN_NO_GC=1`) or the O(n²) allocation traffic itself — the GC does
+not erase that traffic. `stdlib/arena` remains the opt-in deterministic region
+allocator; see `docs/gc-notes.md`.
+
 ## The one-platform rule, and how a module obeys it
 
 An `extern def` a program CALLS is a symbol reference in the object file,
@@ -246,7 +256,8 @@ since `as_string` is a **cast**, the returned string pointed into the block
 that had just been freed — glibc then handed the same chunk straight back to
 the next `os_cwd()`, so two answers compared equal with the directory having
 moved (v0.50.5). **Rule for this module: `as_string` aliases, so never
-`free` a buffer a returned string points at — copy, or let it leak.**
+`free` a buffer a returned string points at — copy, or let the GC reclaim it
+once unreachable (it leaks only in GC-free builds).**
 
 The Win32 core, everything through the `W` APIs with UTF-8 ↔ UTF-16
 conversion (the `os_to_wide`/`os_from_wide` helpers are deliberately
@@ -328,13 +339,15 @@ Two loops in this module were quadratic, and one of them was a leak:
   an `sn` field, computed once in `j_parse`/`j_parse_into`. Measured at
   `-O3`: 266 KB went from 7064 ms to 7 ms.
 - **`jp_str`** allocated the whole document for EVERY string. Safe (escapes
-  only shrink, so the decoded form always fits) but never freed by design, so
-  a 330 KB document with 20 000 strings pushed 6.29 GB of allocator traffic
-  through a 325.8 MB peak. It is now sized from the remaining input and grown
-  geometrically — same document, 4.8 MB.
+  only shrink, so the decoded form always fits) but abandoned until process
+  exit in the old allocator, so a 330 KB document with 20 000 strings pushed
+  6.29 GB of allocator traffic through a 325.8 MB peak. (Under the default GC
+  those old buffers are collectable, but the traffic and peak were the
+  problem.) It is now sized from the remaining input and grown geometrically —
+  same document, 4.8 MB.
 - **`j_dumps`** built its result by repeated `out = out + ...`. Concatenation
   allocates a fresh buffer per step and abandons the old one, so an n-element
-  container cost n(n+1)/2 allocations with every intermediate leaked: a
+  container cost n(n+1)/2 allocations with every intermediate abandoned: a
   20 000-key response touched 8627.8 MB and 28.4 s. It is now one pass into
   `JOut`, a byte sink that grows geometrically, threaded by value (there is
   no address-of, so the cursor is handed back rather than pointed at).
@@ -400,8 +413,9 @@ used to `strlen` the whole network buffer per line.
 
 **2. Never grow a string in a loop with `out = out + …`.** Concatenation
 allocates a fresh buffer per step and abandons the old one: O(n²)
-allocations and O(n²) leaked bytes (strings leak by design — that is the
-contract, the waste is not). Rewritten into byte sinks: `an_msgs_json`,
+allocations and O(n²) bytes (with the default GC the abandoned buffers are
+collectable, but the O(n²) traffic and peak are not; GC-free builds still
+leak them). Rewritten into byte sinks: `an_msgs_json`,
 `an_blocks_json`, `an_msg_text`, `an_msg_thinking`, `oa_body_chat`,
 `oa_body_embeddings`, `oa_responses_text`, `datetime_format`,
 `net_url_encode_pairs`, the `path_norm` join — 200 messages of 8 KB went
@@ -507,12 +521,15 @@ Demo: `examples/tvec_demo.ax`. Tests: `tests/tvec.rs`.
 ## arena
 
 `import * from "stdlib/arena"` — an opt-in **scoped, deterministic region
-allocator** for long-running work (language-gaps A3 is **partially addressed**,
-not closed; there is still no tracing GC and ordinary string/dict allocations
-are not freed). A chunked bump allocator hands out aligned blocks and strings
-that all die together at `arena_reset` or `Arena.close`; because `Arena` has a
-`close` method, `with arena_new() as a:` uses the existing C6 `with` cleanup
-on every exit path (normal, return, raise, break/continue).
+allocator**. It remains available with the automatic GC (language-gaps A3 is
+closed for ordinary single-threaded Rust-built programs by the injected GC):
+use the arena when memory has a known lifetime boundary, when you want
+deterministic release/reuse at that boundary without waiting for a sweep, or in
+GC-free builds (`aoxn c` + manual clang, selfhost, `AOXN_NO_GC=1`). A chunked
+bump allocator hands out aligned blocks and strings that all die together at
+`arena_reset` or `Arena.close`; because `Arena` has a `close` method,
+`with arena_new() as a:` uses the existing C6 `with` cleanup on every exit path
+(normal, return, raise, break/continue).
 
 ```aoxn
 import * from "stdlib/arena"
@@ -535,10 +552,15 @@ once (chunks stay as the high-water mark) and returns bytes reclaimed;
 **Lifetime contract (not enforced):** arena pointers/strings are valid only
 until the next reset/close; do not store them in a dict/Vec/struct and read
 them later (`arena_keep` first); a `raise` payload built in the arena must be
-`arena_keep`d; an arena is single-threaded. **What is not reclaimed:** ordinary
-`+`, f-strings, `str(n)`, `s[i]`, `s[a:b]`, `str_sub`, `dict`/`set`/enum/`Any`/
-`Vec`/`TVec`/`StrBuf` allocations. See `docs/gc-notes.md` for the design
-rationale, measured bounds and remaining gap; tests: `tests/gc.rs`.
+`arena_keep`d; an arena is single-threaded. **What is reclaimed, and by what:**
+the arena deterministically frees blocks/strings/ABuf buffers built in it at
+reset/close. In GC-enabled Rust builds ordinary `+`, f-strings, `str(n)`,
+`s[i]`, `s[a:b]`, `str_sub`, `dict`/`set`/enum/`Any`/`Vec`/`TVec`/`StrBuf`
+allocations, `arena_keep` copies and arena chunks are also GC-tracked and
+reclaimed once unreachable; GC-free builds keep the old never-freed behaviour
+for those. Using a pointer after reset/close is still undefined even though GC
+is enabled. See `docs/gc-notes.md` for the design, measured bounds and exact
+boundaries; tests: `tests/gc.rs` (arena) and `tests/gc_auto.rs` (automatic GC).
 
 ## csv
 
@@ -564,7 +586,7 @@ if csv_parse("a,\"unterminated").err != 0:
 | `csv_max_cols(t)` | maximum row width |
 | `csv_dumps(t)` / `csv_dumps_lf(t)` | serialize with CRLF (RFC/Python writer) or LF |
 | `csv_row_text(fields)` | one serialized record, no line ending |
-| `csv_free(t)` | free row buffers (strings still leak by design) |
+| `csv_free(t)` | free row buffers explicitly (GC-enabled builds also reclaim unreachable strings; GC-free builds still leak them) |
 
 Rules and Python deltas:
 

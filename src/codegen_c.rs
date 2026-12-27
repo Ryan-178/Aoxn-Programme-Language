@@ -53,7 +53,7 @@ pub(crate) const C_KEYWORDS: &[&str] = &[
 const RUNTIME_NAMES: &[&str] = &[
     "malloc", "free", "realloc", "memcpy", "memset", "strlen", "strcmp", "strncmp", "snprintf",
     "printf", "puts", "_setmode", "fopen", "fread", "fwrite", "fseek", "ftell", "fclose",
-    "system",
+    "system", "calloc", "CreateThread", "pthread_create",
 ];
 
 /// Runtime reflection helpers (unreleased, language-gaps A4), emitted only
@@ -1097,6 +1097,15 @@ pub fn generate_to_object(
     // `--clang-arg` passthrough (v0.42.0): -g, -fsanitize=*, -fno-strict-aliasing, ...
     for a in crate::extra_clang_args() {
         cmd.arg(a);
+    }
+    // language-gaps A3: inject the header-only conservative GC runtime into
+    // the C compile. The emitted C text above is unchanged (so `aoxn c`,
+    // emitter parity and the selfhost fixed point stay byte-exact); the
+    // runtime redirects malloc/realloc/free and scans roots. `AOXN_NO_GC=1`
+    // opts back into the old leaking allocator for experiments.
+    if crate::gc_runtime::enabled() {
+        let header = crate::gc_runtime::header_path().map_err(Diag::internal)?;
+        cmd.arg("-include").arg(header);
     }
     // mirror the LLVM backend's AOXN_CPU handling; clang spells it -march on
     // x86 and -mcpu elsewhere, and unlike the LLVM-C API it does accept

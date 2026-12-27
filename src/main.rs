@@ -833,6 +833,10 @@ fn cache_key(opts: &Opts) -> Option<String> {
     // clang flags change the OBJECT, so they belong in the key (v0.42.0)
     opts.clang_args.hash(&mut h);
     std::env::var("AOXN_CC_WARNINGS").unwrap_or_default().hash(&mut h);
+    // GC runtime injection changes the OBJECT (A3); both the off switch and
+    // an alternate header path are part of the build identity.
+    std::env::var("AOXN_NO_GC").unwrap_or_default().hash(&mut h);
+    std::env::var("AOXN_GC_RUNTIME").unwrap_or_default().hash(&mut h);
     opts.libs.hash(&mut h);
     opts.lib_paths.hash(&mut h);
     // linked-in toolchain identity (cheap: the resolved clang path)

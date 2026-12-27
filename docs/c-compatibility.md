@@ -54,6 +54,41 @@ from system APIs may require an API-specific wrapper. Variadic functions are not
 supported by fixed-arity `extern def`; do not declare `printf`/`snprintf` as an
 ordinary Aoxn extern to format floating-point arguments.
 
+## Injected GC runtime (unreleased, A3)
+
+`aoxn run`, `aoxn build` and `aoxn test` inject the GC runtime as a **clang
+build flag**, not as emitted C: `runtime/aoxn_gc.h` is embedded in the Rust
+compiler, materialised to a content-addressed temp file, and passed as
+`-include <header>` in `src/codegen_c.rs::generate_to_object`. The C text
+printed by `aoxn c` and compared by emitter parity is unchanged, and the
+selfhost CLI/driver (which compiles without that flag) emits and builds the
+same C without GC.
+
+- A manual `clang` build of `aoxn c` output, a selfhost-built binary, and an
+  `AOXN_NO_GC=1` Rust build are all **GC-free** (old malloc/free behaviour).
+  The Rust CLI's `aoxn run`/`build`/`test` compile path injects the header;
+  `AOXN_GC_RUNTIME=<path>` overrides it for development. Both env values are
+  cache-key inputs.
+- In an injected translation unit the header's macro block redirects
+  `malloc`/`realloc`/`free`/`calloc` and `__builtin_malloc`/`__builtin_realloc`/
+  `__builtin_free`/`__builtin_calloc` to the collector (and renames
+  `ax_err_msg`, `CreateThread` and `pthread_create`). Those six C names
+  (`malloc`, `realloc`, `free`, `calloc`, `CreateThread`, `pthread_create`) are
+  reserved runtime names in codegen, so user Aoxn identifiers cannot collide
+  with the redirection; an `extern def` that declares one of them is redirected
+  too, while foreign symbols with other names are not.
+- **FFI ownership.** An Aoxn `malloc` pointer is a GC block with a hidden
+  header: foreign code must not pass it to libc `free`/`realloc`, and a foreign
+  owner that keeps an Aoxn pointer across collections must pin it
+  (`ax_gc_pin_ll`) or register a root (`ax_gc_root_add_ll`); the Aoxn side must
+  keep the block reachable through scanned memory or a root. Conversely,
+  memory allocated by foreign code is not a GC block: its ownership stays with
+  the foreign side, and pointers stored in it are not scanned. Rust-bridge
+  libc allocations (e.g. macOS HTTP `leak_bytes`) are not collected.
+- The collector is conservative and non-moving; `as_ptr`/`addr_of`/`store_i64`
+  do not pin. Full boundaries and runtime API: `docs/gc-notes.md` and
+  `runtime/README.md`.
+
 ## Intentional language differences
 
 - Conditions require `bool`; integer/float conversions are explicit.
@@ -66,7 +101,12 @@ ordinary Aoxn extern to format floating-point arguments.
   operations that can reallocate. These are different contracts.
 - Signed overflow, invalid array indexing, invalid raw-memory access and invalid
   FFI use are not made safe by compiling through C. Compiling/executing is not a
-  sandbox. String concatenation intentionally leaks; there is no GC guarantee.
+  sandbox. The emitted C itself has no GC: `aoxn c` + manual clang, selfhost
+  builds and `AOXN_NO_GC=1` builds keep the old never-freed concatenation
+  behaviour. The Rust compiler's default build injects a conservative
+  mark-sweep runtime (see "Injected GC runtime" above); it does not make FFI,
+  raw memory or use-after-free safe, and it has the boundaries documented in
+  `docs/gc-notes.md`.
 - Expression evaluation order is not generally pinned beyond documented
   short-circuit/control-flow rules; do not infer Python evaluation order from
   Python-style surface syntax.
@@ -137,10 +177,13 @@ Runtime reflection (unreleased, A4) is likewise Rust-only: stage 2 refuses the
 `TypeInfo`/`ReflectValue` types and all reflection builtin calls **by name**
 (`tests/reflection.rs`). Generators (unreleased, C3) are Rust-compiler-only:
 stage 2 refuses `generator[...]` and `yield` **by name**
-(`tests/generators.rs`). The opt-in `stdlib/arena` module (A3 partial) is plain
-Aoxn and adds no compiler code; importing it in a stage-2 program is already
-refused by the existing `with`/method boundaries because the module uses
-`with` and methods. Embedded NUL escapes and
+(`tests/generators.rs`). The opt-in `stdlib/arena` module is plain Aoxn and adds
+no compiler code; importing it in a stage-2 program is already refused by the
+existing `with`/method boundaries because the module uses `with` and methods.
+Automatic GC (unreleased, A3) is injected by the Rust compiler outside the C
+text: the selfhost CLI/driver does not inject it, so selfhost-built binaries
+remain GC-free and fixed-point-compatible (see "Injected GC runtime" above).
+Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same
@@ -304,8 +347,10 @@ externs, variadic externs, `sizeof`, taking a struct address, general references
 mirror; storable or returnable references exist nowhere),
 `set[T]` / `dict[V]` / tuple / comprehension selfhost mirrors, struct methods,
 operator overloading, `with`, multiple array length parameters / `where`
-constraints, `enum`/`match`, `Any`, closures or GC. Porting newer Rust-only language features into selfhost is a
-separate project. Documentation cleanup outside this compatibility boundary and
+constraints, `enum`/`match`, `Any`, closures, or a selfhost-injected GC runtime
+(GC is a Rust-compiler `-include` injection; selfhost builds stay GC-free).
+Porting newer Rust-only language features into selfhost is a separate project.
+Documentation cleanup outside this compatibility boundary and
 changes to the frozen `wiki/` are not part of this work.
 
 ## Evidence entry points

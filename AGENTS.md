@@ -19,6 +19,11 @@ when the grammar changes. **v0.55.0 snapshot 5 adds a Rust bridge**: `import "./
 language card below** (`## Aoxn language card`) -- the whole surface,
 condensed from `docs/spec.md` + the stdlib sources, so a correct program can
 be written first-shot WITHOUT probe files. Update `CHANGELOG.md` on every version bump.
+**The unreleased batch also adds automatic GC (A3)**: `runtime/aoxn_gc.h` is
+embedded in the Rust compiler and injected into clang via `-include`, so
+`aoxn run`/`build`/`test` reclaim unreachable allocations by default
+(`AOXN_NO_GC=1` opts out; emitted C unchanged; `aoxn c`/manual clang/selfhost
+builds stay GC-free). See the Automatic GC card section and `docs/gc-notes.md`.
 **The wiki (`wiki/`) is FROZEN since v0.29.3 (user instruction)** 鈥?do not
 update wiki pages anymore; `docs/` is the living documentation and stays in
 sync. AGENTS.md is a published repo file (tracked since v0.29.3) 鈥?update it
@@ -269,7 +274,8 @@ compatibility (it is the only backend); any other value errors out.
 `Aoxn run` AND `Aoxn build` share the exe cache: content hash of entry+all
 transitive imports + compiler identity + options in `target/cache` 鈥?an
 unchanged re-run/re-build skips compile and link (run: ~1.1s 鈫?~85ms).
-`AOXN_NO_CACHE=1` disables, `AOXN_CACHE_DIR=<dir>` relocates.
+`AOXN_NO_CACHE=1` disables, `AOXN_CACHE_DIR=<dir>` relocates. The GC switches
+`AOXN_NO_GC` and `AOXN_GC_RUNTIME` are hashed into the executable cache key too.
 
 Env (install layout, v0.30.0): `AOXN_HOME=<root>` = toolchain root (default:
 the parent of the executable's `bin/`), `AOXN_STDLIB=<dir>` = the stdlib
@@ -286,9 +292,10 @@ pipeline phase wall-clock (lex/parse/typecheck/codegen/link);
 executable; `AOXN_RUSTC=<path>` selects the rustc used by `.rs` imports
 (discovery: `AOXN_RUSTC`, else `PATH`, else `~/.cargo/bin`); `AOXN_CLANG_ARGS` (newline-separated) is the env form of the
 repeatable `--clang-arg` / `-g` passthrough; `AOXN_CC_WARNINGS=1` is the env
-form of `--cc-warnings` (drops the hard-coded `-w`). NOTE: `AOXN_DUMP_IR`,
-`AOXN_PASSES`, `AOXN_BACKEND`, `AOXN_CG_TRACE` are DEAD since v0.29.0
-(LLVM-era).
+form of `--cc-warnings` (drops the hard-coded `-w`). `AOXN_NO_GC=1` disables
+the automatic GC runtime injection; `AOXN_GC_RUNTIME=<path>` uses an alternate
+GC header (development). NOTE: `AOXN_DUMP_IR`, `AOXN_PASSES`, `AOXN_BACKEND`,
+`AOXN_CG_TRACE` are DEAD since v0.29.0 (LLVM-era).
 
 Single test: `cargo test --test pipeline recursion_fib`. Rust bridge tests: `cargo test --test rust_interop` (needs clang + rustc; `AOXN_TEST_REQUIRE_CLANG`/`AOXN_TEST_REQUIRE_RUSTC` turn a missing toolchain from a skip into a failure).
 
@@ -468,8 +475,9 @@ end answers `""` (compiler-side clamp, a SECURITY.md property); array
 indexing is unchecked C-style by design. `\0` inside a string truncates
 every string builtin -- byte buffers go through `as_ptr`/`store_u8`.
 Building a string in a loop with `out = out + x` is O(n^2) (every `+`
-mallocs a fresh buffer and leaks the old one): use `StrBuf` (`sb_new` /
-`sb_byte` / `sb_str` / `sb_text`, threaded by value).
+mallocs a fresh buffer and abandons the old one; GC reclaims it later, but
+the O(n^2) traffic remains): use `StrBuf` (`sb_new` / `sb_byte` / `sb_str` /
+`sb_text`, threaded by value).
 
 ### dict, Vec, None, fn pointers
 
@@ -615,7 +623,8 @@ def main() -> int:
   defaults and `where` work. Errors propagate at the consuming `for`/`next`
   (catchable, generator then done); a consumer `break` leaves the handle
   resumable. `with` closes on resume across the exit/raise; dropping a handle
-  mid-iteration skips cleanup (no GC).
+  mid-iteration skips cleanup (no finalizer; the unreachable frame is
+  GC-reclaimable in GC-enabled builds).
 - C lowering: `ax_gen_frame_<c>` heap frame (params + all locals + loop state),
   `ax_gen_step_<c>` with `switch(state)`/`goto resume_k`, entry name/signature
   kept as the factory returning `ax_gen*`; runtime emitted only when generators
@@ -746,7 +755,52 @@ for x in s:                    # insertion order
 - Rust-compiler-only: `selfhost/parser.ax` refuses `set[` and `{a, b}` BY NAME;
   a program that never uses a set emits byte-identical C.
 
-### Arena (unreleased, language-gaps A3 partial) -- bounded memory for long-running work
+### Automatic GC (unreleased, language-gaps A3) -- default reclamation
+
+`aoxn run`, `aoxn build` and `aoxn test` compile the generated C with the
+header-only conservative mark-sweep runtime `runtime/aoxn_gc.h` injected via
+clang `-include`. The header is embedded in the Rust compiler
+(`src/gc_runtime.rs`) and materialised to a content-addressed temp file; the
+**emitted C text is unchanged**, so `aoxn c`, emitter parity and the selfhost
+fixed point stay byte-exact. The macro block redirects all generated-code and
+stdlib `malloc`/`realloc`/`free`/`calloc` and `__builtin_*` sites, so ordinary
+`+`/f-strings/`str()`/`s[i]`/slices, `dict`/`set`/enum/`Any`/trait boxes, closure
+environments, generator frames, reflection boxes, `Vec`/`TVec`/`StrBuf` and the
+rest of the stdlib are reclaimed once unreachable (cycles included). Auto
+collection runs when `bytes_since_gc >= max(2 * live, 1 MiB)`; explicit
+`extern def ax_gc_collect() -> int` (and stats/pin/root `ax_gc_*` long-long
+helpers) exist for tests/systems code.
+
+- Switches: `AOXN_NO_GC=1` opts out (old allocator); `AOXN_GC_RUNTIME=<path>`
+  overrides the header (dev); both hash into the executable cache key.
+- Conservative, non-moving: stale pointer-sized values on the stack/registers
+  can delay reclamation; no compaction; reclamation happens at collection
+  points, not last use. Scanned roots = owner stack, `_setjmp`-captured
+  callee-saved registers, `ax_err_msg`, explicit roots, pinned blocks and
+  marked payloads. `as_ptr`/`addr_of`/`store_i64` do not pin; pointers in
+  foreign/Rust/OS memory, non-scanned statics, other threads or encoded form
+  need `ax_gc_pin_ll`/`ax_gc_root_add_ll`; unaligned pointers in scanned memory
+  are found by byte-stride scanning.
+- FFI: foreign code must not libc-`free`/`realloc` Aoxn `malloc` pointers and
+  must pin/root any Aoxn pointer kept across collections. Rust-bridge libc
+  allocations (macOS HTTP `leak_bytes`) stay uncollected.
+- Threads: `CreateThread`/`pthread_create` are wrapped and set a sticky latch
+  that turns auto-GC off forever; `ax_gc_threads_enter/leave` and
+  `ax_gc_set_thread_count(n>1)` also latch/count. Only the owner thread may
+  `ax_gc_collect()`, and only with no worker counted live (join first or
+  bracket with enter/leave). Worker allocations are tracked and collectable
+  explicitly after join; worker stacks are never scanned. Fibers/stack
+  switching unsupported.
+- No finalizers/weak refs: `with`/`Arena.close`/`vec_free` still run; a dropped
+  generator frame is reclaimed without running pending `with` cleanup.
+  UAF/double-free/interior `free` remain UB. No ASan fake-stack support; Linux
+  pre-2.34 weak pthread may decline to collect.
+- **GC-free paths:** `aoxn c` + manual clang, selfhost CLI/driver builds and
+  `AOXN_NO_GC=1` builds do not inject the header and keep the old never-freed
+  behaviour. A3 is closed for ordinary single-threaded Rust-built programs
+  only, not "all memory fully managed". Full boundaries: `docs/gc-notes.md`.
+
+### Arena (unreleased, language-gaps A3) -- opt-in deterministic region memory
 
 ```Aoxn
 import * from "stdlib/arena"
@@ -764,11 +818,14 @@ def render(n: int) -> string:
   from_int/from_float/from_bool`, and the `ABuf` builder (`ab_new/len/reserve/
   byte/str/int/float/text`) all allocate from the arena. Stats: `arena_cap/
   used/served/allocs/resets/chunks`.
-- Only arena-built blocks/strings/ABuf buffers are reclaimed. Ordinary `+`,
-  f-strings, `str(n)`, `s[i]`, `s[a:b]`, `str_sub`, `dict`/`set`/enum/`Any`/
-  `Vec`/`TVec`/`StrBuf` remain malloc'd and are NOT freed; `arena_keep` copies
-  out to ordinary heap too. There is no tracing GC and **A3 is only partially
-  addressed** (`docs/gc-notes.md`).
+- The arena gives deterministic release at reset/close: blocks/strings/ABuf
+  buffers built in the arena are reclaimed by it. Ordinary `+`, f-strings,
+  `str(n)`, `s[i]`, `s[a:b]`, `str_sub`, `dict`/`set`/enum/`Any`/`Vec`/`TVec`/
+  `StrBuf` are GC-managed in Rust-built single-threaded programs (above) and
+  never freed in GC-free builds; `arena_keep` copies are ordinary allocations
+  too (GC-managed when GC is on). In a GC-enabled build arena chunks and kept
+  copies are tracked blocks as well, but reset/close still frees immediately
+  and deterministically; using a pointer after reset/close is still UB.
 - Lifetime is a discipline: pointers die at `arena_reset`/`arena_close`; don't
   store arena strings in a dict/struct/Vec across a reset; a `raise` payload
   must be `arena_keep`d; one arena is single-threaded. No new syntax, so no
@@ -869,8 +926,9 @@ def main() -> int:
 - Trait values nest in fields/arrays/dicts/tuples/`Shape | None`; trait
   methods may take/return trait values; they are opaque (no field access,
   construction, downcast, `match`, `with`, `==`, `print`, `in`, `len` or
-  operator dispatch). Copies share the box; boxes are never freed. Methods
-  take `self` by value.
+  operator dispatch). Copies share the box; there is no user-facing free —
+  GC-enabled Rust builds reclaim unreachable boxes, GC-free builds never free
+  them (see Automatic GC). Methods take `self` by value.
 - All errors are named diagnostics (duplicate/missing/extra/wrong-signature
   method/impl, bad receiver, unknown trait/target, unsatisfied `where`, trait
   misuse). C vtable/box/shim helpers are emitted only when traits/impls are
@@ -1028,7 +1086,7 @@ def main() -> int:
 | `"stdlib/bisect"` / `"stdlib/heapq"` | `bisect_left/right`, `insort_left/right` (handles come back), `bisect_find`; `heap_push/_pop/_peek` (pop's value lands in `.res`) |
 | `"stdlib/csv"` | RFC 4180 parse/serialize: `csv_parse`/`csv_read_file` -> `CsvTable`, `csv_rows/cols/get/max_cols`, `csv_dumps` (CRLF) / `csv_dumps_lf`, `csv_row_text`, `csv_free`; errors are values (`err`/`msg`/`line`/`col`, no exceptions) |
 | `"stdlib/tvec"` | `TVec`: a growable array of ANY one type (structs, tuples, nested) -- `tvec_new`, `tvec_push`/`get`/`read`/`set`/`pop`/`insert`/`remove`, `tvec_from_array`, stable `tvec_sort` / `tvec_sort_keyed`; mutators take `ref`, answering fns take a seed; Rust-compiler-only |
-| `"stdlib/arena"` | opt-in **arena / region memory** for long-running loops (unreleased, A3 partial): `with arena_new() as a:` (C6 close on every exit), `arena_reset`, `arena_alloc/zalloc/copy`, `arena_str/sub/concat/concat3/join/from_int/from_float/from_bool`, `ABuf` builder (`ab_*`), `arena_keep` copy-out; only arena-built values are reclaimed; ordinary `+`/dict still leak; no auto GC |
+| `"stdlib/arena"` | opt-in **arena / region memory** for long-running loops (unreleased, A3): `with arena_new() as a:` (C6 close on every exit), `arena_reset`, `arena_alloc/zalloc/copy`, `arena_str/sub/concat/concat3/join/from_int/from_float/from_bool`, `ABuf` builder (`ab_*`), `arena_keep` copy-out; deterministic reset/close. Ordinary `+`/dict/`Vec` etc. are GC-managed under `aoxn run/build/test` (Automatic GC card above) and leak only in GC-free builds (`aoxn c` + manual clang, selfhost, `AOXN_NO_GC=1`) |
 | `"stdlib/random"` | deterministic non-crypto MINSTD: `random_seed/next/below/range`, `random_float`, `random_float_next/range` (result in `.fval`); rejection sampling, error leaves state unchanged; no CSPRNG API |
 | `"stdlib/socket"` | minimal blocking IPv4 TCP: `socket_init`, `socket_connect`, `socket_listen`, `socket_accept`, `socket_send_bytes/str`, `socket_recv`, `socket_recv_all/line`, `socket_close`; `Sock{fd,err,msg}` values; Windows `-l ws2_32`, POSIX no extra lib; no DNS/UDP/IPv6/TLS/timeouts, no SO_REUSEADDR |
 | `"stdlib/re"` | backtracking Python-`re` subset: `re_compile/exec/search/match/fullmatch/group/start/end/groups/findall/sub/split`; `* + ? \| () (?:) [] {m,n} .`, classes, lazy, anchors, `\b\d\w\s`; byte-wise; backrefs/lookaround/flags/`\xHH` are clean compile errors; no externs, selfhost-compilable |
@@ -1106,13 +1164,17 @@ Landed in the unreleased gaps batch (NOT in the missing list): `enum`
 tagged unions + `match` (exhaustive; no `is Variant` narrowing, no `default`
 arm, no enum indexing/`==`/`print`), and `Any` (a runtime-tagged SCALAR box —
 arrays/dicts/structs cannot be wrapped). See the Enums/`Any` block above.
-Also landed: closures/lambdas (`closure(...) -> ...` + `lambda`, C2) — see
+Also landed: automatic conservative mark-sweep GC for ordinary single-threaded
+Rust-built programs (language-gaps A3; `runtime/aoxn_gc.h` injected by the
+Rust compile path, `AOXN_NO_GC=1` opts out; boundaries in the Automatic GC
+block above); closures/lambdas (`closure(...) -> ...` + `lambda`, C2) — see
 the Closures block above; runtime reflection (`TypeInfo`, `ReflectValue`, 49
-builtins, A4) — see the Reflection block above; and opt-in scoped arena memory
-(`stdlib/arena.ax`, A3 partial) — see the Arena block above; and `trait`/`impl`
-interfaces with static + dynamic dispatch (C4 residual) — see the Traits block
-above; and lazy generators (`generator[T]` + `yield` + `for`/`next`, C3) —
-see the Generators block above. A3 is not fully closed (no automatic GC), and
+builtins, A4) — see the Reflection block above; opt-in scoped arena memory
+(`stdlib/arena.ax`) — see the Arena block above; `trait`/`impl` interfaces with
+static + dynamic dispatch (C4 residual) — see the Traits block above; and lazy
+generators (`generator[T]` + `yield` + `for`/`next`, C3) — see the Generators
+block above. A3 is closed for ordinary single-threaded Rust-built programs (the
+GC is conservative; GC-free paths and the thread latch still apply), and
 classes/inheritance, default trait method bodies, decorators, lambda statement
 bodies and capture-by-reference still do not exist.
 
@@ -1740,7 +1802,9 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   name; construction requires every field by name (`Point(x=1, y=2)`).
 - Strings are immutable byte sequences: `+` concatenates, all six comparisons
   work byte-wise, `len()` is bytes. They live in struct fields/arrays by
-  shared pointer (safe: immutability); concat results leak by design.
+  shared pointer (safe: immutability). Concat results are heap-allocated; they
+  are GC-managed under the injected runtime (`aoxn run/build/test`) and never
+  freed in GC-free builds (see Automatic GC).
 - **Several array length parameters per function** (unreleased, B5):
   `def f[T, N, M](a: [T; N], b: [T; M])` — inferred independently (sentinel
   = `GENERIC_LEN - index`, so single-length generics keep their exact C);
@@ -2118,9 +2182,12 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
 - **`\r` EXISTS since v0.42.0** (six escapes: `\n \t \r \0 \\ \"`). The web
   layer predates it and still spells CRLF as raw bytes 13/10 (`bb_crlf`) 鈥?
   that works and is not a bug; new code can write `"...\r\n..."` directly.
-- Long-running servers must render into byte buffers (`bb_*` in
-  `http_buf.ax`): string concat results leak by design, so per-request concat
-  would balloon RSS. This is idiomatic (C-style), not a bug.
+- Long-running servers should render into byte buffers (`bb_*` in
+  `http_buf.ax`): concat results are GC-managed under `aoxn run/build/test`,
+  but the collector is conservative/thresholded, and GC-free builds (`aoxn c` +
+  manual clang, selfhost, `AOXN_NO_GC=1`) still leak per-request concat.
+  Buffer discipline keeps RSS low and predictable; it is idiomatic (C-style),
+  not a bug.
 - HTTP framing: drain loop in `serve.ax` handles several requests per recv
   and partial requests (scan for `\r\n\r\n`, slide remainder with a byte loop
   鈥?overlapping `memcpy` is UB). Dynamic responses go out as ONE segment
@@ -2477,8 +2544,9 @@ crates/aoxn-pkg       package manager crate (its own dependency set; see above)
   can decide - which is why this one recurred after the stdlib scan was
   already in place.
 - **`as_string` is a CAST, not a copy** (`codegen_c.rs` emits `((char*)(x))`),
-  so its result ALIASES the buffer it is given 鈥?freeing that buffer is a
-  use-after-free, and the language's own rule is that strings leak by design.
+  so its result ALIASES the buffer it is given — freeing that buffer is a
+  use-after-free (an interior pointer passed to `free` is UB even under GC;
+  ordinary values are GC-managed only in Rust-built binaries).
   v0.50.5 was `os_cwd()` doing exactly that on the POSIX arm: it returned
   `as_string(p)` and freed `buf` (`p` IS `buf`). It is not a rare crash 鈥?
   glibc returns the same 4096-byte chunk on the next request, so the second
