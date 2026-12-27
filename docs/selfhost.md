@@ -49,13 +49,18 @@
 > language-gaps A2) is outside for the same three reasons — it is written
 > with `ref`, `sizeof` and `addr_of` — so a program that merely IMPORTS it
 > is a refusal in both selfhost stages, never a silent divergence
+> (`tests/selfhost_cli.rs`).
 > Closures and lambdas (unreleased, `closure(...) -> ...` and `lambda`) are
 > Rust-compiler-only as well; the stage-2 parser refuses the `closure` type
 > and `lambda` expressions **by name**, because the self-hosted lexer has no
 > `lambda` keyword and would otherwise read it as an identifier. Programs
 > using neither emit byte-identical C, so the fixed point is unaffected;
 > `tests/selfhost_cli.rs` pins both refusals and that Rust `check` accepts
-> the same sources. One shared rule was corrected in BOTH
+> the same sources. Generators (`generator[T]`, `yield`), `trait`/`impl`
+> interfaces, and reflection (`TypeInfo`/`ReflectValue` and its builtins) are
+> Rust-compiler-only too; their stage-2 parser refusals are pinned in
+> `tests/generators.rs`, `tests/classes_traits.rs` and `tests/reflection.rs`.
+> One shared rule was corrected in BOTH
 > compilers while the definitely-bound rule was proved: the exit verdict
 > behind all-paths-return and the nullable merge. `block_ends_in_exit` in
 > `selfhost/typecheck.ax` mirrors the corrected `try` rule (a `try` leaves

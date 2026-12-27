@@ -130,7 +130,17 @@ name**. Closures and lambdas (unreleased, C2) are Rust-compiler-only too: the
 selfhost parser refuses the `closure(...) -> ...` type spelling and `lambda`
 expressions **by name** (the self-hosted lexer has no `lambda` keyword), and
 `tests/selfhost_cli.rs` pins both refusals and that Rust `check` accepts the
-same sources. Embedded NUL escapes and
+same sources. `trait`/`impl` interfaces (unreleased, C4 residual) are
+Rust-compiler-only: stage 2 refuses `trait` and `impl` **by name**
+(`tests/classes_traits.rs` pins the stage-2 refusals and Rust acceptance).
+Runtime reflection (unreleased, A4) is likewise Rust-only: stage 2 refuses the
+`TypeInfo`/`ReflectValue` types and all reflection builtin calls **by name**
+(`tests/reflection.rs`). Generators (unreleased, C3) are Rust-compiler-only:
+stage 2 refuses `generator[...]` and `yield` **by name**
+(`tests/generators.rs`). The opt-in `stdlib/arena` module (A3 partial) is plain
+Aoxn and adds no compiler code; importing it in a stage-2 program is already
+refused by the existing `with`/method boundaries because the module uses
+`with` and methods. Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
 `argc()`, `arg(i)`, `exit(code)` and `assert(cond[, message])` use the same

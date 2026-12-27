@@ -5774,12 +5774,14 @@ fn block_returns_all(block: &Block) -> bool {
     /// `next(g)` (unreleased, language-gaps C3): one helper per element type
     /// (keyed by its type token, emitted in BTreeMap order):
     ///
-    ///     static struct ax_opt_T ax_gen_next_T(ax_gen* g) {
-    ///         struct ax_opt_T r; T v;
-    ///         memset(&r, 0, sizeof(r)); memset(&v, 0, sizeof(v));
-    ///         if (ax_gen_step(g, &v)) { r.has = 1; r.value = v; }
-    ///         return r;
-    ///     }
+    /// ```c
+    /// static struct ax_opt_T ax_gen_next_T(ax_gen* g) {
+    ///     struct ax_opt_T r; T v;
+    ///     memset(&r, 0, sizeof(r)); memset(&v, 0, sizeof(v));
+    ///     if (ax_gen_step(g, &v)) { r.has = 1; r.value = v; }
+    ///     return r;
+    /// }
+    /// ```
     ///
     /// so `next(g)` is a plain C expression of type `T | None`.
     fn emit_gen_next(&mut self, elem: &Type, arg: &Expr) -> Result<Type, String> {

@@ -58,6 +58,156 @@ shares its storage as in ordinary assignment.
 Still missing from the C2 wish list: decorators (`@`), statement bodies or
 local variables inside lambdas, and capture-by-reference/late binding.
 
+### Lazy generators: `generator[T]`, `yield`, `for` and `next` (language-gaps C3)
+
+A generator is a lazy, resumable function written as an ordinary loop with
+`yield`. Calling it only allocates a heap handle and stores arguments; the
+body starts on the first pull and resumes after the last `yield`, with locals,
+parameters, loop counters and `with`/`try` state preserved in the frame.
+
+- Surface: `generator[T]` (identifier-led type; `generator[T] | None` works),
+  `yield <expr>` as a statement (expression position is a named parse error),
+  `for x in g:` (loop variable `T`) and contextual `next(g) -> T | None` (a
+  user-defined `next` still resolves when the argument is not a generator). A
+  function is a generator iff it is declared `-> generator[T]` and its body
+  contains `yield`; `-> generator[T]` without a yield is an ordinary factory.
+- Semantics: falling off the body or bare `return` ends iteration permanently;
+  `return <value>` is an error; all-paths-return is waived, unreachable
+  statements still rejected. Every yield must be assignable to `T` (`int`
+  widens to `int | None`). `yield` outside a generator, `generator[void]`/
+  `generator[ref T]`, `ref` parameters, generator `==`/`len`/indexing/
+  comprehensions are named errors. Handles are shared heap objects and can be
+  stored in fields/arrays/dicts/tuples/nullables/function pointers; generic
+  generators, struct-method generators, defaults and `where` constraints work.
+- Errors propagate at the consuming `for`/`next` (catchable by `try`; the
+  generator is then done). A consumer `break` leaves the handle resumable;
+  `with` closes on resume across its exit or on raise. Dropping a handle
+  mid-iteration skips pending `with` releases (no GC/finalizers).
+- Lowering keeps the original C function name/signature as a factory returning
+  `ax_gen*`: a heap frame holds params + all locals + persistent loop state; a
+  step function resumes with a `switch(state)`/`goto resume_k`. Runtime helpers
+  are emitted only when generators exist, so non-generator C is byte-identical
+  and deterministic. Rust-compiler-only: `selfhost/parser.ax` refuses
+  `generator[` and `yield` **by name** (`generator`/`next` as ordinary names
+  still work; `tests/generators.rs` pins stage-2 refusals and C parity).
+- Boundaries: no `send()`, `yield from`, generator expressions, comprehensions
+  over generators, explicit `close` or frame reclamation; `while` conditions
+  do not narrow nullables. Tests: `tests/generators.rs` (11). Docs:
+  `docs/spec.md` §Generators, `docs/generators-notes.md`,
+  `docs/language-gaps.md` C3.
+
+### Traits and interfaces: `trait` + `impl`, static and dynamic dispatch (language-gaps C4 residual)
+
+`trait Shape:` declares method signatures only; `impl Shape for Circle:` provides
+them (the methods lower to ordinary `Circle.area` functions, so concrete calls
+keep the existing method path). This closes the interface/trait half of C4; the
+classes/inheritance/default-method half stays out of scope.
+
+- **Static polymorphism**: `def show[T](s: T) -> string where T: Shape` checks
+  the concrete type's impl at instantiation (a trait value satisfies its own
+  trait) and emits direct calls; `T := Shape` in the same generic dispatches
+  dynamically.
+- **Dynamic polymorphism**: a trait-typed value is a heap box `{vtable*, value}`.
+  Concrete structs widen implicitly at annotated let/assign/call arg/return/
+  struct field/dict insert/annotated array literal (and an unannotated `[s, c]`
+  joins at the trait). Calls go through `ax_call_<Trait>_<method>` → vtable →
+  shim → concrete impl; widening boxes a copy, copies share the handle, methods
+  take `self` by value and boxes are never freed. Trait values nest in fields,
+  arrays, dicts, tuples and `Shape | None`; trait methods may take/return trait
+  values; imports (`import *` / `lib.Shape`) work.
+- Trait values are opaque: field access, construction, `match`, `with`, `==`/
+  ordering, `print`, `in`, `len`, operator dispatch and downcasts are refused.
+  All contract errors are named diagnostics (duplicate/missing/extra/wrong-
+  signature method, bad receiver, unknown trait/target, duplicate impl,
+  unsatisfied `where`, trait misuse). `trait`/`impl` are Rust keywords and stage
+  2 refuses both **by name**; `where T: <trait>` hits the existing `where`
+  refusal. Vtable/box/shim helpers are emitted only when traits/impls exist, so
+  trait-free C is byte-identical. Tests: `tests/classes_traits.rs` (13, incl. a
+  real stage-2 refusal pin). Boundaries: no classes, inheritance, default
+  method bodies, downcasts, trait subtyping, generic trait methods, associated
+  types or impls for enums/scalars. Docs: `docs/spec.md` §Traits and interfaces,
+  `docs/classes-traits-notes.md`, `docs/language-gaps.md` C4.
+
+### Runtime reflection: `TypeInfo`, `ReflectValue` and dynamic field access (language-gaps A4)
+
+A4 is closed for runtime type queries and value traversal. Two identifier-led
+builtin types (no import, no syntax beyond the type names) and 49 builtins let a
+program ask at run time what type a value has, which fields a struct declares,
+which variants and payloads an enum has, and what signature a function or
+closure has — and walk any value generically.
+
+- **`TypeInfo`** is an opaque runtime descriptor (`const struct ax_typeinfo*`)
+  returned by `type_of(v)` (evaluates `v` once; `void`/`None` refused). Queries:
+  `type_name/kind/size`, `field_count/name/kind/type/index`, `variant_count/name/
+  arity/field_name/field_kind/field_type/index`, `elem_type`, `array_len`,
+  `tuple_len/tuple_type`, `fn_param_count/fn_param_type/fn_ret_type`. They read
+  emitted metadata tables, so the answer flows through variables, parameters,
+  conditionals and generic instantiations; `type_size` equals `sizeof(T)`.
+  `TypeInfo` supports `==`/`!=` only.
+- **`reflect(v)`** boxes any value into a **`ReflectValue`** (copy plus
+  descriptor). Traversal builtins: `reflect_type/kind`, `reflect_int/float/bool/
+  str`, `reflect_len`, `reflect_field` (struct or active enum variant),
+  `reflect_elem`, `reflect_variant_index/name/field`, `reflect_has_field`,
+  `reflect_is_none`, `reflect_unwrap`, `reflect_set_field`. Struct/array/tuple
+  boxes are copies; enum/dict/set/`Any` share handles; dict/set/`Any` are
+  described but opaque. The tests include a generic `json[T]` serializer over
+  nested structs, struct arrays, tuples, nullables and enum variants using only
+  these builtins.
+- **Runtime field access**: `has_field(v, "name")`, `get_field_{int,float,bool,
+  str}(v, "name")` (any plain struct expression), `set_field_{int,float,bool,
+  str}(v, "name", value)` (struct lvalue only; narrowed-nullable root refused).
+  Missing fields / wrong runtime kinds / out-of-range are catchable `try`/`except`
+  errors through the ordinary slot; wrong static types/arity/lvalue are named
+  compile errors. `get_field_*`/`set_field_*` cover plain struct scalar fields;
+  nested/enum values go through `ReflectValue`.
+- C metadata tables, `ax_ti_*`/`ax_reflect*` helpers and the error slot are
+  emitted only when reflection is used: reflection-free programs (even with
+  structs/enums) emit byte-identical C and remain deterministic across compiles.
+- Rust-compiler-only: `selfhost/parser.ax` refuses `TypeInfo`/`ReflectValue`
+  types and every reflection builtin call **by name**; `tests/reflection.rs`
+  bootstraps the real stage-2 CLI and pins the refusals plus Rust acceptance.
+- Limits (documented in `docs/reflection-notes.md`): no dynamic construction
+  from metadata, no global type list, no locals/param-name/default/closure-
+  capture reflection, no field-offset builtin, no downcast; `dict`/`set`/`Any`
+  opaque in `ReflectValue`; nested struct-field writes need typed `set_field_*`
+  or `reflect_set_field` on the parent. Tests: `tests/reflection.rs` (10).
+  Docs: `docs/spec.md` §Reflection, `docs/reflection-notes.md`,
+  `docs/language-gaps.md` A4.
+
+### `stdlib/arena`: opt-in scoped memory (language-gaps A3, partial)
+
+A3 is **partially addressed, not closed**. A new standalone standard-library
+module `stdlib/arena.ax` provides a chunked, 16-byte-aligned bump/region
+allocator for work with a known lifetime boundary: `with arena_new() as a:`
+runs `Arena.close` on every exit through the existing C6 protocol (normal end,
+`return`, `raise`, `break`/`continue`, nested `with`), and a long-lived arena
+can reuse its high-water memory with `arena_reset(a)`.
+
+- API: `arena_new/new_cap`, `arena_alloc/zalloc/copy`, arena strings
+  (`arena_str/str_n/sub/concat/concat3/join[N]/from_int/from_float/from_bool`),
+  the `ABuf` builder (`ab_new/len/reserve/byte/str/int/float/text`), stats
+  (`arena_cap/used/served/allocs/resets/chunks`), and the `Arena.reset` /
+  `Arena.close` methods. `arena_keep` / `arena_keep_n` copy a value out to
+  ordinary heap before the region dies. OOM/negative/oversized requests raise
+  catchable errors.
+- Only blocks built in the arena are reclaimed. Ordinary `+`, f-strings,
+  `str(n)`, `s[i]`, `s[a:b]`, `str_sub`, and `dict`/`set`/enum/`Any`/`Vec`/
+  `TVec`/`StrBuf` allocations still leak; there is no tracing GC, refcounting,
+  escape analysis or finalizer. A conservative collector was evaluated and
+  rejected as unsound without changing value representations, allocation sites
+  and the stdlib (two allocators, raw `char*`/interior pointers, no stack maps
+  or thread registration, byte-identity); see `docs/gc-notes.md` §1.
+- Arena lifetime is a discipline: pointers die at reset/close; don't store them
+  in a dict/Vec/struct across a reset; a raise payload built in the arena must
+  be `arena_keep`d; one arena per thread.
+- No compiler source or syntax changed: programs that don't import the module
+  emit byte-identical C. Tests (`tests/gc.rs`, 5): 3,000 reset rounds serve
+  9.6 MB through a 16 KiB / 4-chunk high-water mark; 400 MiB of churn under
+  `with`/explicit close peaks at ~6 MiB RSS (vs ~405 MiB unclosed); all
+  primitives, alignment, embedded NUL, copy-out, raise payload, and all `with`
+  exit paths. Docs: `docs/stdlib.md` §arena, `docs/gc-notes.md`,
+  `docs/language-gaps.md` A3.
+
 ### License: MITNC-1.1
 
 Project-original code and documentation are now source-available under the

@@ -6,14 +6,20 @@
 
 **Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-6`
 (2026-12-19).** Fixes target current
-0.55.x. The tree carries the features accumulated since snapshot 5
-(CHANGELOG `[0.55.0-snapshot-6]`): f-string format specifiers, tuples with
-multiple assignment, list/dict comprehensions, the `aoxn test` runner, the
-hashed dict index, explicit non-escaping references (`ref`), `TVec`, checked
-division + wrap-around overflow, `inf`/`nan` literals + `to_bits`/`from_bits`,
-`extern def` function-pointer callback parameters, `set[T]`, struct methods,
-operator overloading, `with` statements, multiple array length parameters +
-`where` constraints, and `enum` tagged unions with `match` plus `Any`. Windows is
+0.55.x. The tree carries snapshot 6 (CHANGELOG `[0.55.0-snapshot-6]`): f-string
+format specifiers, tuples with multiple assignment, list/dict comprehensions,
+the `aoxn test` runner, the hashed dict index, explicit non-escaping references
+(`ref`), `TVec`, checked division + wrap-around overflow, `inf`/`nan` literals +
+`to_bits`/`from_bits`, `extern def` function-pointer callback parameters,
+`set[T]`, struct methods, operator overloading, `with` statements, multiple
+array length parameters + `where` constraints, and `enum` tagged unions with
+`match` plus `Any`. **Unreleased work on top of snapshot 6** adds closures /
+lambdas (`closure(...) -> ...`, `lambda`, C2), lazy generators (`generator[T]`,
+`yield`, `for`, `next`, C3), traits/interfaces (`trait`/`impl`, static and
+dynamic dispatch, C4 residual), runtime reflection (`TypeInfo`, `ReflectValue`,
+dynamic field access, A4), and an opt-in scoped arena (`stdlib/arena`, A3
+partial; ordinary strings/dicts still leak and there is no automatic GC).
+Windows is
 first-class; Linux has an established compiler/stdlib/X11
 baseline. The Linux HTTP, installer, socket and doctor changes were natively
 validated on 2026-11-16 (PR #11: Ubuntu 22.04/24.04 x86_64, Ubuntu 24.04 ARM64,
@@ -94,8 +100,48 @@ captured locals are passed by value. A dict lookup probes an unkeyed FNV-1a
 index over the NUL-terminated key, so hostile keys can force collisions and
 degrade lookups toward a scan (the classic hash-flooding trade-off); probing
 still terminates, the table keeps load <= 1/2, and no access is unchecked.
-Concatenation leaks; no GC or
-general memory-safety guarantee exists. Regex lacks a step budget and can take
+**Closures / lambdas (unreleased, C2)** capture free outer locals BY VALUE into
+a heap environment at creation; outer reassignment is not seen, heap handles
+(dict/set/Vec/TVec) still share storage, and environments are never freed. A
+`ref` inside a lambda body is refused (a capture is a private copy). `fn(...) ->
+...` remains a bare C function pointer for `extern def` callbacks; `closure(...)
+-> ...` is an Aoxn-internal two-word value (`code` + `env`), is not accepted by
+`extern def`, `to_int` or a C ABI caller, and cannot be coerced to `fn`. A
+non-capturing lambda in an expected `fn` context is emitted as an ordinary
+static function; a named function coerces to a `closure` of the exact signature.
+Raises inside a lambda body propagate through the closure call via the ordinary
+error slot. C argument evaluation order is unspecified (as everywhere in Aoxn).
+**Generators (unreleased, C3)** keep a heap frame (parameters, locals, loop and
+`with`/`try` state) that is never freed; a generator handle is a shared heap
+object and `for`/`next` resume it lazily. `with` cleanup runs when the generator
+is resumed across the exit or raises; dropping a handle mid-iteration skips
+pending cleanup. There is no `send`, `yield from`, explicit `close`, or
+suspension across a C callback; errors surface at the consuming `for`/`next`
+statement boundary, and a `next(g)` inside a larger expression can step again
+before the pending check. **Traits / interfaces (unreleased, C4 residual)** are
+compiler-generated heap boxes `{vtable*, copied value}` plus static vtables and
+shims; boxes are never freed, copies share the handle, widening copies the
+struct, methods take `self` by value, and there is no downcast/runtime type
+test. A trait value is opaque; vtables are emitted only from validated `impl`
+blocks, and trait-free programs emit no trait machinery. **Reflection
+(unreleased, A4)** emits static metadata tables and helpers only when used.
+Runtime name/index/kind lookups check the recorded counts and raise through the
+ordinary error slot on a miss; `type_size` matches `sizeof(T)` for value types.
+`get_field_*`/`set_field_*` cover plain-struct scalar fields; `set_field_*`
+requires an lvalue and writes the caller's object (narrowed-nullable roots
+refused). `ReflectValue` boxes are never freed: struct/array/tuple boxes are
+copies, enum/dict/set/`Any` boxes share handles, and dict/set/`Any` are opaque.
+There is no dynamic construction, global type listing, locals/parameter-name/
+closure-capture reflection, field-offset query or downcast; reflection of a
+function/closure exposes parameter and return types only. **`stdlib/arena` (A3
+partial)** is opt-in: only blocks/strings/ABuf buffers built in that arena are
+reclaimed by `arena_reset`/`Arena.close`; ordinary `+`/f-strings/`str()`/
+`dict`/`set`/`Vec`/`TVec` still leak. Arena pointers die at reset/close (use
+afterwards is undefined), there is no escape analysis or borrow checker, a
+`raise` payload built in the arena must be copied out with `arena_keep`, and an
+arena is single-threaded. `arena_keep` returns ordinary malloc'd memory that is
+not freed automatically.
+Concatenation leaks; no automatic GC or general memory-safety guarantee exists. Regex lacks a step budget and can take
 exponential time; use OS resource limits. Compiler recursion has stack limits.
 Malformed source is reported as diagnostics (worst case an `internal` stage),
 never a compiler panic; `tests/robustness.rs` pins that with deterministic
@@ -159,21 +205,26 @@ and runs a smoke program, not every library/TLS/GUI. Optional rustc discovery
 does not prove bridge linking. Deterministic C, parity and fixed points cover
 finite subsets, not full equivalence or security. CI configuration does not
 prove this changed tree ran. The one fresh number is a local test run, not
-an audit: on 2026-12-19 (Windows x86_64, clang 23.1.0) `cargo test -p aoxn
---no-fail-fast` passed 490 tests and `bash run_pkg_tests.sh` 116, with 0
-failures; no other platform was run.
+an audit: on 2026-12-27 (Windows x86_64, clang 23.1.2) `cargo test -p aoxn
+--no-fail-fast` passed 536 tests and `bash run_pkg_tests.sh` 116, with 0
+failures; the doc-test code block in `emit_gen_next` was fixed after that run
+and `cargo test --doc` then reported 0 failures. No other platform was run.
 Review lockfiles and rerun audits. The existing IDE glib exception stays in
 ide/src-tauri/audit.toml, not newly endorsed by this update.
 
 ## 中文
 
 编译器 0.55.0，已发布预发布标签 **v0.55.0-snapshot-6**（2026-12-19），修复当前
-0.55.x；树中为自快照 5 以来并入的特性（CHANGELOG `[0.55.0-snapshot-6]`）：f-string 格式化
+0.55.x；树中包含 snapshot 6（CHANGELOG `[0.55.0-snapshot-6]`）：f-string 格式化
 说明符、元组/多返回值、列表/字典推导式、`aoxn test` 运行器、字典哈希索引、显式
 不可逃逸的引用 `ref`、`TVec`、受检查的除法与回绕溢出、`inf`/`nan` 字面量与
 `to_bits`/`from_bits`、`extern def` 的真实 C 函数指针回调参数、`set[T]`、结构体
 方法、运算符重载、`with` 语句、多个数组长度参数 + `where` 约束，以及 `enum`
-可标记联合 + `match` 与 `Any`。Windows 为一等平台，Linux 已有编译器/库/X11 基线；
+可标记联合 + `match` 与 `Any`。**在 snapshot 6 之上的未发布工作**新增：闭包/lambda
+（`closure(...) -> ...`、`lambda`，C2）、惰性生成器（`generator[T]`、`yield`、
+`for`、`next`，C3）、trait/接口（`trait`/`impl`，静态与动态分派，C4 剩余部分）、
+运行期反射（`TypeInfo`、`ReflectValue`、动态字段访问，A4），以及可选的区域分配器
+（`stdlib/arena`，A3 部分解决；普通字符串/dict 仍泄漏，尚无自动 GC）。Windows 为一等平台，Linux 已有编译器/库/X11 基线；
 本批 HTTP/安装器/socket/doctor 已由 2026-11-16 PR #11 原生验证（Ubuntu
 22.04/24.04 x86_64、Ubuntu 24.04 ARM64、macOS、Windows）；Alpine/musl 与原生
 Wayland 仍未验证；Intel macOS 无独立原生证据。
@@ -215,7 +266,34 @@ handler 必然离开时才算离开；`break`/`continue` 不追踪，只会多�
 推导式降为生成辅助函数，按源自身长度迭代（定长数组的静态 N、字典的实时键数，字符串
 走与 `s[i]` 相同的 clamp 取字节），不新增未检查访问，捕获的局部按值传入；字典查找用
 无密钥的 FNV-1a 索引，恶意键可制造冲突使其退化到接近扫描（经典哈希洪泛权衡），探测
-仍会终止、装载率 ≤ 1/2、且不新增未检查访问；拼接泄漏，无 GC/通用内存安全保证。re
+仍会终止、装载率 ≤ 1/2、且不新增未检查访问；**闭包/lambda（未发布，C2）**在创建时
+把自由外层局部**按值**复制进堆环境；之后改外层变量不影响闭包，heap 句柄
+（dict/set/Vec/TVec）仍共享底层存储，环境永不释放。lambda 体内禁止 `ref`
+（捕获是私有副本）。`fn(...) -> ...` 仍是给 `extern def` 回调用的裸 C 函数指针；
+`closure(...) -> ...` 是 Aoxn 内部两字值（`code` + `env`），不能交给 `extern def`、
+`to_int` 或 C ABI 调用方，也不能转成 `fn`。期望 `fn` 的位置上的非捕获 lambda 会
+编译成普通静态函数；具名函数在签名完全相同时隐式转成 `closure`。lambda 体内的
+raise 经普通错误槽传播给闭包调用者；C 实参求值顺序未指定。**生成器（未发布，C3）**
+的堆帧（参数、局部、循环与 `with`/`try` 状态）永不释放；生成器句柄是共享堆对象，
+`for`/`next` 惰性恢复它。`with` 清理在恢复跨过出口或 raise 时运行；中途丢弃句柄
+会跳过未完成的清理。没有 `send`、`yield from`、显式 `close`，也不能在 C 回调里
+挂起；错误在消费点的 `for`/`next` 语句边界上报，更大表达式里的 `next(g)` 可能在
+pending 检查前再次步进。**trait/接口（未发布，C4 剩余部分）**是编译器生成的堆 box
+`{vtable*, 拷贝的值}` 加静态 vtable/shim；box 永不释放，副本共享句柄，widen 拷贝
+struct，方法按值接收 `self`，没有 downcast/运行时类型测试。trait 值不透明；vtable
+只来自已校验的 `impl` 块，不用 trait 的程序不发射 trait 机制。**反射（未发布，
+A4）**只在程序使用时发射静态元数据表与 helper。运行期名字/下标/kind 查询会检查
+记录的数量，失败经普通错误槽 raise；`type_size` 对值类型等于 `sizeof(T)`。
+`get_field_*`/`set_field_*` 只支持普通 struct 的标量字段；`set_field_*` 要求左值
+并写回调用方对象（收窄 nullable 根拒绝）。`ReflectValue` 盒永不释放：
+struct/array/tuple 是拷贝，enum/dict/set/`Any` 共享句柄，dict/set/`Any` 不透明。
+没有动态构造、全局类型列举、局部变量/参数名/闭包捕获反射、字段偏移查询或
+downcast；函数/闭包反射只暴露参数与返回类型。**`stdlib/arena`（A3 部分）**是
+opt-in：只有该 arena 内构造的块/字符串/ABuf 缓冲会被 `arena_reset`/`Arena.close`
+回收；普通 `+`/f-string/`str()`/`dict`/`set`/`Vec`/`TVec` 仍泄漏。reset/close 后
+旧指针失效（再用是未定义行为），没有逃逸分析/借用检查，arena 内构造的 `raise`
+payload 必须先 `arena_keep`，一个 arena 只供单线程使用；`arena_keep` 返回的普通
+malloc 内存不会自动释放。拼接泄漏，无自动 GC/通用内存安全保证。re
 无预算可指数耗时、编译递归有栈限，需资源限制；畸形源码一律作为诊断（最差为
 `internal` 阶段）上报，绝不 panic 编译器，`tests/robustness.rs` 用固定种子的模糊语料
 对 `compile_to_c` 钉住该性质，`tests/robustness_deep.rs` 再对九个合法程序做截断/
@@ -245,7 +323,8 @@ Rust，预览限 16 MiB。CSS 检查输出名，URL 不控制根；Tailwind 不�
 
 doctor 检查源文件并跑小程序，不证明全部库/TLS/GUI；rustc 行不证明可链接。parity/
 固定点仅有限子集，非安全审计；CI 配置不证明修改树执行。唯一的新数字是一次本地测试
-运行，不是审计：2026-12-19（Windows x86_64，clang 23.1.0）
-`cargo test -p aoxn --no-fail-fast` 490 项、`bash run_pkg_tests.sh` 116 项，均 0 失败；
+运行，不是审计：2026-12-27（Windows x86_64，clang 23.1.2）
+`cargo test -p aoxn --no-fail-fast` 536 项、`bash run_pkg_tests.sh` 116 项，均 0 失败；
+完整跑完后修复了 `emit_gen_next` 的 doc-test 代码块，随后 `cargo test --doc` 报告 0 失败；
 未在其他平台运行。须重审
 锁文件。glib 例外仍在 ide/src-tauri/audit.toml，本次不重新背书。

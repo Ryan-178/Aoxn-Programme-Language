@@ -504,6 +504,42 @@ copy of its handle: push through it, then `tvec_set` the handle back.
 
 Demo: `examples/tvec_demo.ax`. Tests: `tests/tvec.rs`.
 
+## arena
+
+`import * from "stdlib/arena"` — an opt-in **scoped, deterministic region
+allocator** for long-running work (language-gaps A3 is **partially addressed**,
+not closed; there is still no tracing GC and ordinary string/dict allocations
+are not freed). A chunked bump allocator hands out aligned blocks and strings
+that all die together at `arena_reset` or `Arena.close`; because `Arena` has a
+`close` method, `with arena_new() as a:` uses the existing C6 `with` cleanup
+on every exit path (normal, return, raise, break/continue).
+
+```aoxn
+import * from "stdlib/arena"
+
+def render(n: int) -> string:
+    with arena_new() as a:
+        id = arena_from_int(a, n)
+        s = arena_concat3(a, "item-", id, ":ok")
+        return arena_keep(s)          # copy out before the region is closed
+```
+
+API: `arena_new/new_cap`, `arena_alloc/zalloc/copy`, string builders
+`arena_str/str_n/sub/concat/concat3/join[N]/from_int/from_float/from_bool`,
+`arena_keep/keep_n`, the `ABuf` builder (`ab_new/len/reserve/byte/str/int/
+float/text`), stats `arena_cap/used/served/allocs/resets/chunks`, and
+`Arena.reset` / `Arena.close`. `arena_reset` makes all arena memory reusable at
+once (chunks stay as the high-water mark) and returns bytes reclaimed;
+`arena_close` frees chunks and the control block.
+
+**Lifetime contract (not enforced):** arena pointers/strings are valid only
+until the next reset/close; do not store them in a dict/Vec/struct and read
+them later (`arena_keep` first); a `raise` payload built in the arena must be
+`arena_keep`d; an arena is single-threaded. **What is not reclaimed:** ordinary
+`+`, f-strings, `str(n)`, `s[i]`, `s[a:b]`, `str_sub`, `dict`/`set`/enum/`Any`/
+`Vec`/`TVec`/`StrBuf` allocations. See `docs/gc-notes.md` for the design
+rationale, measured bounds and remaining gap; tests: `tests/gc.rs`.
+
 ## csv
 
 `import * from "stdlib/csv.ax"` — RFC 4180 string tables. It is NOT a Python
