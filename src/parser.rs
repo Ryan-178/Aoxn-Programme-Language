@@ -791,6 +791,16 @@ impl Parser {
                     if n == "Any" && !matches!(self.peek(), Tok::Dot) {
                         return Ok(Type::Any);
                     }
+                    // `TypeInfo` / `ReflectValue` — the runtime reflection
+                    // handles (unreleased, language-gaps A4). Same
+                    // identifier-led spelling as `Any`: the builtin type only
+                    // when NOT followed by a dot (`TypeInfo.x` stays a dotted
+                    // struct/module path). They are handles, not containers:
+                    // `type_of(value)` answers a `TypeInfo`; `reflect(value)`
+                    // answers a `ReflectValue`.
+                    if (n == "TypeInfo" || n == "ReflectValue") && !matches!(self.peek(), Tok::Dot) {
+                        return Ok(if n == "TypeInfo" { Type::TypeInfo } else { Type::ReflectValue });
+                    }
                     // `m.Point` — a struct reached through a module (v0.43.0).
                     // The dotted spelling is kept whole here; the loader maps
                     // it to whatever flat name it resolves to.

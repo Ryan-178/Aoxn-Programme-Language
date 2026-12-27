@@ -365,11 +365,12 @@ and `tests/c_emitter_parity.rs` (see the task report for exact run counts).
 * `tests/generators.rs` — new test file (above).
 * `docs/generators-notes.md` — this note.
 
-Branch `gen-c3` merged `gaps-next` (closures, C2, commit `d90907a`): the
-merge keeps both features; the only semantic touches were making the closure
-capture arguments / closure calls read generator frame locals through
-`var_ref`, and emitting the lambda helper body with `in_gen_frame = false`
-(the helper is a separate C function).
+Branch `gen-c3` merged `gaps-next` (closures C2, arena A3, reflection A4;
+final merge `8c205b1`): the merge keeps all features. The semantic touches:
+closure capture arguments / closure calls read generator frame locals through
+`var_ref`; the lambda helper body is emitted with `in_gen_frame = false`
+(the helper is a separate C function); and the reflection type-key/kind
+tables know `generator(T)` (kind `"generator"`, a handle).
 
 ## Known boundaries / future work
 
