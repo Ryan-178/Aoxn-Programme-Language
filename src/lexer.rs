@@ -45,6 +45,15 @@ pub enum Tok {
     Match,
     /// `case Variant(a, b):` — one arm of a `match` (unreleased, B1)
     Case,
+    /// `yield <expr>` — emit one value from a generator (unreleased, C3).
+    /// A real keyword: nothing in the tree spells `yield` as an identifier.
+    Yield,
+    /// `trait Name:` — interface declaration (unreleased, C4 residual).
+    Trait,
+    /// `impl Trait for Type:` — implementation block (unreleased, C4 residual).
+    Impl,
+    /// `lambda x: ...` — an anonymous closure expression (unreleased, C2)
+    Lambda,
     TyInt,
     TyFloat,
     TyBool,
@@ -413,6 +422,16 @@ impl<'c> Lexer<'c> {
             "enum" => Tok::Enum,
             "match" => Tok::Match,
             "case" => Tok::Case,
+            // generators (unreleased, language-gaps C3). A real keyword: no
+            // source in the tree uses `yield` as a name.
+            "yield" => Tok::Yield,
+            // traits / interfaces (unreleased, C4 residual). Real keywords:
+            // no source in the tree uses `trait` or `impl` as a name.
+            "trait" => Tok::Trait,
+            "impl" => Tok::Impl,
+            // anonymous closures (unreleased, language-gaps C2). A real
+            // keyword: nothing in the tree spells an identifier this way.
+            "lambda" => Tok::Lambda,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,

@@ -1,0 +1,40 @@
+# Closures (language-gaps C2): `closure(...) -> ...` values + `lambda`.
+# Captured locals are copied BY VALUE at creation; heap handles stay shared.
+
+def apply(f: closure(int) -> int, x: int) -> int:
+    return f(x)
+
+def make_adder(n: int) -> closure(int) -> int:
+    return lambda x: x + n
+
+def bump(d: dict[int]) -> int:
+    d["n"] = d["n"] + 1
+    return d["n"]
+
+def main() -> int:
+    k = 10
+    add_k: closure(int) -> int = lambda x: x + k
+    k = 1000
+    print(apply(add_k, 5), add_k(10))     # 15 20: k was captured as 10
+
+    add7 = make_adder(7)
+    print(add7(35))                       # 42
+
+    state: dict[int] = {"n": 0}
+    next_n: closure(int) -> int = lambda x: bump(state) + x
+    a = next_n(10)
+    b = next_n(10)
+    print(a, b)                           # 11 12: the dict handle is shared
+
+    make_adder2 = lambda (n: int) -> closure(int) -> int: lambda x: x + n
+    add100 = make_adder2(100)
+    print(add100(23))                     # 123
+
+    ops: [closure(int) -> int; 2] = [lambda x: x + 1, lambda x: x * 2]
+    inc = ops[0]
+    dbl = ops[1]
+    print(inc(41), dbl(21))               # 42 42
+
+    raw: fn(int) -> int = lambda x: x * 3
+    print(raw(14))                        # 42
+    return 0

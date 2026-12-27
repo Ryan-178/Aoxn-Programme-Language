@@ -56,6 +56,12 @@ pub struct Module {
     /// `enum` declarations (unreleased, language-gaps B1): tagged unions,
     /// flattened and mangled beside the structs.
     pub enums: Vec<EnumDecl>,
+    /// `trait` declarations (unreleased, C4 residual): flattened and mangled
+    /// beside the structs (a trait shares the type-name space).
+    pub traits: Vec<TraitDecl>,
+    /// `impl` blocks (unreleased, C4 residual): flattened after rewriting
+    /// their trait/type names. The methods live in `funcs`.
+    pub impls: Vec<ImplDecl>,
     pub funcs: Vec<FnDecl>,
     pub imports: Vec<Import>,
     /// true when this module is a `.rs` Rust bridge: its externs are backed by
@@ -80,6 +86,8 @@ pub struct Import {
 pub struct Flattened {
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
+    pub traits: Vec<TraitDecl>,
+    pub impls: Vec<ImplDecl>,
     pub funcs: Vec<FnDecl>,
     /// flat global name -> the name its module declares it under
     pub source_names: HashMap<String, String>,
@@ -98,10 +106,15 @@ impl Flattened {
             Type::Opt(i) => Type::Opt(Box::new(self.source_type(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.source_type(i))),
             Type::Set(i) => Type::Set(Box::new(self.source_type(i))),
+            Type::Generator(i) => Type::Generator(Box::new(self.source_type(i))),
             Type::Ref(i) => Type::Ref(Box::new(self.source_type(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.source_type(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.source_type(elem)), len: *len },
             Type::FnPtr { ret, params } => Type::FnPtr {
+                ret: Box::new(self.source_type(ret)),
+                params: params.iter().map(|p| self.source_type(p)).collect(),
+            },
+            Type::Closure { ret, params } => Type::Closure {
                 ret: Box::new(self.source_type(ret)),
                 params: params.iter().map(|p| self.source_type(p)).collect(),
             },
@@ -249,6 +262,11 @@ fn exports(m: &Module) -> Vec<(String, bool)> {
         // typechecker: `Shape.Circle` parses as a dotted call name, and the
         // 2-part `m.Shape` path is rewritten like any member reference.
         v.push((e.name.clone(), false));
+    }
+    for t in &m.traits {
+        // a trait is a TYPE name (it shares the type-name space with structs
+        // and enums); it is never constructed, so `is_struct` is false.
+        v.push((t.name.clone(), false));
     }
     v
 }
@@ -497,6 +515,12 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
         for e in &mut m.enums {
             rewrite_enum(e, &binds[i], &members);
         }
+        for t in &mut m.traits {
+            rewrite_trait(t, &binds[i], &members);
+        }
+        for imp in &mut m.impls {
+            rewrite_impl(imp, &binds[i], &members);
+        }
     }
 
     // --- 4. flatten ------------------------------------------------------
@@ -549,11 +573,15 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
     let mut slots: Vec<Option<Module>> = mods.into_iter().map(Some).collect();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
+    let mut traits = Vec::new();
+    let mut impls = Vec::new();
     let mut funcs = Vec::new();
     for &i in order {
         if let Some(m) = slots[i].take() {
             structs.extend(m.structs);
             enums.extend(m.enums);
+            traits.extend(m.traits);
+            impls.extend(m.impls);
             for f in m.funcs {
                 if f.is_extern && skip_extern.contains(&(i, f.name.clone())) {
                     continue;
@@ -570,7 +598,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
             source_names.insert(mem.flat.clone(), orig.clone());
         }
     }
-    Ok(Flattened { structs, enums, funcs, source_names })
+    Ok(Flattened { structs, enums, traits, impls, funcs, source_names })
 }
 
 fn add_binding(map: &mut HashMap<String, (usize, String)>, local: String, src: (usize, String), pos: Pos, errs: &mut Vec<Diag>) {
@@ -678,6 +706,7 @@ fn collect_locals(blk: &Block, out: &mut HashSet<String>) {
             }
             Stmt::Return { expr: Some(e), .. } => collect_comp_vars(e, out),
             Stmt::Raise { expr, .. } => collect_comp_vars(expr, out),
+            Stmt::Yield { expr, .. } => collect_comp_vars(expr, out),
             _ => {}
         }
     }
@@ -699,7 +728,11 @@ fn collect_comp_vars(e: &Expr, out: &mut HashSet<String>) {
                 collect_comp_vars(c, out);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { obj: expr, .. } => collect_comp_vars(expr, out),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { obj: expr, .. } | Expr::RefOf { expr, .. } => collect_comp_vars(expr, out),
+        // A lambda's parameters are local to the lambda, not to the enclosing
+        // function, so they are NOT added to `out`; comprehension variables
+        // inside its body still need to be known to the rewrite walk.
+        Expr::Lambda { body, .. } => collect_comp_vars(body, out),
         Expr::Binary { lhs, rhs, .. } => {
             collect_comp_vars(lhs, out);
             collect_comp_vars(rhs, out);
@@ -809,6 +842,28 @@ fn rewrite_enum(e: &mut EnumDecl, b: &Bindings, members: &[HashMap<String, Membe
     }
 }
 
+/// `trait m.Shape:` — the trait's name and every signature's parameter/return
+/// types resolve through the module bindings like any other type name.
+fn rewrite_trait(t: &mut TraitDecl, b: &Bindings, members: &[HashMap<String, Member>]) {
+    let ctx = Ctx { b, members, locals: HashSet::new() };
+    t.name = ctx.plain(&t.name);
+    for m in &mut t.methods {
+        for p in &mut m.params {
+            p.ty = ctx.ty(&p.ty);
+        }
+        m.ret = ctx.ty(&m.ret);
+    }
+}
+
+/// `impl m.Shape for m.Circle:` — both names resolve like type names; the
+/// methods themselves live in `funcs` (their dotted names were rewritten by
+/// `rewrite_fn`). The method names here are bare, so they need no rewrite.
+fn rewrite_impl(imp: &mut ImplDecl, b: &Bindings, members: &[HashMap<String, Member>]) {
+    let ctx = Ctx { b, members, locals: HashSet::new() };
+    imp.trait_name = ctx.name_in(&imp.trait_name);
+    imp.type_name = ctx.name_in(&imp.type_name);
+}
+
 impl<'a> Ctx<'a> {
     /// Flatten a `Var`/`Field` chain into `a.b.c` — the spelling a module
     /// path uses. `None` for anything else (an index, a call result, a
@@ -850,10 +905,15 @@ impl<'a> Ctx<'a> {
             Type::Opt(i) => Type::Opt(Box::new(self.ty(i))),
             Type::Dict(i) => Type::Dict(Box::new(self.ty(i))),
             Type::Set(i) => Type::Set(Box::new(self.ty(i))),
+            Type::Generator(i) => Type::Generator(Box::new(self.ty(i))),
             Type::Ref(i) => Type::Ref(Box::new(self.ty(i))),
             Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| self.ty(e)).collect()),
             Type::Array { elem, len } => Type::Array { elem: Box::new(self.ty(elem)), len: *len },
             Type::FnPtr { ret, params } => Type::FnPtr {
+                ret: Box::new(self.ty(ret)),
+                params: params.iter().map(|p| self.ty(p)).collect(),
+            },
+            Type::Closure { ret, params } => Type::Closure {
                 ret: Box::new(self.ty(ret)),
                 params: params.iter().map(|p| self.ty(p)).collect(),
             },
@@ -918,6 +978,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             Stmt::Raise { expr, .. } => self.expr(expr),
+            Stmt::Yield { expr, .. } => self.expr(expr),
             Stmt::Try { body, handler, .. } => {
                 self.block(body);
                 self.block(handler);
@@ -1017,6 +1078,26 @@ impl<'a> Ctx<'a> {
             // ordinary expression — `a` may name a module, the index may
             // call a module function — so it resolves like any other read
             Expr::RefOf { expr, .. } => self.expr(expr),
+            Expr::Lambda { params, ret, body, .. } => {
+                // The lambda's own parameters shadow outer names for the
+                // duration of its body, so rewrite it under a child context
+                // that adds them to the locals set. An outer local or module
+                // member of the same name stays untouched outside.
+                for p in params.iter_mut() {
+                    if let Some(t) = &mut p.ty {
+                        *t = self.ty(t);
+                    }
+                }
+                if let Some(r) = ret {
+                    *r = self.ty(r);
+                }
+                let mut child_locals = self.locals.clone();
+                for p in params.iter() {
+                    child_locals.insert(p.name.clone());
+                }
+                let child = Ctx { b: self.b, members: self.members, locals: child_locals };
+                child.expr(body);
+            }
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);
                 self.expr(rhs);

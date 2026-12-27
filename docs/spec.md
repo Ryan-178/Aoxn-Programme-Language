@@ -35,10 +35,14 @@ the deviation is called out explicitly below.
 | `(T1, T2, ...)` | fixed tuple, two or more elements (unreleased) | generated C struct (`ax_tuple_<tokens>`) |
 | `dict[V]`| string-keyed map of V (v0.40.0) | heap handle (`struct ax_dict_V*`) |
 | `set[T]` | insertion-ordered set of int/float/bool/string (unreleased) | heap handle (`struct ax_set_T*`) |
+| `generator[T]` | lazy, single-pass generator handle yielding `T` (unreleased, C3) | heap handle (`ax_gen*`; frame + step function) |
 | `T \| None` | nullable T; the only union form (v0.40.0) | carrier struct (value + tag) |
 | `fn(A, ...) -> R` | function pointer (v0.40.0) | raw address |
+| `closure(A, ...) -> R` | callable value carrying a captured environment (unreleased) | two-word value: code pointer + heap environment |
 | `ref T` | non-escaping reference to one live `T` (unreleased) | C `T*` — a parameter or a local binding only |
 | `Any` | runtime-tagged scalar box: int/float/bool/string (unreleased) | heap handle (`struct ax_any*`) |
+| `TypeInfo` | runtime type descriptor (unreleased, A4) | `const struct ax_typeinfo*`; `==`/`!=` only |
+| `ReflectValue` | boxed value + descriptor for dynamic traversal (unreleased, A4) | heap handle (`struct ax_reflect*`) |
 | `Name`   | struct (see below)       | generated C struct |
 | `enum Name` | tagged union of variants (unreleased; declared with `enum`) | heap handle (`struct ax_enum_Name*`) |
 
@@ -1011,9 +1015,111 @@ f = p as fn(int) -> int   # and back (a COM vtable slot, a Win32 callback)
   struct fields.
 - `extern def` declarations reject fn-pointer parameters; the checker explicitly
   directs callers to pass an address as an `int` for compatible native APIs.
-  This restriction does not mean ordinary function pointers are closures.
+  This restriction does not mean ordinary function pointers are closures;
+  closures are a separate `closure(...) -> ...` type (see below).
   Ordinary and extern functions returning a function pointer are covered by
   native O0/O3 factory-call tests in `tests/c_abi.rs`.
+
+## Closures and lambdas (unreleased, language-gaps C2)
+
+A closure is a first-class callable VALUE that carries the outer locals it
+reads; it is a **different type** from a raw function pointer.
+
+```
+def apply(f: closure(int) -> int, x: int) -> int:
+    return f(x)
+
+def make_adder(n: int) -> closure(int) -> int:
+    return lambda x: x + n            # `x`'s type comes from the return type
+
+def main() -> int:
+    k = 10
+    f: closure(int) -> int = lambda x: x + k
+    k = 100                           # does NOT change the closure: captured by value
+    print(f(5))                       # 15
+    add5 = make_adder(5)
+    print(add5(37))                   # 42
+    named: closure(int) -> int = twice  # a named function coerces to a closure
+    raw: fn(int) -> int = lambda x: x + 1  # non-capturing lambda as a raw fn
+    p = lambda (x: int, y: int) -> int: x * y  # typed form, stands alone
+    return 0
+```
+
+### Syntax
+
+- **`lambda x, y: expr`** — Python's spelling. Parameter and return types
+  come from the expected `closure(...) -> ...` (or `fn(...) -> ...`) type:
+  a binding annotation, a function parameter, a return type, a struct field,
+  a dict value, or an array element. The body is one expression; use a named
+  `def` for a multi-statement body.
+- **`lambda (x: int, y: int) -> int: expr`** — explicit typed form. Parameter
+  annotations and the `-> R` return annotation are optional individually;
+  annotate all parameters (and `-> R` if the body alone would infer a wider
+  type) to let the lambda stand alone, e.g. `f = lambda (x: int) -> int: x`.
+- Zero parameters: `lambda: expr` or `lambda () -> R: expr`.
+- The expected return type may widen through the ordinary `T -> T | None`
+  rule (`closure(int) -> int | None = lambda x: x + 1`). A declared return
+  annotation is checked against the body and against any expected type.
+- A standalone unannotated lambda (`f = lambda x: x + 1`) is a named error:
+  there is no type from which to take `x`'s type. Annotate the binding or use
+  the typed form.
+
+### Type and value semantics
+
+- The type is `closure(A, ...) -> R`; the signature is part of the type.
+  Closures are ordinary values: they copy, live in arrays/structs/dicts/tuples,
+  and may be returned. Call one through a local/parameter name: `f(args)`.
+- **Capture is by value at creation.** The free outer locals of the body are
+  copied into a heap environment when the lambda expression is evaluated.
+  Reassigning an outer variable later does not change what the closure sees.
+  A heap handle (`dict`, `set`, `Vec`, `TVec`, …) still shares its storage,
+  exactly as ordinary assignment does. A narrowed nullable captures the
+  payload the branch sees; a `ref` variable captures the object's value.
+- The lambda itself is a nested scope: its parameters may shadow outer locals
+  without changing the outer binding. Names that are not local to the
+  enclosing function (functions, structs, enums, builtins) are looked up
+  globally, not captured.
+- **`ref` is refused inside a lambda body.** Captures are copies, so a
+  reference there would name the thunk's private copy rather than the
+  caller's object. Pass a heap handle or take references outside the lambda.
+- A lambda whose body calls a raising function or performs a checked
+  operation propagates the pending error to the closure's caller exactly like
+  a direct call: `try` around the call catches it, and an uncaught one is the
+  ordinary report + exit 1. There is no `try` statement inside an expression
+  body.
+
+### `fn` vs `closure`
+
+- `fn(A, ...) -> R` remains a raw C function pointer: no environment, usable
+  directly as an `extern def` callback. A **named function coerces
+  implicitly** to a `closure` of the same signature when a closure is
+  expected (`f: closure(int) -> int = twice`). The coercion is equality of
+  parameter and return types (no covariance).
+- A **non-capturing lambda** in an expected `fn(...)` context is emitted as a
+  plain static function and has the raw `fn` type (useful for
+  `thread_spawn`/`ut_add`-style APIs). A **capturing lambda cannot be a raw
+  `fn`**: that is a named error telling the user to give the target a
+  `closure(...) -> ...` type.
+- A closure value cannot be cast or coerced back to `fn`; `to_int`/`from_bits`
+  apply to raw function pointers only.
+
+### Generic calls and C emission
+
+- Type arguments are inferred from the non-lambda arguments first, then an
+  unannotated lambda argument sees the now-concrete expected closure type
+  (`apply(lambda x: x + 1, 41)` for `def apply[T](f: closure(T) -> T, x: T)`).
+  A lambda that must infer a type parameter only from itself must be
+  explicitly annotated.
+- Each lambda site becomes a generated static helper numbered in first-use
+  order: a thunk taking `(void* env, params...)`, an optional environment
+  struct holding captures in name order, and a factory that allocates/fills
+  the environment. Non-capturing closures need no allocation. The uniform
+  runtime type `struct ax_closure { void (*fn)(void); void* env; }` is emitted
+  only when a program mentions a closure, so closure-free programs emit
+  byte-identical C. The text is reproducible across processes.
+- Rust-compiler-only: `selfhost/parser.ax` refuses `lambda` and
+  `closure(...) -> ...` **by name**; stage 2 never parses them as ordinary
+  identifiers.
 
 ## Dictionaries (v0.40.0)
 
@@ -1116,6 +1222,75 @@ print(any_int(a))            # unboxes; a wrong tag raises (catchable)
 - Representation: `struct ax_any*` (tag + union payload); the helpers are
   emitted only when an `Any` appears, so a program without `Any` emits
   byte-identical C. Stage 2 refuses the `Any` type **by name**.
+
+## Reflection (unreleased, language-gaps A4)
+
+Aoxn programs can query types **at run time** and traverse values without
+naming their concrete structs. Two identifier-led builtin types (like `Any`;
+no import needed):
+
+| type | meaning |
+|---|---|
+| `TypeInfo` | opaque runtime type descriptor (`const struct ax_typeinfo*`), produced by `type_of(v)` and metadata queries; supports `==`/`!=` only |
+| `ReflectValue` | heap box holding a copy of any value plus its `TypeInfo`; produced by `reflect(v)` and `reflect_*` traversal; compound handle (no `==`/`print`/`str`) |
+
+```Aoxn
+struct Point:
+    x: int
+    y: int
+
+def main() -> int:
+    p = Point(x=1, y=2)
+    t = type_of(p)                       # runtime descriptor, NOT a constant folded away
+    print(type_name(t), type_kind(t))    # Point struct
+    print(field_count(t), field_name(t, 0), field_kind(t, 0))
+    print(get_field_int(p, "x"))         # 1; runtime field-name lookup
+    set_field_int(p, "x", 10)            # lvalue only; writes the caller's struct
+
+    rv = reflect(p)                      # boxed copy for dynamic traversal
+    print(reflect_kind(rv), reflect_field(rv, "y"))
+    return 0
+```
+
+**`type_of(v)`** accepts any value except `void` / `None` and evaluates `v`
+once. **`TypeInfo` queries** (all runtime table reads): `type_name`, `type_kind`
+(`int`/`float`/`bool`/`string`/`struct`/`enum`/`array`/`tuple`/`dict`/`set`/
+`nullable`/`fn`/`closure`/`any`/`typeinfo`/`reflectvalue`/`void`), `type_size`
+(equal to `sizeof(T)`; `void` 0), `field_count`/`field_name`/`field_kind`/
+`field_type`/`field_index`, `variant_count`/`variant_name`/`variant_arity`/
+`variant_field_name`/`variant_field_kind`/`variant_field_type`/
+`variant_index`, `elem_type`, `array_len`, `tuple_len`/`tuple_type`,
+`fn_param_count`/`fn_param_type`/`fn_ret_type`. Out-of-range/kind mismatches are
+catchable runtime errors, never out-of-bounds metadata reads.
+
+**Struct field access by a runtime name**: `has_field(v, "name")`,
+`get_field_{int,float,bool,str}(v, "name")` accept any plain struct expression;
+`set_field_{int,float,bool,str}(v, "name", value)` require a struct lvalue and
+write the caller's object. Missing names / wrong runtime kinds raise
+(catchable); wrong static types / non-structs / temporaries / narrowed nullable
+roots / `print` / `str` / comparison are named compile errors.
+
+**`reflect(v)` / `ReflectValue`** boxes any value (not `void`, `None`, or an
+already-boxed `ReflectValue`) by value: struct/array/tuple are copies; enum,
+dict, set and `Any` are shared handles. `reflect_type`/`reflect_kind`/
+`reflect_int`/`reflect_float`/`reflect_bool`/`reflect_str`/`reflect_len`/
+`reflect_field` (struct or active enum variant, by name)/`reflect_elem`/
+`reflect_variant_index`/`reflect_variant_name`/`reflect_variant_field`/
+`reflect_has_field`/`reflect_is_none`/`reflect_unwrap`/`reflect_set_field`
+let one generic walker serialize nested structs, arrays, tuples, nullables and
+enum payloads. `dict`/`set`/`Any` boxes are described but opaque; a reflected
+struct field is an independent box (write back via `reflect_set_field` on the
+parent or typed `set_field_*`).
+
+Limits: no dynamic construction from metadata (`new_instance`), no global type
+enumeration, no locals/parameter-name/default/closure-capture reflection, no
+field-offset builtin, no downcast/type test beyond `type_kind` and descriptor
+equality; `get_field_*`/`set_field_*` cover plain struct scalar fields only.
+Rust-compiler-only: stage 2 refuses `TypeInfo`/`ReflectValue` types and all
+reflection builtin calls **by name** (`selfhost/parser.ax`,
+`tests/reflection.rs`). Metadata tables/helpers are emitted only when
+reflection is used, so reflection-free programs emit byte-identical C. See
+`docs/reflection-notes.md` for the complete API and boundaries.
 
 ## Sets (unreleased)
 
@@ -1233,6 +1408,74 @@ ks = {k: 1 for k in d}                    # a dict iterates its KEYS
 - The self-hosted compiler does not parse `for` inside a display and reports
   a clean parse error; programs without comprehensions emit unchanged C, so the
   fixed point is unaffected.
+
+## Generators (unreleased, language-gaps C3)
+
+A generator is a **lazy, resumable** function whose body yields values one at a
+time. It is written with the ordinary loop you would use and runs until a
+`yield` instead of materializing a collection.
+
+```Aoxn
+def count(n: int) -> generator[int]:
+    i = 0
+    while i < n:
+        yield i
+        i = i + 1
+
+def main() -> int:
+    for x in count(3):              # pulls 0, 1, 2 lazily
+        print(x)
+    g = count(2)
+    a = next(g)                     # int | None; None means exhausted
+    if a is not None:
+        print(a)
+    if next(g) is None:
+        print("done")
+    return 0
+```
+
+- **Type and syntax.** `generator[T]` is an identifier-led type like
+  `dict[V]` / `set[T]`; `generator[T] | None` works. `yield <expr>` is a
+  **statement** (not an expression; `x = yield 1` is a named parse error).
+  `for x in g:` iterates a generator (`x: T`); `next(g)` is a contextual
+  builtin that answers `T | None` when its argument is a generator and leaves a
+  user-defined `def next(...)` callable as before. A function is a generator
+  iff its declared return type is `generator[T]` **and** its body contains a
+  `yield`; `-> generator[T]` without a `yield` is an ordinary factory returning
+  a handle.
+- **Laziness / resumption.** Calling a generator function only allocates a
+  handle and stores the arguments; the body starts on the first `for`/`next`
+  pull. `yield e` evaluates `e`, copies the value to the consumer, suspends,
+  and the next pull resumes after that statement. Locals, parameters, loop
+  counters, `match`/`except` bindings and `with` state survive suspension.
+- **Ending.** Falling off the body or a bare `return` ends the iteration
+  permanently (later pulls answer `None`/0); `return <value>` in a generator is
+  a type error. Generators need not return on all paths; unreachable statements
+  are still rejected. Every `yield` must be assignable to `T` (`int` widens to
+  `int | None`); `yield` outside a generator, `generator[void]`,
+  `generator[ref T]`, `ref` parameters on a generator and `==`/`len`/indexing/
+  comprehensions on a generator are named errors.
+- **Handles** are shared heap objects (`g2 = g` advances the same iteration);
+  they may be parameters, returns, fields, array/dict values, function-pointer
+  arguments and nullable values. Generic generators monomorphize, struct
+  methods may be generators, defaults apply, `where` constraints are checked.
+- **Errors** raised in the body (or in a `yield` expression) propagate at the
+  consuming `for`/`next` site, catchable by a surrounding `try`; an uncaught
+  raise gets the ordinary report + exit 1, and the generator is done. `try`/
+  `except` inside a generator works. A consumer `break`/`return` leaves the
+  handle suspended after the last value it handed out.
+- **`with` inside a generator** closes the resource when the generator is
+  resumed across the exit, or on a raise. Dropping a handle mid-iteration does
+  not run cleanup (no GC/finalizers).
+- **Lowering**: per-function heap frame `ax_gen_frame_<c>` (parameters + all
+  locals + persistent loop state), step function `ax_gen_step_<c>` with
+  `switch(state)`/`goto resume_k`, entry point kept as the factory returning
+  `ax_gen*`; loop state lives in the frame. Runtime helpers are emitted only
+  when generators exist, so non-generator C is byte-identical. Rust-only:
+  stage 2 refuses `generator[` and `yield` by name. Boundaries: no `send()`,
+  `yield from`, generator expressions, comprehensions over generators, explicit
+  `close`, or frame reclamation; `while` conditions do not narrow nullables.
+  See `docs/generators-notes.md`; tests `tests/generators.rs` (11).
 
 ## References (unreleased)
 
@@ -1354,8 +1597,10 @@ def main() -> int:
 A **method** is an ordinary top-level function whose name is `Type.name`
 (dotted): the first parameter is the receiver `self`, and a call
 `p.name(args)` on a value whose type is `Type` resolves to it. There is no
-class, no inheritance and no dynamic dispatch — C4's struct-method half, the
-shape the toolkit already used by hand (`TableModel` + get/set functions).
+class or inheritance; method calls themselves resolve statically from the
+receiver's type, while `trait`-typed values add dynamic dispatch (next
+section). This is C4's struct-method half, the shape the toolkit already used
+by hand (`TableModel` + get/set functions).
 
 ```Aoxn
 struct Point:
@@ -1400,6 +1645,79 @@ def main() -> int:
 - The selfhost parser refuses `def Type.name` and `p.name(...)` **by name**
   (stage 2 has no method layer; `tests/selfhost_cli.rs` pins both refusals and
   that Rust accepts the same source).
+
+## Traits and interfaces (unreleased, language-gaps C4)
+
+A **trait** is an interface: method signatures only. A struct opts in with an
+`impl Trait for Struct:` block. Trait-typed values are heap handles (`{vtable,
+value}`) and dispatch dynamically; `where T: Trait` gives monomorphized static
+polymorphism.
+
+```Aoxn
+trait Shape:
+    def area(self: Shape) -> float
+    def name(self: Shape) -> string
+
+struct Circle:
+    r: float
+
+impl Shape for Circle:
+    def area(self: Circle) -> float:
+        return 3.0 * self.r * self.r
+    def name(self: Circle) -> string:
+        return "circle"
+
+def describe(s: Shape) -> string:        # dynamic dispatch: boxes the value
+    return s.name() + "=" + str(s.area())
+
+def describe2[T](s: T) -> string where T: Shape:   # static: monomorphized
+    return s.name() + "/" + str(s.area())
+
+def main() -> int:
+    c = Circle(r=2.0)
+    print(c.area())                      # concrete method call (C4 path)
+    s: Shape = c                         # widening: heap box + vtable
+    print(describe(s))                   # dynamic dispatch
+    print(describe2(c))                  # static dispatch (T := Circle)
+    return 0
+```
+
+- **`trait Name:`** declares one or more method signatures
+  `def m(self: Name, ...) -> R` (no body, no generics/defaults/`ref` params,
+  receiver must be `self: Name`). Method order is vtable slot order. `trait`
+  and `impl` are keywords.
+- **`impl Trait for Struct:`** supplies every declared method with the exact
+  signature (`self: Struct` receiver); extra/missing/duplicate methods, bad
+  receivers, non-struct targets and duplicate impls are named errors. Impl
+  methods lower to ordinary `Struct.method` functions, so concrete calls use
+  the existing method path.
+- **Static polymorphism**: `where T: Trait` is checked at instantiation
+  against the concrete type's impl (or a trait value satisfying its own
+  trait); the instance body is checked with `T` substituted and dispatches
+  directly. `T := Shape` in the same generic dispatches dynamically.
+- **Dynamic polymorphism**: a trait-typed value is a heap box `{vtable*, value}`.
+  A concrete struct widens implicitly wherever a trait is expected: annotated
+  let/assignment, call argument, return, struct-literal field, dict insert,
+  annotated array literal (`xs: [Shape; 2] = [c, r]`), and a join in an
+  array literal (`[s, c]` with `s: Shape`). Widening copies the struct into
+  the box; copies share the handle. Calls go through the per-method dispatch
+  helper → vtable → shim → concrete impl. Trait values nest in fields,
+  arrays, dicts, tuples and `Shape | None`; trait methods may take/return
+  trait values. Two distinct concrete structs in an unannotated array have no
+  common type — annotate.
+- A trait value is **opaque**: only its declared methods (field access,
+  construction, `match`, `with`, `==`/ordering, `print`, `in`, `len`,
+  operator overloading and downcasts are refused). Methods take `self` by
+  value; mutating through a trait handle needs a heap handle field or
+  returning a new value. Boxes are never freed (like other handles).
+- C vtable/box/shim/dispatch helpers are emitted only when traits/impls are
+  declared, so programs without traits emit byte-identical C. Rust-only:
+  `selfhost/parser.ax` refuses `trait`/`impl` by name (and `where` by its
+  existing refusal). Tests: `tests/classes_traits.rs` (13, incl. real stage-2
+  refusals and a no-trait-machinery C pin). Boundaries: no classes,
+  inheritance, default method bodies, downcasts, trait subtyping, generic
+  trait methods, associated types, or traits for enums/scalars. See
+  `docs/classes-traits-notes.md`.
 
 ## Operator overloading (unreleased)
 
@@ -1691,5 +2009,10 @@ Ordered by how much they cost the language's Python parity.
 9. Larger Python features, each of which is a real language design (not just
    syntax): `with`, generators and `yield`, closures and decorators, classes,
    set literals. (v0.40.0 took four off this list: function pointers, `None`
-   optional types, `try`/`except`, and dict literals.)
-
+   optional types, `try`/`except`, and dict literals.) **Shipped since:**
+   `set[T]`/set literals, `with`, `enum`/`match`/`Any`, **closures / lambdas**
+   (unreleased, language-gaps C2: `closure(...) -> ...` values and `lambda`
+   expressions), **generators** (unreleased, C3: `generator[T]`, `yield`,
+   `for`/`next`) and **traits/interfaces** (unreleased, C4 residual: `trait` +
+   `impl`, static `where` and dynamic dispatch). Decorators, classes/
+   inheritance/default trait methods, and automatic GC remain open.

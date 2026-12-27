@@ -12,6 +12,7 @@ pub mod parser;
 pub mod paths;
 pub mod pkg_manifest;
 pub mod platform;
+pub mod reflection;
 pub mod resolve;
 pub mod rust;
 pub mod symbols;
@@ -276,13 +277,14 @@ pub fn compile_paths_to_c_lvl(paths: &[String], opt_level: u8) -> Result<String,
 
 fn finish_to_object(program: Program, obj_path: &Path, opt_level: u8) -> Result<(), Vec<Diag>> {
     let out = timed("typecheck", || typecheck::check(&program)).map_err(|d| vec![d])?;
+    let typecheck::CheckOutput { instances, call_map, closure_info, gen_sites, .. } = out;
     let mut program = program;
     // only concrete functions reach codegen: drop generic declarations,
     // append their monomorphized instances
     program.funcs.retain(|f| f.type_params.is_empty());
-    program.funcs.extend(out.instances);
+    program.funcs.extend(instances);
     timed("codegen", || {
-        codegen_c::generate_to_object(&program, obj_path, opt_level, &out.call_map)
+        codegen_c::generate_to_object(&program, obj_path, opt_level, &call_map, &closure_info, &gen_sites)
     })
     .map_err(|d| vec![d])?;
     Ok(())
@@ -290,13 +292,14 @@ fn finish_to_object(program: Program, obj_path: &Path, opt_level: u8) -> Result<
 
 fn finish_to_c(program: Program, _opt_level: u8) -> Result<String, Vec<Diag>> {
     let out = timed("typecheck", || typecheck::check(&program)).map_err(|d| vec![d])?;
+    let typecheck::CheckOutput { instances, call_map, closure_info, gen_sites, .. } = out;
     let mut program = program;
     program.funcs.retain(|f| f.type_params.is_empty());
-    program.funcs.extend(out.instances);
+    program.funcs.extend(instances);
     // `aoxn c` had no codegen timer at all — finish_to_object wraps it and
     // this arm did not, so the one command whose whole job IS codegen could
     // not be measured. Wrapping it changes stderr only, never the C text.
-    timed("codegen", || codegen_c::generate_c_text(&program, &out.call_map))
+    timed("codegen", || codegen_c::generate_c_text(&program, &call_map, &closure_info, &gen_sites))
         .map_err(|m| vec![Diag::internal(m)])
 }
 
@@ -306,6 +309,8 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
     let mut imports = Vec::new();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
+    let mut traits = Vec::new();
+    let mut impls = Vec::new();
     let mut funcs = Vec::new();
     for src in sources {
         let file_id = files::register("<source>");
@@ -314,6 +319,8 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
         imports.extend(program.imports);
         structs.extend(program.structs);
         enums.extend(program.enums);
+        traits.extend(program.traits);
+        impls.extend(program.impls);
         funcs.extend(program.funcs);
     }
     if let Some(imp) = imports.first() {
@@ -328,7 +335,7 @@ pub(crate) fn parse_sources(sources: &[String]) -> Result<Program, Vec<Diag>> {
             ),
         )]);
     }
-    Ok(Program { imports: vec![], structs, enums, funcs, assets: assets::AssetSet::default(), rust_sources: Vec::new() })
+    Ok(Program { imports: vec![], structs, enums, traits, impls, funcs, assets: assets::AssetSet::default(), rust_sources: Vec::new() })
 }
 
 /// Every top-level declaration reachable from the given entry files,
@@ -346,7 +353,7 @@ pub fn program_symbols(paths: &[String]) -> Result<Vec<symbols::Symbol>, Vec<Dia
     // editor showing `m_util_button` would be telling the author nothing.
     let (flat, _assets, _rust) = load_flattened(paths)?;
     let (structs, enums, funcs) = flat.with_source_names();
-    Ok(symbols::collect(&Program { imports: vec![], structs, enums, funcs, assets: Default::default(), rust_sources: Vec::new() }))
+    Ok(symbols::collect(&Program { imports: vec![], structs, enums, traits: Vec::new(), impls: Vec::new(), funcs, assets: Default::default(), rust_sources: Vec::new() }))
 }
 
 /// `aoxn test`: the top-level `def test_*` functions of the ENTRY file.
@@ -373,11 +380,11 @@ pub fn discover_tests(entries: &[String]) -> Result<Vec<testcmd::TestFn>, Vec<Di
 /// file-path based entry: resolve imports recursively
 fn load_program(entries: &[String]) -> Result<Program, Vec<Diag>> {
     let (flat, assets, rust_sources) = load_flattened(entries)?;
-    let (mut structs, enums, mut funcs) = (flat.structs, flat.enums, flat.funcs);
+    let (mut structs, enums, traits, impls, mut funcs) = (flat.structs, flat.enums, flat.traits, flat.impls, flat.funcs);
     // CSS accessors become ordinary functions before typecheck, so an unused
     // `import "./x.css"` costs nothing and codegen needs no asset awareness.
     assets::inject_all(&assets, Some(&mut structs), &mut funcs);
-    Ok(Program { imports: vec![], structs, enums, funcs, assets, rust_sources })
+    Ok(Program { imports: vec![], structs, enums, traits, impls, funcs, assets, rust_sources })
 }
 
 /// Load every entry, resolve the module graph, and hand back the flat
@@ -551,6 +558,8 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
             key: key.to_string(),
             structs: Vec::new(),
             enums: Vec::new(),
+            traits: Vec::new(),
+            impls: Vec::new(),
             funcs,
             imports: Vec::new(),
             is_rs: true,
@@ -578,6 +587,8 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
         key: key.to_string(),
         structs: Vec::new(),
         enums: Vec::new(),
+        traits: Vec::new(),
+        impls: Vec::new(),
         funcs: Vec::new(),
         imports: Vec::new(),
         is_rs: false,
@@ -611,6 +622,8 @@ fn load_file(path: &Path, key: &str, state: &mut LoadState) -> Result<Option<usi
 
     state.modules[idx].structs = program.structs;
     state.modules[idx].enums = program.enums;
+    state.modules[idx].traits = program.traits;
+    state.modules[idx].impls = program.impls;
     state.modules[idx].funcs = program.funcs;
     state.stack.pop();
     state.order.push(idx);
@@ -1261,6 +1274,4 @@ fn link_inner(obj_path: &Path, exe_path: &Path, libs: &[String], lib_paths: &[St
     }
     Ok(())
 }
-
-
 

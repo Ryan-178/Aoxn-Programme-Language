@@ -56,6 +56,348 @@ const RUNTIME_NAMES: &[&str] = &[
     "system",
 ];
 
+/// Runtime reflection helpers (unreleased, language-gaps A4), emitted only
+/// when `used_reflect` is set. No header is included: allocation, copying and
+/// formatting go through the same `__builtin_*` surface the rest of the
+/// generated C uses. Every fallible lookup reports through the ordinary
+/// `ax_err_msg` / `ax_err_pending` slot, so a dynamic field name, index,
+/// variant or kind that does not match is a CATCHABLE runtime error — never
+/// a misread union or an out-of-bounds read.
+const REFLECT_HELPERS: &str = r##"/* runtime reflection helpers: descriptors -> answers.
+   Error reporting is FIRST-ERROR-WINS: once a lookup has set the slot, a
+   later operation in the same expression must not overwrite the message
+   with a derived wrong-kind error (it still returns its safe fallback). */
+static void ax_reflect_err(const char* msg) { if (!ax_err_pending) { ax_err_msg = (char*)msg; ax_err_pending = 1; } }
+static void ax_reflect_err2(const char* a, const char* b, const char* c) {
+    if (ax_err_pending) return;
+    unsigned long long la = (unsigned long long)__builtin_strlen(a);
+    unsigned long long lb = (unsigned long long)__builtin_strlen(b);
+    unsigned long long lc = (unsigned long long)__builtin_strlen(c);
+    char* buf = (char*)__builtin_malloc(la + lb + lc + 1);
+    __builtin_memcpy(buf, a, la);
+    __builtin_memcpy(buf + la, b, lb);
+    __builtin_memcpy(buf + la + lb, c, lc);
+    buf[la + lb + lc] = 0;
+    ax_err_msg = buf; ax_err_pending = 1;
+}
+static void ax_reflect_err_index(const char* what, long long i, const struct ax_typeinfo* t) {
+    if (ax_err_pending) return;
+    char* buf = (char*)__builtin_malloc(192);
+    __builtin_snprintf(buf, 192, "reflection: %s index %lld is out of range for type %s", what, i, t->name);
+    ax_err_msg = buf; ax_err_pending = 1;
+}
+static void ax_reflect_err_field(const char* name, const struct ax_typeinfo* t) {
+    if (ax_err_pending) return;
+    char* buf = (char*)__builtin_malloc(256);
+    __builtin_snprintf(buf, 256, "reflection: no field '%s' on type %s", name, t->name);
+    ax_err_msg = buf; ax_err_pending = 1;
+}
+static void ax_reflect_err_kind(const char* what, const char* want, const char* got) {
+    if (ax_err_pending) return;
+    char* buf = (char*)__builtin_malloc(256);
+    __builtin_snprintf(buf, 256, "reflection: %s requires a field of kind '%s', found '%s'", what, want, got);
+    ax_err_msg = buf; ax_err_pending = 1;
+}
+static const struct ax_fieldinfo* ax_ti_field_by_name(const struct ax_typeinfo* t, char* name) {
+    for (long long i = 0; i < t->field_count; i++)
+        if (__builtin_strcmp(t->fields[i].name, name) == 0) return &t->fields[i];
+    return 0;
+}
+static const struct ax_fieldinfo* ax_ti_field_at(const struct ax_typeinfo* t, long long i) {
+    if (i < 0 || i >= t->field_count) { ax_reflect_err_index("field", i, t); return 0; }
+    return &t->fields[i];
+}
+static const struct ax_variantinfo* ax_ti_variant_at(const struct ax_typeinfo* t, long long i) {
+    if (i < 0 || i >= t->variant_count) { ax_reflect_err_index("variant", i, t); return 0; }
+    return &t->variants[i];
+}
+static const struct ax_fieldinfo* ax_ti_variant_field_at(const struct ax_typeinfo* t, long long vi, long long fi) {
+    const struct ax_variantinfo* v = ax_ti_variant_at(t, vi);
+    if (!v) return 0;
+    if (fi < 0 || fi >= v->field_count) { ax_reflect_err_index("variant field", fi, t); return 0; }
+    return &v->fields[fi];
+}
+static char* ax_ti_name(const struct ax_typeinfo* t) { return t->name; }
+static char* ax_ti_kind(const struct ax_typeinfo* t) { return t->kind; }
+static long long ax_ti_size(const struct ax_typeinfo* t) { return t->size; }
+static long long ax_ti_field_count(const struct ax_typeinfo* t) { return t->field_count; }
+static char* ax_ti_field_name(const struct ax_typeinfo* t, long long i) {
+    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);
+    return f ? f->name : "";
+}
+static char* ax_ti_field_kind(const struct ax_typeinfo* t, long long i) {
+    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);
+    return f ? f->type->kind : "";
+}
+static const struct ax_typeinfo* ax_ti_field_type(const struct ax_typeinfo* t, long long i) {
+    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);
+    return f ? f->type : t;
+}
+static long long ax_ti_field_index(const struct ax_typeinfo* t, char* name) {
+    const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);
+    return f ? (long long)(f - t->fields) : -1;
+}
+static long long ax_ti_variant_count(const struct ax_typeinfo* t) { return t->variant_count; }
+static char* ax_ti_variant_name(const struct ax_typeinfo* t, long long i) {
+    const struct ax_variantinfo* v = ax_ti_variant_at(t, i);
+    return v ? v->name : "";
+}
+static long long ax_ti_variant_arity(const struct ax_typeinfo* t, long long i) {
+    const struct ax_variantinfo* v = ax_ti_variant_at(t, i);
+    return v ? v->field_count : 0;
+}
+static char* ax_ti_variant_field_name(const struct ax_typeinfo* t, long long vi, long long fi) {
+    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);
+    return f ? f->name : "";
+}
+static char* ax_ti_variant_field_kind(const struct ax_typeinfo* t, long long vi, long long fi) {
+    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);
+    return f ? f->type->kind : "";
+}
+static const struct ax_typeinfo* ax_ti_variant_field_type(const struct ax_typeinfo* t, long long vi, long long fi) {
+    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);
+    return f ? f->type : t;
+}
+static long long ax_ti_variant_index(const struct ax_typeinfo* t, char* name) {
+    for (long long i = 0; i < t->variant_count; i++)
+        if (__builtin_strcmp(t->variants[i].name, name) == 0) return i;
+    return -1;
+}
+static const struct ax_typeinfo* ax_ti_elem_type(const struct ax_typeinfo* t) {
+    if (!t->elem) {
+        ax_reflect_err2("reflection: elem_type requires an array, dict, set or nullable, found kind '", t->kind, "'");
+        return t;
+    }
+    return t->elem;
+}
+static long long ax_ti_array_len(const struct ax_typeinfo* t) { return t->array_len; }
+static long long ax_ti_tuple_len(const struct ax_typeinfo* t) { return t->tuple_len; }
+static const struct ax_typeinfo* ax_ti_tuple_type(const struct ax_typeinfo* t, long long i) {
+    if (i < 0 || i >= t->tuple_len) {
+        if (t->tuple_len == 0) ax_reflect_err2("reflection: tuple_type requires a tuple, found kind '", t->kind, "'");
+        else ax_reflect_err_index("tuple element", i, t);
+        return t;
+    }
+    return t->tuple_elems[i];
+}
+static long long ax_ti_fn_param_count(const struct ax_typeinfo* t) { return t->param_count; }
+static const struct ax_typeinfo* ax_ti_fn_param_type(const struct ax_typeinfo* t, long long i) {
+    if (i < 0 || i >= t->param_count) {
+        if (t->param_count == 0 && !t->ret) ax_reflect_err2("reflection: fn_param_type requires a function type, found kind '", t->kind, "'");
+        else ax_reflect_err_index("function parameter", i, t);
+        return t;
+    }
+    return t->param_types[i];
+}
+static const struct ax_typeinfo* ax_ti_fn_ret_type(const struct ax_typeinfo* t) {
+    if (!t->ret) {
+        ax_reflect_err2("reflection: fn_ret_type requires a function type, found kind '", t->kind, "'");
+        return t;
+    }
+    return t->ret;
+}
+static void* ax_ti_field_addr(const struct ax_typeinfo* t, void* base, char* name, const char* what, const char* want_kind) {
+    const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);
+    if (!f) { ax_reflect_err_field(name, t); return 0; }
+    if (__builtin_strcmp(f->type->kind, want_kind) != 0) { ax_reflect_err_kind(what, want_kind, f->type->kind); return 0; }
+    return (void*)((char*)base + f->offset);
+}
+static long long ax_ti_get_int(const struct ax_typeinfo* t, void* base, char* name, const char* what) {
+    void* p = ax_ti_field_addr(t, base, name, what, "int");
+    return p ? *(long long*)p : 0;
+}
+static double ax_ti_get_float(const struct ax_typeinfo* t, void* base, char* name, const char* what) {
+    void* p = ax_ti_field_addr(t, base, name, what, "float");
+    return p ? *(double*)p : 0.0;
+}
+static long long ax_ti_get_bool(const struct ax_typeinfo* t, void* base, char* name, const char* what) {
+    void* p = ax_ti_field_addr(t, base, name, what, "bool");
+    return p ? (long long)(*(int*)p) : 0;
+}
+static char* ax_ti_get_str(const struct ax_typeinfo* t, void* base, char* name, const char* what) {
+    void* p = ax_ti_field_addr(t, base, name, what, "string");
+    return p ? *(char**)p : "";
+}
+static void ax_ti_set_int(const struct ax_typeinfo* t, void* base, char* name, long long v) {
+    void* p = ax_ti_field_addr(t, base, name, "set_field_int", "int");
+    if (p) *(long long*)p = v;
+}
+static void ax_ti_set_float(const struct ax_typeinfo* t, void* base, char* name, double v) {
+    void* p = ax_ti_field_addr(t, base, name, "set_field_float", "float");
+    if (p) *(double*)p = v;
+}
+static void ax_ti_set_bool(const struct ax_typeinfo* t, void* base, char* name, long long v) {
+    void* p = ax_ti_field_addr(t, base, name, "set_field_bool", "bool");
+    if (p) *(int*)p = (int)v;
+}
+static void ax_ti_set_str(const struct ax_typeinfo* t, void* base, char* name, char* v) {
+    void* p = ax_ti_field_addr(t, base, name, "set_field_str", "string");
+    if (p) *(char**)p = v;
+}
+static struct ax_reflect* ax_reflect_box(const struct ax_typeinfo* ti, void* src) {
+    struct ax_reflect* r = (struct ax_reflect*)__builtin_malloc(sizeof(struct ax_reflect));
+    r->ti = ti;
+    long long sz = ti->size;
+    r->data = __builtin_malloc((unsigned long long)(sz > 0 ? sz : 1));
+    if (sz > 0) __builtin_memcpy(r->data, src, (unsigned long long)sz);
+    return r;
+}
+static const struct ax_typeinfo* ax_reflect_type(struct ax_reflect* r) { return r->ti; }
+static char* ax_reflect_kind(struct ax_reflect* r) { return r->ti->kind; }
+static long long ax_reflect_int(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "int") != 0) {
+        ax_reflect_err2("reflection: reflect_int requires an int value, found kind '", r->ti->kind, "'");
+        return 0;
+    }
+    return *(long long*)r->data;
+}
+static double ax_reflect_float(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "float") != 0) {
+        ax_reflect_err2("reflection: reflect_float requires a float value, found kind '", r->ti->kind, "'");
+        return 0.0;
+    }
+    return *(double*)r->data;
+}
+static long long ax_reflect_bool(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "bool") != 0) {
+        ax_reflect_err2("reflection: reflect_bool requires a bool value, found kind '", r->ti->kind, "'");
+        return 0;
+    }
+    return (long long)(*(int*)r->data);
+}
+static char* ax_reflect_str(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "string") != 0) {
+        ax_reflect_err2("reflection: reflect_str requires a string value, found kind '", r->ti->kind, "'");
+        return "";
+    }
+    return *(char**)r->data;
+}
+static long long ax_reflect_len(struct ax_reflect* r) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "array") == 0) return t->array_len;
+    if (__builtin_strcmp(t->kind, "tuple") == 0) return t->tuple_len;
+    if (__builtin_strcmp(t->kind, "string") == 0) return (long long)__builtin_strlen(*(char**)r->data);
+    ax_reflect_err2("reflection: reflect_len requires an array, tuple or string, found kind '", t->kind, "'");
+    return 0;
+}
+static long long ax_reflect_variant_index(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "enum") != 0) return -1;
+    return *(long long*)(*(void**)r->data);
+}
+static char* ax_reflect_variant_name(struct ax_reflect* r) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "enum") != 0) {
+        ax_reflect_err2("reflection: reflect_variant_name requires an enum, found kind '", t->kind, "'");
+        return "";
+    }
+    long long tag = *(long long*)(*(void**)r->data);
+    if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index("variant", tag, t); return ""; }
+    return t->variants[tag].name;
+}
+static long long ax_reflect_is_none(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "nullable") != 0) {
+        ax_reflect_err2("reflection: reflect_is_none requires a nullable, found kind '", r->ti->kind, "'");
+        return 0;
+    }
+    return (*(int*)((char*)r->data + r->ti->tag_offset) == 0) ? 1 : 0;
+}
+static struct ax_reflect* ax_reflect_unwrap(struct ax_reflect* r) {
+    if (__builtin_strcmp(r->ti->kind, "nullable") != 0) {
+        ax_reflect_err2("reflection: reflect_unwrap requires a nullable, found kind '", r->ti->kind, "'");
+        return r;
+    }
+    if (*(int*)((char*)r->data + r->ti->tag_offset) == 0) {
+        ax_reflect_err("reflection: unwrap of None");
+        return r;
+    }
+    return ax_reflect_box(r->ti->elem, r->data);
+}
+static struct ax_reflect* ax_reflect_field(struct ax_reflect* r, char* name) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "struct") == 0) {
+        const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);
+        if (!f) { ax_reflect_err_field(name, t); return r; }
+        return ax_reflect_box(f->type, (char*)r->data + f->offset);
+    }
+    if (__builtin_strcmp(t->kind, "enum") == 0) {
+        void* e = *(void**)r->data;
+        long long tag = *(long long*)e;
+        if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index("variant", tag, t); return r; }
+        const struct ax_variantinfo* v = &t->variants[tag];
+        for (long long i = 0; i < v->field_count; i++)
+            if (__builtin_strcmp(v->fields[i].name, name) == 0)
+                return ax_reflect_box(v->fields[i].type, (char*)e + v->fields[i].offset);
+        ax_reflect_err_field(name, t);
+        return r;
+    }
+    ax_reflect_err2("reflection: reflect_field requires a struct or enum, found kind '", t->kind, "'");
+    return r;
+}
+static struct ax_reflect* ax_reflect_elem(struct ax_reflect* r, long long i) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "array") == 0) {
+        if (i < 0 || i >= t->array_len) { ax_reflect_err_index("array element", i, t); return r; }
+        return ax_reflect_box(t->elem, (char*)r->data + i * t->elem->size);
+    }
+    if (__builtin_strcmp(t->kind, "tuple") == 0) {
+        if (i < 0 || i >= t->tuple_len) { ax_reflect_err_index("tuple element", i, t); return r; }
+        return ax_reflect_box(t->tuple_elems[i], (char*)r->data + t->tuple_offsets[i]);
+    }
+    ax_reflect_err2("reflection: reflect_elem requires an array or tuple, found kind '", t->kind, "'");
+    return r;
+}
+static struct ax_reflect* ax_reflect_variant_field(struct ax_reflect* r, long long i) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "enum") != 0) {
+        ax_reflect_err2("reflection: reflect_variant_field requires an enum, found kind '", t->kind, "'");
+        return r;
+    }
+    void* e = *(void**)r->data;
+    long long tag = *(long long*)e;
+    if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index("variant", tag, t); return r; }
+    const struct ax_variantinfo* v = &t->variants[tag];
+    if (i < 0 || i >= v->field_count) { ax_reflect_err_index("variant field", i, t); return r; }
+    return ax_reflect_box(v->fields[i].type, (char*)e + v->fields[i].offset);
+}
+static long long ax_reflect_has_field(struct ax_reflect* r, char* name) {
+    const struct ax_typeinfo* t = r->ti;
+    if (__builtin_strcmp(t->kind, "struct") == 0) return ax_ti_field_by_name(t, name) != 0;
+    if (__builtin_strcmp(t->kind, "enum") == 0) {
+        void* e = *(void**)r->data;
+        long long tag = *(long long*)e;
+        if (tag < 0 || tag >= t->variant_count) return 0;
+        const struct ax_variantinfo* v = &t->variants[tag];
+        for (long long i = 0; i < v->field_count; i++)
+            if (__builtin_strcmp(v->fields[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+static void ax_reflect_set_field(struct ax_reflect* r, char* name, struct ax_reflect* v) {
+    const struct ax_typeinfo* t = r->ti;
+    const struct ax_fieldinfo* f = 0;
+    void* base = 0;
+    if (__builtin_strcmp(t->kind, "struct") == 0) {
+        f = ax_ti_field_by_name(t, name);
+        base = (void*)r->data;
+    } else if (__builtin_strcmp(t->kind, "enum") == 0) {
+        void* e = *(void**)r->data;
+        long long tag = *(long long*)e;
+        if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index("variant", tag, t); return; }
+        const struct ax_variantinfo* var = &t->variants[tag];
+        for (long long i = 0; i < var->field_count; i++)
+            if (__builtin_strcmp(var->fields[i].name, name) == 0) f = &var->fields[i];
+        base = e;
+    } else {
+        ax_reflect_err2("reflection: reflect_set_field requires a struct or enum, found kind '", t->kind, "'");
+        return;
+    }
+    if (!f) { ax_reflect_err_field(name, t); return; }
+    if (f->type != v->ti) { ax_reflect_err("reflection: reflect_set_field value has a different type than the field"); return; }
+    __builtin_memcpy((char*)base + f->offset, v->data, (unsigned long long)f->type->size);
+}
+
+"##;
+
 struct FnSig {
     c_name: String,
     ret: Type,
@@ -69,12 +411,36 @@ struct FnSig {
     defaults: Vec<Option<Expr>>,
 }
 
+/// does this type mention `generator[T]` anywhere? Used to decide, BEFORE any
+/// emission, whether the `ax_gen` runtime typedef must be emitted ahead of the
+/// type definitions (a struct field of type `generator[T]` spells `ax_gen*`).
+fn mentions_generator(t: &Type) -> bool {
+    match t {
+        Type::Generator(_) => true,
+        Type::Opt(i) | Type::Dict(i) | Type::Set(i) | Type::Ref(i) | Type::Array { elem: i, .. } => mentions_generator(i),
+        Type::Tuple(es) => es.iter().any(mentions_generator),
+        Type::FnPtr { ret, params } => mentions_generator(ret) || params.iter().any(mentions_generator),
+        _ => false,
+    }
+}
+
 /// which functions can raise, directly or through a callee (v0.40.0)? The
 /// payload is a string, so the runtime slot is two statics and the unwind is
 /// a `goto` — but every frame between the raise and the handler must check
 /// the slot, which needs this set. Keyed by the SOURCE name, so generic
 /// instances (whose calls spell the generic's name) resolve naturally.
+#[cfg(test)]
 fn compute_fn_raises(program: &Program) -> HashSet<String> {
+    compute_fn_raises_with(program, &HashSet::new())
+}
+
+/// `gen_sites` (unreleased, language-gaps C3): the AST addresses the checker
+/// recorded for generator consumption — `Stmt::For` nodes iterating a
+/// generator and `next(g)` calls. Stepping a generator runs its body inside
+/// the CALLER's frame, so the step may set the error slot; every site is
+/// therefore treated as raising (it gets a pending check, and the function
+/// gets an unwind target when it has none yet).
+fn compute_fn_raises_with(program: &Program, gen_sites: &HashSet<usize>) -> HashSet<String> {
     let mut raises = HashSet::new();
     let mut pending = Vec::new();
     let mut scans = Vec::with_capacity(program.funcs.len());
@@ -100,7 +466,7 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
         added
     };
     for f in &program.funcs {
-        let (direct, calls) = scan_fn_body(f);
+        let (direct, calls) = scan_fn_body_with(f, gen_sites);
         if direct {
             register(&mut raises, &mut pending, &f.name);
         }
@@ -160,45 +526,56 @@ fn compute_fn_raises(program: &Program) -> HashSet<String> {
 /// names does it call? A raise inside a try body is caught by that try's
 /// handler, so it does not make the function a raiser — the handler's own
 /// raises do (its body is walked normally).
+#[cfg(test)]
 fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
-    fn walk_block(b: &Block, raised: &mut bool, calls: &mut Vec<String>) {
+    scan_fn_body_with(f, &HashSet::new())
+}
+
+fn scan_fn_body_with(f: &FnDecl, gen_sites: &HashSet<usize>) -> (bool, Vec<String>) {
+    fn walk_block(b: &Block, raised: &mut bool, calls: &mut Vec<String>, gen_sites: &HashSet<usize>) {
         for s in &b.stmts {
-            walk_stmt(s, raised, calls);
+            walk_stmt(s, raised, calls, gen_sites);
         }
     }
-    fn walk_stmt(s: &Stmt, raised: &mut bool, calls: &mut Vec<String>) {
+    fn walk_stmt(s: &Stmt, raised: &mut bool, calls: &mut Vec<String>, gen_sites: &HashSet<usize>) {
         match s {
-            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => walk_expr(expr, raised, calls),
-            Stmt::MultiLet { expr, .. } => walk_expr(expr, raised, calls),
-            Stmt::ExprStmt { expr } => walk_expr(expr, raised, calls),
-            Stmt::Return { expr: Some(e), .. } => walk_expr(e, raised, calls),
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
+            Stmt::MultiLet { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
+            Stmt::ExprStmt { expr } => walk_expr(expr, raised, calls, gen_sites),
+            Stmt::Return { expr: Some(e), .. } => walk_expr(e, raised, calls, gen_sites),
             Stmt::Raise { .. } => *raised = true,
             Stmt::If { cond, then_block, else_block, .. } => {
-                walk_expr(cond, raised, calls);
-                walk_block(then_block, raised, calls);
+                walk_expr(cond, raised, calls, gen_sites);
+                walk_block(then_block, raised, calls, gen_sites);
                 if let Some(eb) = else_block {
-                    walk_block(eb, raised, calls);
+                    walk_block(eb, raised, calls, gen_sites);
                 }
             }
             Stmt::While { cond, body, .. } => {
-                walk_expr(cond, raised, calls);
-                walk_block(body, raised, calls);
+                walk_expr(cond, raised, calls, gen_sites);
+                walk_block(body, raised, calls, gen_sites);
             }
             Stmt::For { iter, body, .. } => {
                 match iter {
                     ForIter::Range(args) => {
                         for a in args {
-                            walk_expr(a, raised, calls);
+                            walk_expr(a, raised, calls, gen_sites);
                         }
                     }
-                    ForIter::Array(e) | ForIter::Dict(e) => walk_expr(e, raised, calls),
+                    ForIter::Array(e) | ForIter::Dict(e) => {
+                        walk_expr(e, raised, calls, gen_sites);
+                        // iterating a generator steps its body: it may raise
+                        if gen_sites.contains(&(s as *const Stmt as usize)) {
+                            *raised = true;
+                        }
+                    }
                 }
-                walk_block(body, raised, calls);
+                walk_block(body, raised, calls, gen_sites);
             }
             Stmt::Try { handler, .. } => {
                 // the body's raises land in the handler; only the handler's
                 // own raises escape this function
-                walk_block(handler, raised, calls);
+                walk_block(handler, raised, calls, gen_sites);
             }
             Stmt::With { expr, body, .. } => {
                 // the resource expression and the body run in this function;
@@ -206,25 +583,35 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                 // checker) is emitted by the emitter on every exit path, so
                 // record the `#close` wildcard to reach every close method
                 calls.push("#close".to_string());
-                walk_expr(expr, raised, calls);
-                walk_block(body, raised, calls);
+                walk_expr(expr, raised, calls, gen_sites);
+                walk_block(body, raised, calls, gen_sites);
             }
             Stmt::Match { scrutinee, arms, .. } => {
                 // the scrutinee and each arm body run in this function
-                walk_expr(scrutinee, raised, calls);
+                walk_expr(scrutinee, raised, calls, gen_sites);
                 for arm in arms {
-                    walk_block(&arm.body, raised, calls);
+                    walk_block(&arm.body, raised, calls, gen_sites);
                 }
             }
+            Stmt::Yield { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
             _ => {}
         }
     }
-    fn walk_expr(e: &Expr, raised: &mut bool, calls: &mut Vec<String>) {
+    fn walk_expr(e: &Expr, raised: &mut bool, calls: &mut Vec<String>, gen_sites: &HashSet<usize>) {
         match e {
             Expr::Call { name, args, .. } => {
+                // a `next(g)` step runs the generator's body in this frame
+                if gen_sites.contains(&(e as *const Expr as usize)) {
+                    *raised = true;
+                }
+                // a fallible reflection builtin reports through the error
+                // slot, so its caller is a raiser (unreleased, A4)
+                if crate::reflection::may_raise(name) {
+                    *raised = true;
+                }
                 calls.push(name.clone());
                 for a in args {
-                    walk_expr(&a.value, raised, calls);
+                    walk_expr(&a.value, raised, calls, gen_sites);
                 }
             }
             // `p.norm(...)`: the receiver's type picks `Point.norm`, which
@@ -233,9 +620,9 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
             // ends in `.<name>`.
             Expr::MethodCall { recv, name, args, .. } => {
                 calls.push(format!("*.{name}"));
-                walk_expr(recv, raised, calls);
+                walk_expr(recv, raised, calls, gen_sites);
                 for a in args {
-                    walk_expr(&a.value, raised, calls);
+                    walk_expr(&a.value, raised, calls, gen_sites);
                 }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
@@ -253,57 +640,57 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                 if let Some(proto) = op.overload_method() {
                     calls.push(format!("#{proto}"));
                 }
-                walk_expr(lhs, raised, calls);
-                walk_expr(rhs, raised, calls);
+                walk_expr(lhs, raised, calls, gen_sites);
+                walk_expr(rhs, raised, calls, gen_sites);
             }
             Expr::Unary { op, expr, .. } => {
                 if let Some(proto) = op.overload_method() {
                     calls.push(format!("#{proto}"));
                 }
-                walk_expr(expr, raised, calls);
+                walk_expr(expr, raised, calls, gen_sites);
             }
-            Expr::Cast { expr, .. } => walk_expr(expr, raised, calls),
+            Expr::Cast { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
             // `ref a[i()]`: the path to the object is an expression too
-            Expr::RefOf { expr, .. } => walk_expr(expr, raised, calls),
+            Expr::RefOf { expr, .. } => walk_expr(expr, raised, calls, gen_sites),
             Expr::Index { arr, idx, .. } => {
-                walk_expr(arr, raised, calls);
-                walk_expr(idx, raised, calls);
+                walk_expr(arr, raised, calls, gen_sites);
+                walk_expr(idx, raised, calls, gen_sites);
             }
             Expr::Slice { base, from, to, .. } => {
-                walk_expr(base, raised, calls);
+                walk_expr(base, raised, calls, gen_sites);
                 if let Some(f) = from {
-                    walk_expr(f, raised, calls);
+                    walk_expr(f, raised, calls, gen_sites);
                 }
                 if let Some(t) = to {
-                    walk_expr(t, raised, calls);
+                    walk_expr(t, raised, calls, gen_sites);
                 }
             }
             Expr::IfExp { then_expr, cond, else_expr, .. } => {
-                walk_expr(cond, raised, calls);
-                walk_expr(then_expr, raised, calls);
-                walk_expr(else_expr, raised, calls);
+                walk_expr(cond, raised, calls, gen_sites);
+                walk_expr(then_expr, raised, calls, gen_sites);
+                walk_expr(else_expr, raised, calls, gen_sites);
             }
-            Expr::Field { obj, .. } => walk_expr(obj, raised, calls),
+            Expr::Field { obj, .. } => walk_expr(obj, raised, calls, gen_sites),
             Expr::ArrayLit { elems, .. } | Expr::TupleLit { elems, .. } => {
                 for e in elems {
-                    walk_expr(e, raised, calls);
+                    walk_expr(e, raised, calls, gen_sites);
                 }
             }
-            Expr::ArrayRep { elem, .. } => walk_expr(elem, raised, calls),
+            Expr::ArrayRep { elem, .. } => walk_expr(elem, raised, calls, gen_sites),
             Expr::DictLit { entries, .. } => {
                 for (k, v) in entries {
-                    walk_expr(k, raised, calls);
-                    walk_expr(v, raised, calls);
+                    walk_expr(k, raised, calls, gen_sites);
+                    walk_expr(v, raised, calls, gen_sites);
                 }
             }
             Expr::SetLit { elems, .. } => {
                 for e in elems {
-                    walk_expr(e, raised, calls);
+                    walk_expr(e, raised, calls, gen_sites);
                 }
             }
             Expr::StructLit { fields, .. } => {
                 for (_, v) in fields {
-                    walk_expr(v, raised, calls);
+                    walk_expr(v, raised, calls, gen_sites);
                 }
             }
             // A comprehension lowers to a generated helper, so a raise in its
@@ -313,13 +700,13 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
             // function pointer carried by the source array), so it counts as a
             // direct raise.
             Expr::Comp { key, expr, iter, cond, var, .. } => {
-                walk_expr(iter, raised, calls);
+                walk_expr(iter, raised, calls, gen_sites);
                 if let Some(k) = key {
-                    walk_expr(k, raised, calls);
+                    walk_expr(k, raised, calls, gen_sites);
                 }
-                walk_expr(expr, raised, calls);
+                walk_expr(expr, raised, calls, gen_sites);
                 if let Some(c) = cond {
-                    walk_expr(c, raised, calls);
+                    walk_expr(c, raised, calls, gen_sites);
                 }
                 if expr_calls_name(key.as_deref(), var)
                     || expr_calls_name(Some(expr), var)
@@ -328,12 +715,16 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
                     *raised = true;
                 }
             }
+            // A lambda body is not executed where the lambda is created, so
+            // its raises do not make the ENCLOSING function a raiser directly.
+            // `any_lambda_may_raise` covers closure calls conservatively.
+            Expr::Lambda { .. } => {}
             _ => {}
         }
     }
     let mut raised = false;
     let mut calls = Vec::new();
-    walk_block(&f.body, &mut raised, &mut calls);
+    walk_block(&f.body, &mut raised, &mut calls, gen_sites);
     // A default value (v0.51.0) is emitted TEXTUALLY at every call site, so a
     // call it makes happens inside THIS function's body. Leaving it out would
     // make the raise fixpoint blind to it: `def g(n: int = boom())` called
@@ -343,7 +734,7 @@ fn scan_fn_body(f: &FnDecl) -> (bool, Vec<String>) {
     // in.
     for p in &f.params {
         if let Some(d) = &p.default {
-            walk_expr(d, &mut raised, &mut calls);
+            walk_expr(d, &mut raised, &mut calls, gen_sites);
         }
     }
     (raised, calls)
@@ -416,6 +807,7 @@ fn visit_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
                 visit_expr(c, f);
             }
         }
+        Expr::Lambda { body, .. } => visit_expr(body, f),
         _ => {}
     }
 }
@@ -442,6 +834,121 @@ fn expr_has_call(e: &Expr) -> bool {
         }
     });
     hit
+}
+
+/// Does a type mention a closure anywhere? Used to decide whether the
+/// uniform `struct ax_closure` definition must be emitted.
+fn type_has_closure(t: &Type) -> bool {
+    match t {
+        Type::Closure { .. } => true,
+        Type::Opt(i) | Type::Dict(i) | Type::Set(i) | Type::Ref(i) => type_has_closure(i),
+        Type::Array { elem, .. } => type_has_closure(elem),
+        Type::Tuple(elems) => elems.iter().any(type_has_closure),
+        Type::FnPtr { ret, params } => type_has_closure(ret) || params.iter().any(type_has_closure),
+        _ => false,
+    }
+}
+
+/// Could a lambda body raise through the ordinary error slot? Conservatively
+/// yes for any call, indexing, checked arithmetic, comprehension or nested
+/// closure. A body of pure arithmetic / literals / fields cannot raise, so
+/// closure programs with only pure lambdas keep the ordinary no-error C.
+fn lambda_body_may_raise(e: &Expr) -> bool {
+    match e {
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::Index { .. } | Expr::Comp { .. } | Expr::Lambda { .. } => true,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => lambda_body_may_raise(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            matches!(op, BinOp::Div | BinOp::Mod) || lambda_body_may_raise(lhs) || lambda_body_may_raise(rhs)
+        }
+        Expr::Slice { base, from, to, .. } => {
+            lambda_body_may_raise(base)
+                || from.as_deref().is_some_and(lambda_body_may_raise)
+                || to.as_deref().is_some_and(lambda_body_may_raise)
+        }
+        Expr::IfExp { then_expr, cond, else_expr, .. } => {
+            lambda_body_may_raise(then_expr) || lambda_body_may_raise(cond) || lambda_body_may_raise(else_expr)
+        }
+        Expr::Field { obj, .. } => lambda_body_may_raise(obj),
+        Expr::ArrayLit { elems, .. } | Expr::TupleLit { elems, .. } | Expr::SetLit { elems, .. } => {
+            elems.iter().any(lambda_body_may_raise)
+        }
+        Expr::ArrayRep { elem, .. } => lambda_body_may_raise(elem),
+        Expr::DictLit { entries, .. } => entries.iter().any(|(k, v)| lambda_body_may_raise(k) || lambda_body_may_raise(v)),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| lambda_body_may_raise(v)),
+        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::Var { .. } | Expr::SizeOf { .. } => false,
+    }
+}
+
+fn expr_has_raising_lambda(e: &Expr) -> bool {
+    match e {
+        Expr::Lambda { body, .. } => lambda_body_may_raise(body) || expr_has_raising_lambda(body),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_has_raising_lambda(&a.value)),
+        Expr::MethodCall { recv, args, .. } => expr_has_raising_lambda(recv) || args.iter().any(|a| expr_has_raising_lambda(&a.value)),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } | Expr::Field { obj: expr, .. } => expr_has_raising_lambda(expr),
+        Expr::Binary { lhs, rhs, .. } => expr_has_raising_lambda(lhs) || expr_has_raising_lambda(rhs),
+        Expr::Index { arr, idx, .. } => expr_has_raising_lambda(arr) || expr_has_raising_lambda(idx),
+        Expr::Slice { base, from, to, .. } => {
+            expr_has_raising_lambda(base)
+                || from.as_deref().is_some_and(expr_has_raising_lambda)
+                || to.as_deref().is_some_and(expr_has_raising_lambda)
+        }
+        Expr::IfExp { then_expr, cond, else_expr, .. } => {
+            expr_has_raising_lambda(then_expr) || expr_has_raising_lambda(cond) || expr_has_raising_lambda(else_expr)
+        }
+        Expr::ArrayLit { elems, .. } | Expr::TupleLit { elems, .. } | Expr::SetLit { elems, .. } => elems.iter().any(expr_has_raising_lambda),
+        Expr::ArrayRep { elem, .. } => expr_has_raising_lambda(elem),
+        Expr::DictLit { entries, .. } => entries.iter().any(|(k, v)| expr_has_raising_lambda(k) || expr_has_raising_lambda(v)),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_has_raising_lambda(v)),
+        Expr::Comp { key, expr, iter, cond, .. } => {
+            expr_has_raising_lambda(iter)
+                || key.as_deref().is_some_and(expr_has_raising_lambda)
+                || expr_has_raising_lambda(expr)
+                || cond.as_deref().is_some_and(expr_has_raising_lambda)
+        }
+        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::Var { .. } | Expr::SizeOf { .. } => false,
+    }
+}
+
+fn block_has_raising_lambda(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_has_raising_lambda)
+}
+
+fn stmt_has_raising_lambda(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::MultiLet { expr, .. } | Stmt::ExprStmt { expr } => expr_has_raising_lambda(expr),
+        Stmt::If { cond, then_block, else_block, .. } => {
+            expr_has_raising_lambda(cond) || block_has_raising_lambda(then_block) || else_block.as_ref().is_some_and(block_has_raising_lambda)
+        }
+        Stmt::While { cond, body, .. } => expr_has_raising_lambda(cond) || block_has_raising_lambda(body),
+        Stmt::For { iter, body, .. } => {
+            let it = match iter {
+                ForIter::Range(args) => args.iter().any(expr_has_raising_lambda),
+                ForIter::Array(e) | ForIter::Dict(e) => expr_has_raising_lambda(e),
+            };
+            it || block_has_raising_lambda(body)
+        }
+        Stmt::Return { expr: Some(e), .. } => expr_has_raising_lambda(e),
+        Stmt::Raise { expr, .. } => expr_has_raising_lambda(expr),
+        Stmt::Try { body, handler, .. } => block_has_raising_lambda(body) || block_has_raising_lambda(handler),
+        Stmt::With { expr, body, .. } => expr_has_raising_lambda(expr) || block_has_raising_lambda(body),
+        Stmt::Match { scrutinee, arms, .. } => expr_has_raising_lambda(scrutinee) || arms.iter().any(|a| block_has_raising_lambda(&a.body)),
+        _ => false,
+    }
+}
+
+/// Any lambda whose body could raise means any closure call could propagate a
+/// pending error; the emitter then conservatively gives every function an
+/// unwind target and checks after statements.
+fn any_lambda_may_raise(program: &Program) -> bool {
+    for f in &program.funcs {
+        if block_has_raising_lambda(&f.body) {
+            return true;
+        }
+        if f.params.iter().any(|p| p.default.as_deref().is_some_and(expr_has_raising_lambda)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The local names an expression reads without binding them. A comprehension
@@ -531,6 +1038,18 @@ fn collect_free(e: &Expr, bound: &mut Vec<String>, locals: &Locals, out: &mut BT
             }
             bound.pop();
         }
+        // A lambda's own parameters are bound inside it; any other local it
+        // reads is a free variable of the enclosing comprehension helper too.
+        Expr::Lambda { params, body, .. } => {
+            let n = params.len();
+            for p in params {
+                bound.push(p.name.clone());
+            }
+            collect_free(body, bound, locals, out);
+            for _ in 0..n {
+                bound.pop();
+            }
+        }
         _ => {}
     }
 }
@@ -543,8 +1062,10 @@ pub fn generate_to_object(
     obj_path: &Path,
     opt_level: u8,
     call_map: &HashMap<usize, String>,
+    closure_info: &HashMap<usize, ClosureInfo>,
+    gen_sites: &HashSet<usize>,
 ) -> Result<(), Diag> {
-    let text = generate_c_text(program, call_map).map_err(Diag::internal)?;
+    let text = generate_c_text(program, call_map, closure_info, gen_sites).map_err(Diag::internal)?;
     if std::env::var("AOXN_DUMP_C").is_ok() {
         eprintln!("{text}");
     }
@@ -615,8 +1136,13 @@ pub fn generate_to_object(
     Ok(())
 }
 
-pub fn generate_c_text(program: &Program, call_map: &HashMap<usize, String>) -> Result<String, String> {
-    let mut g = GenC::new(program, call_map)?;
+pub fn generate_c_text(
+    program: &Program,
+    call_map: &HashMap<usize, String>,
+    closure_info: &HashMap<usize, ClosureInfo>,
+    gen_sites: &HashSet<usize>,
+) -> Result<String, String> {
+    let mut g = GenC::new(program, call_map, closure_info, gen_sites)?;
     let mut protos: Vec<String> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
     for f in &program.funcs {
@@ -631,6 +1157,12 @@ pub fn generate_c_text(program: &Program, call_map: &HashMap<usize, String>) -> 
 
 struct GenC<'a> {
     call_map: &'a HashMap<usize, String>,
+    /// per-lambda facts recorded by the checker (unreleased, language-gaps C2)
+    closure_info: &'a HashMap<usize, ClosureInfo>,
+    /// generator consumption sites recorded by the checker (unreleased,
+    /// language-gaps C3). Drives the raise analysis: stepping a generator can
+    /// set the error slot.
+    gen_sites: &'a HashSet<usize>,
     /// every concrete function (user + monomorphized instances + externs)
     sigs: HashMap<String, FnSig, FastBuild>,
     struct_fields: HashMap<String, Vec<(String, Type)>, FastBuild>,
@@ -671,6 +1203,23 @@ struct GenC<'a> {
     /// and iterated in numeric order, so the text is reproducible.
     comp_helpers: BTreeMap<usize, (String, String)>,
     comp_count: usize,
+    /// one helper group per lambda SITE (unreleased, C2): first-use number ->
+    /// (prototypes, definitions). A capturing lambda emits an environment
+    /// struct, a thunk `(void* env, args...)`, and a factory that allocates
+    /// and fills the environment. A raw-`fn` lambda emits just the function.
+    lambda_helpers: BTreeMap<usize, (Vec<String>, String)>,
+    lambda_count: usize,
+    /// lambda expression AST address -> helper number (dedupe within a run)
+    lambda_sites: HashMap<usize, usize>,
+    /// raw-fn -> closure wrapper thunks, one per distinct closure signature:
+    /// signature key -> (prototype, definition)
+    raw_thunks: BTreeMap<String, (String, String)>,
+    /// the uniform two-word closure value is used somewhere
+    used_closure: bool,
+    /// some lambda body can raise (unreleased, C2). When true the program is
+    /// compiled with the ordinary error slot and every function has an unwind
+    /// target, because any closure call could propagate an error.
+    closure_may_raise: bool,
     reserved: HashSet<String>,
     /// variables narrowed by `is None` (v0.40.0): name -> the type the CURRENT
     /// branch sees. Latched while a branch is emitted, popped after it.
@@ -749,16 +1298,86 @@ struct GenC<'a> {
     /// An enum value is a HEAP HANDLE `struct ax_enum_<name>*` whose first
     /// word is the variant index, so recursion is fine.
     enums: HashMap<String, Vec<(String, Vec<Type>)>, FastBuild>,
+    /// enum name -> per-variant field NAMES (parallel to `enums`), kept for
+    /// the reflection metadata only: the emitter itself addresses variant
+    /// fields positionally (`f0`, `f1`, ...), while reflection reports the
+    /// names the declaration spelled.
+    enum_field_names: HashMap<String, Vec<Vec<String>>, FastBuild>,
     /// the `ax_any*` runtime helpers are needed (unreleased, B1)
     used_any: bool,
     /// an `enum` value appears (unreleased, B1): emit the ax_enum_* types
     used_enum: bool,
+    /// generator functions in this program (unreleased, language-gaps C3):
+    /// source name -> lowered to a heap frame + `*_step` function. Populated
+    /// from `fn_is_generator` (return type generator[T] + a yield in the body).
+    generator_fns: HashSet<String>,
+    /// the uniform `ax_gen` runtime typedef + `ax_gen_step` are needed
+    used_gen: bool,
+    /// while emitting a generator's step function: locals live in the heap
+    /// frame (`ax_g->name`) instead of C locals, so they survive a `yield`
+    in_gen_frame: bool,
+    /// fields of the generator frame being emitted (declarations)
+    gen_fields: Vec<String>,
+    /// number of `yield` statements emitted in the current generator (= number
+    /// of resume points)
+    gen_resumes: usize,
+    /// frame-struct definitions collected from every generator, emitted before
+    /// the prototypes/bodies
+    gen_defs: Vec<String>,
+    /// `next(g)` helpers, one per element type: key = element type token,
+    /// value = the helper's text. A BTreeMap so emission order is deterministic.
+    gen_next_helpers: BTreeMap<String, String>,
+    /// `trait` declarations (unreleased, C4 residual): name -> the declared
+    /// methods in vtable-slot order, each `(name, explicit params after the
+    /// receiver, return type)`. Non-empty only in programs that declare a
+    /// trait, so a program without one emits byte-identical C.
+    traits: BTreeMap<String, Vec<(String, Vec<Type>, Type)>>,
+    /// validated `(trait, struct)` impl pairs in declaration order: the list
+    /// of vtable/box/shims `trait_defs_text` emits.
+    impls: Vec<(String, String)>,
+    /// runtime reflection (unreleased, language-gaps A4): a reflection
+    /// builtin or the `TypeInfo` / `ReflectValue` type was actually used.
+    /// Gates the whole metadata table + helper block, so a program that
+    /// never reflects emits byte-identical C (and no error slot).
+    used_reflect: bool,
+    /// reflection type registry: canonical type key -> descriptor id. Ids are
+    /// handed out in first-use order while bodies are emitted, which is
+    /// deterministic (AST emission order, no hash iteration).
+    reflect_ids: BTreeMap<String, usize>,
+    /// descriptor id -> type
+    reflect_list: Vec<Type>,
+    /// ids boxed by `reflect(x)`: each needs an `ax_reflect_make_<id>` helper
+    /// that takes its value BY VALUE (so a temporary needs no address)
+    reflect_boxed: BTreeSet<usize>,
+    /// struct ids used by `get_field_*`: each needs the four by-value getter
+    /// shims (`ax_reflect_get_<kind>_<id>`)
+    reflect_getters: BTreeSet<usize>,
 }
 
 impl<'a> GenC<'a> {
-    fn new(program: &Program, call_map: &'a HashMap<usize, String>) -> Result<GenC<'a>, String> {
+    fn new(
+        program: &Program,
+        call_map: &'a HashMap<usize, String>,
+        closure_info: &'a HashMap<usize, ClosureInfo>,
+        gen_sites: &'a HashSet<usize>,
+    ) -> Result<GenC<'a>, String> {
+        let mut generator_fns: HashSet<String> = HashSet::new();
+        for f in &program.funcs {
+            if fn_is_generator(f) {
+                generator_fns.insert(f.name.clone());
+            }
+        }
+        let used_gen = !generator_fns.is_empty()
+            || program.funcs.iter().any(|f| {
+                f.params.iter().any(|p| mentions_generator(&p.ty)) || mentions_generator(&f.ret)
+            })
+            || program.structs.iter().any(|s| s.fields.iter().any(|f| mentions_generator(&f.ty)))
+            || program.enums.iter().any(|e| e.variants.iter().any(|v| v.fields.iter().any(|f| mentions_generator(&f.ty))));
+        let closure_may_raise = any_lambda_may_raise(program);
         let mut g = GenC {
             call_map,
+            closure_info,
+            gen_sites,
             sigs: HashMap::default(),
             struct_fields: HashMap::default(),
             struct_names: HashSet::new(),
@@ -773,11 +1392,17 @@ impl<'a> GenC<'a> {
             rep_count: 0,
             comp_helpers: BTreeMap::new(),
             comp_count: 0,
+            lambda_helpers: BTreeMap::new(),
+            lambda_count: 0,
+            lambda_sites: HashMap::new(),
+            raw_thunks: BTreeMap::new(),
+            used_closure: false,
+            closure_may_raise,
             narrowed: HashMap::default(),
-            fn_raises: compute_fn_raises(program),
+            fn_raises: compute_fn_raises_with(program, gen_sites),
             catch_labels: Vec::new(),
             exit_label: None,
-            used_err: false,
+            used_err: closure_may_raise,
             cur_ret: Type::Void,
             reserved: HashSet::new(),
             out: String::new(),
@@ -802,9 +1427,43 @@ impl<'a> GenC<'a> {
             try_with_marks: Vec::new(),
             loop_with_marks: Vec::new(),
             enums: HashMap::default(),
+            enum_field_names: HashMap::default(),
             used_any: false,
             used_enum: false,
+            generator_fns,
+            used_gen,
+            in_gen_frame: false,
+            gen_fields: Vec::new(),
+            gen_resumes: 0,
+            gen_defs: Vec::new(),
+            gen_next_helpers: BTreeMap::new(),
+            traits: BTreeMap::new(),
+            impls: Vec::new(),
+            used_reflect: false,
+            reflect_ids: BTreeMap::new(),
+            reflect_list: Vec::new(),
+            reflect_boxed: BTreeSet::new(),
+            reflect_getters: BTreeSet::new(),
         };
+        for t in &program.traits {
+            // the receiver is parameter 0 (always the trait itself); the
+            // vtable/diff signature carries the explicit parameters only
+            let methods = t
+                .methods
+                .iter()
+                .map(|m| {
+                    (
+                        m.name.clone(),
+                        m.params.iter().skip(1).map(|p| p.ty.clone()).collect::<Vec<Type>>(),
+                        m.ret.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            g.traits.insert(t.name.clone(), methods);
+        }
+        for imp in &program.impls {
+            g.impls.push((imp.trait_name.clone(), imp.type_name.clone()));
+        }
         for s in &program.structs {
             g.struct_names.insert(s.name.clone());
             let fields: Vec<(String, Type)> = s.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect();
@@ -817,6 +1476,19 @@ impl<'a> GenC<'a> {
                 .map(|v| (v.name.clone(), v.fields.iter().map(|f| f.ty.clone()).collect()))
                 .collect();
             g.enums.insert(e.name.clone(), variants);
+            let vnames: Vec<Vec<String>> = e
+                .variants
+                .iter()
+                .map(|v| v.fields.iter().map(|f| f.name.clone()).collect())
+                .collect();
+            g.enum_field_names.insert(e.name.clone(), vnames);
+        }
+        // stepping a generator can raise inside the consumer's frame (the
+        // checker marked those sites in `gen_sites`): the function then gets
+        // an unwind target and pending checks, so the error slot must exist
+        // even if the program itself writes no `raise` / `try`
+        if !gen_sites.is_empty() {
+            g.used_err = true;
         }
         // reserved must be complete before any c_ident call renders a name
         for k in C_KEYWORDS {
@@ -878,6 +1550,36 @@ impl<'a> GenC<'a> {
             .collect();
         for ty in &field_tys {
             g.register_type(ty);
+        }
+        // register every carrier a trait signature mentions BEFORE the type
+        // graph is emitted: trait definitions are emitted after `type_defs_text`,
+        // so a typedef/nullable/tuple that only a trait signature uses would
+        // otherwise be registered too late to appear in the text.
+        if !g.traits.is_empty() {
+            let methods: Vec<(String, Vec<Type>, Type)> = g.traits.values().flatten().cloned().collect();
+            for (_, params, ret) in &methods {
+                for p in params {
+                    g.c_type(p);
+                }
+                g.c_type(ret);
+            }
+        }
+        // A closure type can appear in a struct field, an enum field or a
+        // function signature before any body calls c_type; scan those now so
+        // the uniform `ax_closure` definition is emitted before them.
+        let mut mentions_closure = field_tys.iter().any(type_has_closure);
+        for sig in g.sigs.values() {
+            mentions_closure = mentions_closure
+                || sig.params.iter().any(type_has_closure)
+                || type_has_closure(&sig.ret);
+        }
+        for variants in g.enums.values() {
+            for (_, fields) in variants {
+                mentions_closure = mentions_closure || fields.iter().any(type_has_closure);
+            }
+        }
+        if mentions_closure {
+            g.used_closure = true;
         }
         Ok(g)
     }
@@ -941,6 +1643,14 @@ impl<'a> GenC<'a> {
             Type::Ref(inner) => format!("r{}", Self::type_token(inner)),
             // `y` for Any (unreleased, B1): one runtime representation
             Type::Any => "y".to_string(),
+            // `g` for a generator (unreleased, C3): one runtime representation
+            // (`ax_gen*`) for every element type
+            Type::Generator(inner) => format!("g{}", Self::type_token(inner)),
+            // `q` for TypeInfo, `j` for ReflectValue (unreleased, A4): both
+            // are pointer handles; the tokens must not collide with the
+            // other type tokens (they do not: none uses q or j)
+            Type::TypeInfo => "q".to_string(),
+            Type::ReflectValue => "j".to_string(),
             Type::Struct(n) => n.clone(),
             // a tuple typedef is named after its element types, so two
             // structurally equal tuples share one C type
@@ -959,6 +1669,17 @@ impl<'a> GenC<'a> {
             // typed function pointers must not share a typedef
             Type::FnPtr { ret, params } => {
                 let mut tok = format!("fn{}", Self::type_token(ret));
+                for p in params {
+                    tok.push('_');
+                    tok.push_str(&Self::type_token(p));
+                }
+                tok
+            }
+            // closure type token (unreleased, C2): the C representation is
+            // uniform (`struct ax_closure`), but the Aoxn type still carries
+            // its signature for identity in generic instances / diagnostics.
+            Type::Closure { ret, params } => {
+                let mut tok = format!("cl{}", Self::type_token(ret));
                 for p in params {
                     tok.push('_');
                     tok.push_str(&Self::type_token(p));
@@ -988,6 +1709,10 @@ impl<'a> GenC<'a> {
                 for e in elems {
                     self.register_type(e);
                 }
+            }
+            Type::Generator(inner) => {
+                self.used_gen = true;
+                self.register_type(inner);
             }
             _ => {}
         }
@@ -1034,6 +1759,33 @@ impl<'a> GenC<'a> {
                 self.used_any = true;
                 "struct ax_any*".to_string()
             }
+            // a generator is a HEAP HANDLE over a per-generator frame
+            // (unreleased, C3): one uniform C type for every element type, so
+            // it can sit in variables, parameters, arrays and struct fields
+            Type::Generator(_) => {
+                self.used_gen = true;
+                "ax_gen*".to_string()
+            }
+            // a trait-typed value is a BOX HANDLE (unreleased, C4 residual):
+            // `struct ax_trait_<T>*` points at a heap box whose first word is
+            // the vtable pointer. The struct is forward-declared before the
+            // type graph and defined after the function prototypes (the
+            // vtable slots name the concrete impl functions).
+            Type::Struct(n) if self.traits.contains_key(n) => {
+                format!("struct ax_trait_{}*", self.c_ident(n))
+            }
+            // runtime reflection (unreleased, language-gaps A4): an opaque
+            // runtime type descriptor handle and a boxed any-value handle.
+            // Both are C pointers; entering either type is what turns the
+            // metadata block on.
+            Type::TypeInfo => {
+                self.used_reflect = true;
+                "const struct ax_typeinfo*".to_string()
+            }
+            Type::ReflectValue => {
+                self.used_reflect = true;
+                "struct ax_reflect*".to_string()
+            }
             // an enum is a HEAP HANDLE whose first word is the variant tag
             // (unreleased, B1); the struct is non-recursive by value because
             // every field sits behind the handle
@@ -1068,6 +1820,15 @@ impl<'a> GenC<'a> {
                 let ps: Vec<String> = params.iter().map(|p| self.c_type(p)).collect();
                 let args = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
                 format!("{} (*)({})", self.c_type(ret), args)
+            }
+            // Every closure signature shares ONE two-word C struct: a code
+            // pointer (stored as `void (*)(void)` so C permits the cast to the
+            // real thunk type at the call) and an opaque environment pointer.
+            // The Aoxn signature lives in the type checker, so the C side
+            // needs no per-signature typedef.
+            Type::Closure { .. } => {
+                self.used_closure = true;
+                "struct ax_closure".to_string()
             }
             Type::Array { elem, len } => {
                 if is_generic_len(*len) {
@@ -1164,6 +1925,406 @@ impl<'a> GenC<'a> {
         name
     }
 
+    // ---- runtime reflection (unreleased, language-gaps A4) ----
+
+    /// A unique, unambiguous key for a type in the reflection registry.
+    /// NOT `type_token`: that maps int and bool to the same C token (`i`),
+    /// while the metadata table must tell them apart (names, kinds, sizes).
+    fn reflect_key(t: &Type) -> String {
+        match t {
+            Type::Int => "int".into(),
+            Type::Float => "float".into(),
+            Type::Bool => "bool".into(),
+            Type::Str => "string".into(),
+            Type::Void => "void".into(),
+            Type::None => "none".into(),
+            Type::Any => "any".into(),
+            Type::Generator(i) => format!("generator({})", Self::reflect_key(i)),
+            Type::TypeInfo => "typeinfo".into(),
+            Type::ReflectValue => "reflectvalue".into(),
+            Type::Struct(n) => format!("struct:{n}"),
+            Type::Opt(i) => format!("opt({})", Self::reflect_key(i)),
+            Type::Dict(i) => format!("dict({})", Self::reflect_key(i)),
+            Type::Set(i) => format!("set({})", Self::reflect_key(i)),
+            Type::Array { elem, len } => format!("array({},{len})", Self::reflect_key(elem)),
+            Type::Ref(i) => format!("ref({})", Self::reflect_key(i)),
+            Type::Tuple(es) => {
+                let mut s = String::from("tuple(");
+                for (i, e) in es.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&Self::reflect_key(e));
+                }
+                s.push(')');
+                s
+            }
+            Type::FnPtr { ret, params } => {
+                let mut s = String::from("fn(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&Self::reflect_key(p));
+                }
+                s.push_str(")->");
+                s.push_str(&Self::reflect_key(ret));
+                s
+            }
+            // closures (unreleased, language-gaps C2) are a distinct type
+            // (a callable value carrying an environment), so they get their
+            // own key/kind; the signature metadata below still treats them
+            // as function-like (parameter types + return type).
+            Type::Closure { ret, params } => {
+                let mut s = String::from("closure(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&Self::reflect_key(p));
+                }
+                s.push_str(")->");
+                s.push_str(&Self::reflect_key(ret));
+                s
+            }
+        }
+    }
+
+    /// Register `t` and every type its metadata mentions; answer its id.
+    ///
+    /// Registration runs while function bodies are emitted and forces the C
+    /// representation into existence (`c_type` / `register_type`) BEFORE
+    /// `assemble` builds `type_defs_text` — the metadata block is emitted
+    /// after the type definitions, so a metadata-only mention of an array /
+    /// tuple / nullable / dict / set type must already have its typedef or
+    /// struct registered.
+    ///
+    /// Ids are handed out in first-use order. Every later step iterates with
+    /// `0..reflect_list.len()` (a Vec), never over a hash map, so the emitted
+    /// C is deterministic across runs.
+    fn reflect_register(&mut self, t: &Type) -> Result<usize, String> {
+        let key = Self::reflect_key(t);
+        if let Some(id) = self.reflect_ids.get(&key) {
+            return Ok(*id);
+        }
+        let id = self.reflect_list.len();
+        self.reflect_ids.insert(key, id);
+        self.reflect_list.push(t.clone());
+        let _ = self.c_type(t);
+        self.register_type(t);
+        match t {
+            Type::Struct(n) => {
+                if let Some(variants) = self.enums.get(n).cloned() {
+                    for (_, fields) in &variants {
+                        for ft in fields {
+                            self.reflect_register(ft)?;
+                        }
+                    }
+                } else if let Some(fields) = self.struct_fields.get(n).cloned() {
+                    for (_, ft) in &fields {
+                        self.reflect_register(ft)?;
+                    }
+                }
+            }
+            Type::Array { elem, .. } => {
+                self.reflect_register(elem)?;
+            }
+            Type::Tuple(elems) => {
+                for e in elems {
+                    self.reflect_register(e)?;
+                }
+            }
+            Type::Opt(inner) | Type::Dict(inner) | Type::Set(inner) | Type::Ref(inner) => {
+                self.reflect_register(inner)?;
+            }
+            Type::FnPtr { ret, params } | Type::Closure { ret, params } => {
+                self.reflect_register(ret)?;
+                for p in params {
+                    self.reflect_register(p)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(id)
+    }
+
+    /// The metadata `kind` string for a registered type. Scalars use the
+    /// same spelling `any_tag` has always answered ("int", "float", "bool",
+    /// "string"); declared types and containers get their structural kind.
+    fn reflect_kind_of(&self, t: &Type) -> &'static str {
+        match t {
+            Type::Int => "int",
+            Type::Float => "float",
+            Type::Bool => "bool",
+            Type::Str => "string",
+            Type::Void => "void",
+            Type::None => "none",
+            Type::Any => "any",
+            Type::Generator(_) => "generator",
+            Type::TypeInfo => "typeinfo",
+            Type::ReflectValue => "reflectvalue",
+            Type::Struct(n) => {
+                if self.enums.contains_key(n) {
+                    "enum"
+                } else {
+                    "struct"
+                }
+            }
+            Type::Opt(_) => "nullable",
+            Type::Dict(_) => "dict",
+            Type::Set(_) => "set",
+            Type::Array { .. } => "array",
+            Type::Tuple(_) => "tuple",
+            Type::FnPtr { .. } => "fn",
+            Type::Closure { .. } => "closure",
+            Type::Ref(_) => "ref",
+        }
+    }
+
+    /// The C expression for the byte size of a registered type's value
+    /// representation (mirrors `sizeof(T)`; the void/None placeholders are
+    /// only reachable through a function signature's return type).
+    fn reflect_size_expr(&mut self, t: &Type) -> String {
+        match t {
+            Type::Void => "0".to_string(),
+            _ => format!("(long long)sizeof({})", self.c_type(t)),
+        }
+    }
+
+    /// The lookup id of a type that `reflect_register` has already walked.
+    fn reflect_id_of(&self, t: &Type) -> Result<usize, String> {
+        let key = Self::reflect_key(t);
+        self.reflect_ids
+            .get(&key)
+            .copied()
+            .ok_or_else(|| format!("internal error: reflection type '{key}' was not registered"))
+    }
+
+    /// The metadata tables, the runtime helpers and the per-type shims.
+    /// Emitted only when `used_reflect` is set; a program that never
+    /// reflects emits none of this text and no error slot.
+    fn reflect_defs_text(&mut self) -> Result<String, String> {
+        let n = self.reflect_list.len();
+        let mut out = String::new();
+        out.push_str(
+            "/* ---- runtime reflection (unreleased, language-gaps A4) ----\n   \
+             Metadata lives in static tables, so every query below is a real\n   \
+             run-time lookup of a descriptor value — never a compile-time\n   \
+             constant pasted into the call site. */\n",
+        );
+        out.push_str("struct ax_typeinfo;\nstruct ax_fieldinfo;\nstruct ax_variantinfo;\n");
+        out.push_str("struct ax_fieldinfo { char* name; const struct ax_typeinfo* type; long long offset; };\n");
+        out.push_str("struct ax_variantinfo { char* name; long long field_count; const struct ax_fieldinfo* fields; };\n");
+        out.push_str(
+            "struct ax_typeinfo {\n    \
+             char* name;\n    char* kind;\n    long long size;\n    \
+             long long field_count;\n    const struct ax_fieldinfo* fields;\n    \
+             long long variant_count;\n    const struct ax_variantinfo* variants;\n    \
+             const struct ax_typeinfo* elem;\n    long long array_len;\n    \
+             long long tuple_len;\n    const struct ax_typeinfo* const* tuple_elems;\n    \
+             const long long* tuple_offsets;\n    long long param_count;\n    \
+             const struct ax_typeinfo* const* param_types;\n    \
+             const struct ax_typeinfo* ret;\n    long long tag_offset;\n};\n",
+        );
+        out.push_str("struct ax_reflect { const struct ax_typeinfo* ti; void* data; };\n\n");
+        // Tentative definitions first: any descriptor may point at any other
+        // (enums are recursive), and a pointer to an incomplete object is a
+        // valid static initializer in C. The real definitions follow.
+        for id in 0..n {
+            out.push_str(&format!("static const struct ax_typeinfo ax_ti_{id};\n"));
+        }
+        if n > 0 {
+            out.push('\n');
+        }
+
+        // 1. field tables: struct fields and enum variant fields
+        for id in 0..n {
+            let t = self.reflect_list[id].clone();
+            let Type::Struct(sname) = &t else { continue };
+            if let Some(variants) = self.enums.get(sname).cloned() {
+                let cname = self.c_ident(sname);
+                let field_names = self.enum_field_names.get(sname).cloned().unwrap_or_default();
+                for (vi, (_, fields)) in variants.iter().enumerate() {
+                    if fields.is_empty() {
+                        continue;
+                    }
+                    let mut entries = Vec::with_capacity(fields.len());
+                    for (fi, fty) in fields.iter().enumerate() {
+                        let fname = field_names
+                            .get(vi)
+                            .and_then(|names| names.get(fi))
+                            .cloned()
+                            .unwrap_or_else(|| format!("f{fi}"));
+                        let fid = self.reflect_id_of(fty)?;
+                        entries.push(format!(
+                            "{{ {}, &ax_ti_{fid}, __builtin_offsetof(struct ax_enum_{cname}, ax_u.v{vi}.f{fi}) }}",
+                            Self::c_string_lit(&fname)
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "static const struct ax_fieldinfo ax_fi_{id}_v{vi}[] = {{ {} }};\n",
+                        entries.join(", ")
+                    ));
+                }
+                let mut ventries = Vec::with_capacity(variants.len());
+                for (vi, (vname, fields)) in variants.iter().enumerate() {
+                    let arr = if fields.is_empty() { "0".to_string() } else { format!("ax_fi_{id}_v{vi}") };
+                    ventries.push(format!("{{ {}, {}, {} }}", Self::c_string_lit(vname), fields.len(), arr));
+                }
+                out.push_str(&format!(
+                    "static const struct ax_variantinfo ax_vi_{id}[] = {{ {} }};\n",
+                    ventries.join(", ")
+                ));
+            } else if let Some(fields) = self.struct_fields.get(sname).cloned() {
+                if fields.is_empty() {
+                    continue;
+                }
+                let cname = self.c_ident(sname);
+                let mut entries = Vec::with_capacity(fields.len());
+                for (fname, fty) in &fields {
+                    let fid = self.reflect_id_of(fty)?;
+                    let cf = self.c_ident(fname);
+                    entries.push(format!(
+                        "{{ {}, &ax_ti_{fid}, __builtin_offsetof(struct {cname}, {cf}) }}",
+                        Self::c_string_lit(fname)
+                    ));
+                }
+                out.push_str(&format!(
+                    "static const struct ax_fieldinfo ax_fi_{id}[] = {{ {} }};\n",
+                    entries.join(", ")
+                ));
+            }
+        }
+
+        // 2. tuple element descriptor arrays + byte-offset arrays
+        for id in 0..n {
+            let t = self.reflect_list[id].clone();
+            let Type::Tuple(elems) = &t else { continue };
+            let tname = format!("ax_tuple_{}", Self::type_token(&t));
+            let mut pents = Vec::with_capacity(elems.len());
+            let mut oents = Vec::with_capacity(elems.len());
+            for (i, e) in elems.iter().enumerate() {
+                let eid = self.reflect_id_of(e)?;
+                pents.push(format!("&ax_ti_{eid}"));
+                oents.push(format!("__builtin_offsetof({tname}, _{i})"));
+            }
+            out.push_str(&format!(
+                "static const struct ax_typeinfo* const ax_te_{id}[] = {{ {} }};\n",
+                pents.join(", ")
+            ));
+            out.push_str(&format!(
+                "static const long long ax_to_{id}[] = {{ {} }};\n",
+                oents.join(", ")
+            ));
+        }
+
+        // 3. function-type parameter descriptor arrays
+        for id in 0..n {
+            let t = self.reflect_list[id].clone();
+            let (Type::FnPtr { params, .. } | Type::Closure { params, .. }) = &t else { continue };
+            if params.is_empty() {
+                continue;
+            }
+            let mut pents = Vec::with_capacity(params.len());
+            for p in params {
+                let pid = self.reflect_id_of(p)?;
+                pents.push(format!("&ax_ti_{pid}"));
+            }
+            out.push_str(&format!(
+                "static const struct ax_typeinfo* const ax_fp_{id}[] = {{ {} }};\n",
+                pents.join(", ")
+            ));
+        }
+
+        // 4. the descriptors themselves
+        for id in 0..n {
+            let t = self.reflect_list[id].clone();
+            let name = format!("{t}");
+            let kind = self.reflect_kind_of(&t);
+            let size = self.reflect_size_expr(&t);
+            let mut init = format!(
+                ".name = {}, .kind = {}, .size = {size}",
+                Self::c_string_lit(&name),
+                Self::c_string_lit(kind)
+            );
+            match &t {
+                Type::Struct(sname) if self.enums.contains_key(sname) => {
+                    let count = self.enums.get(sname).map(|e| e.len()).unwrap_or(0);
+                    init.push_str(&format!(", .variant_count = {count}, .variants = ax_vi_{id}"));
+                }
+                Type::Struct(sname) => {
+                    let count = self.struct_fields.get(sname).map(|f| f.len()).unwrap_or(0);
+                    if count > 0 {
+                        init.push_str(&format!(", .field_count = {count}, .fields = ax_fi_{id}"));
+                    }
+                }
+                Type::Array { elem, len } => {
+                    let eid = self.reflect_id_of(elem)?;
+                    init.push_str(&format!(", .elem = &ax_ti_{eid}, .array_len = {len}"));
+                }
+                Type::Dict(inner) | Type::Set(inner) => {
+                    let iid = self.reflect_id_of(inner)?;
+                    init.push_str(&format!(", .elem = &ax_ti_{iid}"));
+                }
+                Type::Opt(inner) => {
+                    let iid = self.reflect_id_of(inner)?;
+                    let inner_tok = Self::type_token(inner);
+                    init.push_str(&format!(
+                        ", .elem = &ax_ti_{iid}, .tag_offset = __builtin_offsetof(struct ax_opt_{inner_tok}, has)"
+                    ));
+                }
+                Type::Tuple(elems) => {
+                    init.push_str(&format!(
+                        ", .tuple_len = {}, .tuple_elems = ax_te_{id}, .tuple_offsets = ax_to_{id}",
+                        elems.len()
+                    ));
+                }
+                Type::FnPtr { ret, params } | Type::Closure { ret, params } => {
+                    let rid = self.reflect_id_of(ret)?;
+                    init.push_str(&format!(", .param_count = {}, .ret = &ax_ti_{rid}", params.len()));
+                    if !params.is_empty() {
+                        init.push_str(&format!(", .param_types = ax_fp_{id}"));
+                    }
+                }
+                _ => {}
+            }
+            out.push_str(&format!("static const struct ax_typeinfo ax_ti_{id} = {{ {init} }};\n"));
+        }
+        out.push('\n');
+
+        // 5. runtime helpers: every lookup validates the runtime index /
+        // name / kind and reports through the ordinary catchable error slot.
+        out.push_str(REFLECT_HELPERS);
+
+        // 6. per-type by-value box helpers for `reflect(x)`: a C function
+        // parameter is a copy, so a struct literal or call result needs no
+        // address at the call site.
+        let boxed: Vec<usize> = self.reflect_boxed.iter().copied().collect();
+        for id in boxed {
+            let t = self.reflect_list[id].clone();
+            let param = self.c_decl(&t, "v");
+            out.push_str(&format!(
+                "static struct ax_reflect* ax_reflect_make_{id}({param}) {{\n    return ax_reflect_box(&ax_ti_{id}, (void*)&v);\n}}\n"
+            ));
+        }
+        // 7. per-struct by-value getter shims for `get_field_*`
+        let getter_ids: Vec<usize> = self.reflect_getters.iter().copied().collect();
+        for id in getter_ids {
+            let Type::Struct(sname) = self.reflect_list[id].clone() else {
+                return Err("internal error: a getter shim was requested for a non-struct type".into());
+            };
+            let cname = self.c_ident(&sname);
+            out.push_str(&format!(
+                "static long long ax_reflect_get_int_{id}(struct {cname} v, char* name) {{ return ax_ti_get_int(&ax_ti_{id}, (void*)&v, name, \"get_field_int\"); }}\n\
+                 static double ax_reflect_get_float_{id}(struct {cname} v, char* name) {{ return ax_ti_get_float(&ax_ti_{id}, (void*)&v, name, \"get_field_float\"); }}\n\
+                 static long long ax_reflect_get_bool_{id}(struct {cname} v, char* name) {{ return ax_ti_get_bool(&ax_ti_{id}, (void*)&v, name, \"get_field_bool\"); }}\n\
+                 static char* ax_reflect_get_str_{id}(struct {cname} v, char* name) {{ return ax_ti_get_str(&ax_ti_{id}, (void*)&v, name, \"get_field_str\"); }}\n"
+            ));
+        }
+        out.push('\n');
+        Ok(out)
+    }
+
     // ---- module assembly ----
 
     fn assemble(mut self, protos: Vec<String>, bodies: Vec<String>) -> Result<String, String> {
@@ -1184,6 +2345,12 @@ impl<'a> GenC<'a> {
         if self.used_any {
             self.used_err = true;
         }
+        // runtime reflection (unreleased, A4): the dynamic field/index/kind
+        // checks report through the same slot, so the statics and the main
+        // wrapper check are needed whenever reflection is in play
+        if self.used_reflect {
+            self.used_err = true;
+        }
         let main_ret = self.sigs["main"].ret.clone();
         let mut s = String::new();
         s.push_str("/* Generated by the Aoxn C backend. Do not edit.\n");
@@ -1202,6 +2369,22 @@ impl<'a> GenC<'a> {
             s.push('\n');
         }
 
+        // generators (unreleased, language-gaps C3): one uniform heap handle
+        // for every generator function. A generator's C function allocates a
+        // per-function FRAME (declared in gen_defs below) whose first member is
+        // this header; `ax_step` is the generator's resumable state machine and
+        // `ax_state` is its program counter (-1 = done). The typedef must come
+        // before the type definitions because a struct field may be
+        // `generator[T]` (= `ax_gen*`).
+        if self.used_gen {
+            s.push_str(
+                "/* generators (unreleased, language-gaps C3): a lazy handle over a heap frame.\n   ax_step returns 1 and copies the next value through ax_out, or 0 at the end. */\n\
+                 typedef struct ax_gen ax_gen;\n\
+                 struct ax_gen { int (*ax_step)(ax_gen* ax_self, void* ax_out); int ax_state; };\n\
+                 static int ax_gen_step(ax_gen* ax_g, void* ax_out) { return ax_g->ax_step(ax_g, ax_out); }\n\n",
+            );
+        }
+
         // the exception slot (v0.40.0) must exist before anything that reads
         // or writes it — including the generated dict helpers, which report a
         // missing key through it. Two statics, no headers, no unwinder.
@@ -1209,6 +2392,18 @@ impl<'a> GenC<'a> {
             s.push_str("static long long ax_err_pending = 0;\nstatic char* ax_err_msg = 0;\n\n");
         }
 
+        // trait handles are called out by pointer in struct fields, array
+        // typedefs, nullable carriers and function prototypes, so the opaque
+        // struct name is forward-declared before the type graph. The full
+        // definition (vtable struct + boxes) is emitted after the function
+        // prototypes, where the shims can name the concrete impl functions.
+        if !self.traits.is_empty() {
+            let names: Vec<String> = self.traits.keys().cloned().collect();
+            for n in &names {
+                s.push_str(&format!("struct ax_trait_{};\n", self.c_ident(n)));
+            }
+            s.push('\n');
+        }
         s.push_str(&self.type_defs_text()?);
         s.push('\n');
         if !self.enums.is_empty() {
@@ -1250,6 +2445,44 @@ impl<'a> GenC<'a> {
                  return a->ax_v.s;\n}\n\n",
             );
             self.used_err = true;
+        }
+
+        // `next(g)` helpers, one per element type (unreleased, C3): each steps
+        // the handle into a local of the element type and answers `T | None`.
+        // Emitted after the type definitions / enum definitions / Any box they
+        // name, and in BTreeMap order so the text is reproducible.
+        for body in self.gen_next_helpers.values() {
+            s.push_str(body);
+            s.push('\n');
+        }
+
+        if self.used_reflect {
+            // runtime reflection (unreleased, language-gaps A4): the metadata
+            // tables, helpers and per-type shims. Emitted only when used, so
+            // a program without reflection emits byte-identical C and no
+            // error slot.
+            let rtext = self.reflect_defs_text()?;
+            s.push_str(&rtext);
+            s.push('\n');
+        }
+
+        // closure helpers (unreleased, C2) may be called from any later
+        // helper or user body, so every prototype is emitted before the
+        // runtime helper definitions. Definitions follow after the
+        // comprehension helpers, where all prototypes are already in scope.
+        let has_lambda_helpers = !self.lambda_helpers.is_empty() || !self.raw_thunks.is_empty();
+        if has_lambda_helpers {
+            for (_, (protos, _)) in &self.lambda_helpers {
+                for p in protos {
+                    s.push_str(p);
+                    s.push('\n');
+                }
+            }
+            for (_, (proto, _)) in &self.raw_thunks {
+                s.push_str(proto);
+                s.push('\n');
+            }
+            s.push('\n');
         }
 
         if self.used_concat {
@@ -1435,11 +2668,27 @@ impl<'a> GenC<'a> {
             );
         }
 
+        // generator frame structs (unreleased, C3): field types may name any
+        // user struct/enum/array typedef, so they come after the type graph and
+        // before the functions that use them.
+        for d in &self.gen_defs {
+            s.push_str(d);
+            s.push('\n');
+        }
         for p in &protos {
             s.push_str(p);
             s.push_str(";\n");
         }
         s.push('\n');
+        // trait vtables, boxes, shims and dispatch helpers (unreleased, C4
+        // residual). Emitted after the prototypes (the shims call the concrete
+        // impl functions directly) and before every body (bodies use the
+        // dispatch helpers and box constructors). Empty for a program that
+        // declares no trait, so its C text is unchanged.
+        if !self.traits.is_empty() {
+            s.push_str(&self.trait_defs_text()?);
+            s.push('\n');
+        }
         // comprehension helpers (unreleased) go after the program prototypes
         // (their bodies call user functions) and before the bodies. Every
         // PROTOTYPE is emitted before every DEFINITION: a nested comprehension
@@ -1454,6 +2703,14 @@ impl<'a> GenC<'a> {
         }
         for (_, (_, body)) in &self.comp_helpers {
             s.push_str(body);
+            s.push('\n');
+        }
+        for (_, (_, def)) in &self.lambda_helpers {
+            s.push_str(def);
+            s.push('\n');
+        }
+        for (_, (_, def)) in &self.raw_thunks {
+            s.push_str(def);
             s.push('\n');
         }
         for b in &bodies {
@@ -1571,6 +2828,13 @@ impl<'a> GenC<'a> {
         let mut out = String::new();
         let mut done: HashSet<String> = HashSet::new();
         let mut visiting: HashSet<String> = HashSet::new();
+        // The uniform closure value (unreleased, C2) has no dependencies on
+        // other types, so it is always safe to define first. It is emitted
+        // only when some type/expression actually mentions a closure, which
+        // keeps every closure-free program's C byte-identical.
+        if self.used_closure {
+            out.push_str("struct ax_closure { void (*fn)(void); void* env; };\n");
+        }
 
         let mut roots: Vec<String> = Vec::new();
         for name in &self.struct_names {
@@ -1599,23 +2863,26 @@ impl<'a> GenC<'a> {
         Ok(out)
     }
 
-    fn type_dep_ids(t: &Type, out: &mut Vec<String>) {
+    fn type_dep_ids(&self, t: &Type, out: &mut Vec<String>) {
         match t {
             Type::Array { elem, len } if !is_generic_len(*len) => {
                 out.push(format!("t:{}", Self::typedef_name(elem, *len)));
-                Self::type_dep_ids(elem, out);
+                self.type_dep_ids(elem, out);
             }
             // a nullable carries its own struct; it must exist before any
             // typedef or field that mentions it (v0.40.0)
             Type::Opt(inner) => {
                 out.push(format!("o:ax_opt_{}", Self::type_token(inner)));
-                Self::type_dep_ids(inner, out);
+                self.type_dep_ids(inner, out);
             }
+            // a TRAIT is forward-declared as an opaque handle; it has no
+            // struct definition to emit (unreleased, C4 residual)
+            Type::Struct(n) if self.traits.contains_key(n) => {}
             Type::Struct(n) => out.push(format!("s:{n}")),
             Type::Tuple(elems) => {
                 out.push(format!("x:ax_tuple_{}", Self::type_token(&Type::Tuple(elems.clone()))));
                 for e in elems {
-                    Self::type_dep_ids(e, out);
+                    self.type_dep_ids(e, out);
                 }
             }
             _ => {}
@@ -1639,7 +2906,7 @@ impl<'a> GenC<'a> {
             let fields: Vec<(String, Type)> = self.struct_fields.get(rest).cloned().unwrap_or_default();
             let mut deps = Vec::new();
             for (_, ty) in &fields {
-                Self::type_dep_ids(ty, &mut deps);
+                self.type_dep_ids(ty, &mut deps);
             }
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
@@ -1656,7 +2923,7 @@ impl<'a> GenC<'a> {
                 format!("internal error: typedef '{tname}' referenced but never registered")
             })?;
             let mut deps = Vec::new();
-            Self::type_dep_ids(&elem, &mut deps);
+            self.type_dep_ids(&elem, &mut deps);
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
             }
@@ -1675,7 +2942,7 @@ impl<'a> GenC<'a> {
                 .cloned()
                 .ok_or_else(|| format!("internal error: dict '{dname}' referenced but never registered"))?;
             let mut deps = Vec::new();
-            Self::type_dep_ids(&inner, &mut deps);
+            self.type_dep_ids(&inner, &mut deps);
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
             }
@@ -1881,7 +3148,7 @@ impl<'a> GenC<'a> {
                 .cloned()
                 .ok_or_else(|| format!("internal error: nullable '{oname}' referenced but never registered"))?;
             let mut deps = Vec::new();
-            Self::type_dep_ids(&inner, &mut deps);
+            self.type_dep_ids(&inner, &mut deps);
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
             }
@@ -1898,7 +3165,7 @@ impl<'a> GenC<'a> {
                 .ok_or_else(|| format!("internal error: tuple '{xname}' referenced but never registered"))?;
             let mut deps = Vec::new();
             for e in &elems {
-                Self::type_dep_ids(e, &mut deps);
+                self.type_dep_ids(e, &mut deps);
             }
             for d in deps {
                 self.visit_type_node(&d, done, visiting, out)?;
@@ -1915,9 +3182,173 @@ impl<'a> GenC<'a> {
         Ok(())
     }
 
+    // ---- traits / interfaces (unreleased, C4 residual) ----
+
+    /// If `want` is a trait type and `actual` a concrete struct with a
+    /// validated `impl want for actual:`, the boxing constructor that widens
+    /// the value to the trait handle; `None` otherwise.
+    fn trait_box_fn(&self, want: &Type, actual: &Type) -> Option<String> {
+        let Type::Struct(t) = want else { return None };
+        if !self.traits.contains_key(t) {
+            return None;
+        }
+        let Type::Struct(s) = actual else { return None };
+        if self.impls.iter().any(|(it, is)| it == t && is == s) {
+            Some(format!("ax_box_{}_{}", self.c_ident(t), self.c_ident(s)))
+        } else {
+            None
+        }
+    }
+
+    /// The common type of two array-literal element types: mirror of the
+    /// checker's `join_types`. Identical types stay themselves; a concrete
+    /// struct and a trait it implements join at the trait.
+    fn trait_join(&self, a: &Type, b: &Type) -> Option<Type> {
+        if a == b {
+            return Some(a.clone());
+        }
+        if self.trait_box_fn(a, b).is_some() {
+            return Some(a.clone());
+        }
+        if self.trait_box_fn(b, a).is_some() {
+            return Some(b.clone());
+        }
+        None
+    }
+
+    /// Decode a `@trait:<Trait>:<method>` call_map marker into
+    /// `(trait, method, explicit parameter types, return type)`.
+    fn trait_target(&self, marker: &str) -> Option<(String, String, Vec<Type>, Type)> {
+        let rest = marker.strip_prefix("@trait:")?;
+        let (t, m) = rest.split_once(':')?;
+        let methods = self.traits.get(t)?;
+        let (_, params, ret) = methods.iter().find(|(n, _, _)| n == m)?;
+        Some((t.to_string(), m.to_string(), params.clone(), ret.clone()))
+    }
+
+    /// Emit everything a trait needs at runtime (unreleased, C4 residual), in
+    /// a deterministic order:
+    ///
+    ///   * per trait: the vtable struct (one typed function-pointer slot per
+    ///     declared method, in declaration order), the trait-value struct
+    ///     (`struct ax_trait_T { struct ax_vt_T* vt; }`), and one dispatch
+    ///     helper `ax_call_T_m` that loads the slot and calls it;
+    ///   * per validated `impl T for S`: the box struct (vtable pointer +
+    ///     the concrete value), one shim per method that unwraps the box and
+    ///     calls the ordinary `<S>.<m>` function, the static vtable, and the
+    ///     boxing constructor `ax_box_T_S(v)` used at every concrete->trait
+    ///     coercion.
+    ///
+    /// Called only when the program declares at least one trait, so a
+    /// program that does not use the feature keeps byte-identical C. Placed
+    /// after the function prototypes: the shims call `<S>.<m>` directly and
+    /// the dispatch helpers are called from the function bodies emitted
+    /// later.
+    fn trait_defs_text(&mut self) -> Result<String, String> {
+        let mut out = String::new();
+        let names: Vec<String> = self.traits.keys().cloned().collect();
+        for tname in &names {
+            let methods = self.traits.get(tname).cloned().unwrap_or_default();
+            let tc = self.c_ident(tname);
+            // vtable struct: one slot per method, in declaration order
+            let mut slots: Vec<String> = Vec::new();
+            for (mname, params, ret) in &methods {
+                let mc = self.c_ident(mname);
+                let mut ps: Vec<String> = vec![format!("struct ax_trait_{tc}* ax_self")];
+                for (i, p) in params.iter().enumerate() {
+                    let ct = self.c_type(p);
+                    ps.push(format!("{ct} ax_a{i}"));
+                }
+                let rt = self.c_type(ret);
+                slots.push(format!("    {rt} (*{mc})({});", ps.join(", ")));
+            }
+            out.push_str(&format!("struct ax_vt_{tc} {{\n{}\n}};\n", slots.join("\n")));
+            out.push_str(&format!("struct ax_trait_{tc} {{ struct ax_vt_{tc}* vt; }};\n"));
+            // dispatch helper per method: `ax_call_T_m(self, args...)`
+            for (mname, params, ret) in &methods {
+                let mc = self.c_ident(mname);
+                let rt = self.c_type(ret);
+                let mut ps: Vec<String> = vec![format!("struct ax_trait_{tc}* ax_self")];
+                let mut args: Vec<String> = vec!["ax_self".to_string()];
+                for (i, p) in params.iter().enumerate() {
+                    let ct = self.c_type(p);
+                    ps.push(format!("{ct} ax_a{i}"));
+                    args.push(format!("ax_a{i}"));
+                }
+                let call = format!("ax_self->vt->{mc}({})", args.join(", "));
+                let body = if *ret == Type::Void {
+                    format!("    {call};\n")
+                } else {
+                    format!("    return {call};\n")
+                };
+                out.push_str(&format!("static {rt} ax_call_{tc}_{mc}({}) {{\n{body}}}\n", ps.join(", ")));
+            }
+            out.push('\n');
+        }
+        let impls = self.impls.clone();
+        for (tname, sname) in impls {
+            let methods = self
+                .traits
+                .get(&tname)
+                .cloned()
+                .ok_or_else(|| format!("internal error: impl of unknown trait '{tname}' at codegen"))?;
+            let tc = self.c_ident(&tname);
+            let sc = self.c_ident(&sname);
+            let value_ty = self.c_type(&Type::Struct(sname.clone()));
+            out.push_str(&format!(
+                "struct ax_box_{tc}_{sc} {{ struct ax_vt_{tc}* vt; {value_ty} value; }};\n"
+            ));
+            let mut shims: Vec<String> = Vec::new();
+            for (mname, params, ret) in &methods {
+                let mc = self.c_ident(mname);
+                let fname = format!("{sname}.{mname}");
+                let c_fn = match self.sigs.get(&fname) {
+                    Some(sig) => sig.c_name.clone(),
+                    None => return Err(format!("internal error: trait impl method '{fname}' missing at codegen")),
+                };
+                let rt = self.c_type(ret);
+                let mut ps: Vec<String> = vec![format!("struct ax_trait_{tc}* ax_self")];
+                let mut call_args: Vec<String> = vec!["ax_b->value".to_string()];
+                for (i, p) in params.iter().enumerate() {
+                    let ct = self.c_type(p);
+                    ps.push(format!("{ct} ax_a{i}"));
+                    call_args.push(format!("ax_a{i}"));
+                }
+                let call = format!("{c_fn}({})", call_args.join(", "));
+                let body = if *ret == Type::Void {
+                    format!("    {call};\n")
+                } else {
+                    format!("    return {call};\n")
+                };
+                out.push_str(&format!(
+                    "static {rt} ax_shim_{tc}_{sc}_{mc}({}) {{\n    struct ax_box_{tc}_{sc}* ax_b = (struct ax_box_{tc}_{sc}*)ax_self;\n{body}}}\n",
+                    ps.join(", ")
+                ));
+                shims.push(format!("ax_shim_{tc}_{sc}_{mc}"));
+            }
+            out.push_str(&format!(
+                "static struct ax_vt_{tc} ax_vt_{tc}_{sc} = {{ {} }};\n",
+                shims.join(", ")
+            ));
+            out.push_str(&format!(
+                "static struct ax_trait_{tc}* ax_box_{tc}_{sc}({value_ty} ax_v) {{\n    \
+                 struct ax_box_{tc}_{sc}* ax_b = (struct ax_box_{tc}_{sc}*)__builtin_malloc(sizeof(struct ax_box_{tc}_{sc}));\n    \
+                 ax_b->vt = &ax_vt_{tc}_{sc};\n    ax_b->value = ax_v;\n    \
+                 return (struct ax_trait_{tc}*)ax_b;\n}}\n\n"
+            ));
+        }
+        Ok(out)
+    }
+
     // ---- function emission ----
 
     fn gen_fn(&mut self, f: &FnDecl) -> Result<(String, String), String> {
+        // generators (unreleased, language-gaps C3): a function that declares
+        // `-> generator[T]` AND writes `yield` is lowered to a heap frame + a
+        // resumable step function; its C entry point becomes the factory.
+        if self.generator_fns.contains(&f.name) {
+            return self.gen_gen_fn(f);
+        }
         let sig = match self.sigs.get(&f.name) {
             Some(s) => (s.c_name.clone(), s.ret.clone()),
             None => return Err(format!("internal error: unknown function '{}' at codegen", f.name)),
@@ -1935,7 +3366,7 @@ impl<'a> GenC<'a> {
         }
         self.cur_ret = f.ret.clone();
         self.exit_label = None;
-        if self.fn_raises.contains(&f.name) {
+        if self.fn_raises.contains(&f.name) || self.closure_may_raise {
             // unwind exit: `raise` outside any try lands here and returns a
             // zero value, which the caller never reads (its check jumps first)
             let n = self.tmpn;
@@ -1973,6 +3404,117 @@ impl<'a> GenC<'a> {
         Ok((proto, text))
     }
 
+    /// Lower a GENERATOR function (unreleased, language-gaps C3) to three
+    /// pieces of C:
+    ///
+    ///   * `struct ax_gen_frame_<c>` — the heap frame: the uniform `ax_gen`
+    ///     header, then ONE FIELD PER PARAMETER AND LOCAL, so every value
+    ///     survives the C `return` that suspends the generator;
+    ///   * `static int ax_gen_step_<c>(ax_gen* self, void* out)` — the
+    ///     resumable state machine. A `switch` on the saved state jumps to the
+    ///     label right after the `yield` that suspended it; each `yield` copies
+    ///     its value through `out`, saves the next resume point and returns 1;
+    ///     falling off the body (or a bare `return`) answers 0, which is "done";
+    ///   * `ax_gen* <c>(params...)` — the ordinary C entry point of the source
+    ///     function: allocate + zero the frame, seed the parameters, return the
+    ///     handle. THE BODY DOES NOT RUN HERE: nothing executes until the first
+    ///     step, which is what makes the iteration lazy.
+    ///
+    /// `goto` into the middle of loops/if-blocks is why the loop counters of a
+    /// `for` inside a generator are frame fields too (see `emit_for`): jumping
+    /// back into a loop must find its state intact.
+    fn gen_gen_fn(&mut self, f: &FnDecl) -> Result<(String, String), String> {
+        let sig = match self.sigs.get(&f.name) {
+            Some(s) => (s.c_name.clone(), s.ret.clone()),
+            None => return Err(format!("internal error: unknown function '{}' at codegen", f.name)),
+        };
+        let Type::Generator(_) = &sig.1 else {
+            return Err(format!("internal error: '{}' is not a generator at codegen", f.name));
+        };
+        let frame = format!("ax_gen_frame_{}", sig.0);
+        let step = format!("ax_gen_step_{}", sig.0);
+        self.out.clear();
+        self.decls.clear();
+        self.locals.clear();
+        self.narrowed.clear();
+        self.withs.clear();
+        self.try_with_marks.clear();
+        self.loop_with_marks.clear();
+        self.tmpn = 0;
+        self.gen_fields.clear();
+        self.gen_resumes = 0;
+        self.in_gen_frame = true;
+        for p in &f.params {
+            // a parameter is a frame field, seeded by the entry function
+            self.declare(&p.name, &p.ty);
+        }
+        self.cur_ret = sig.1.clone();
+        self.exit_label = if self.fn_raises.contains(&f.name) {
+            let n = self.tmpn;
+            self.tmpn += 1;
+            Some(format!("ax_exit_{n}"))
+        } else {
+            None
+        };
+        self.emit_block(&f.body, 1)?;
+        self.in_gen_frame = false;
+        let decls = std::mem::take(&mut self.decls);
+        let body = std::mem::take(&mut self.out);
+        let fields = std::mem::take(&mut self.gen_fields);
+        let resumes = self.gen_resumes;
+        let exit_label = self.exit_label.take();
+
+        // --- frame struct ---
+        let mut fdef = format!("/* generator frame for '{}' (unreleased, C3) */\nstruct {frame} {{\n    ax_gen ax_h;\n", f.name);
+        // a frame with no locals at all is still non-empty (the header)
+        for d in &fields {
+            fdef.push_str(&format!("    {d};\n"));
+        }
+        fdef.push_str("};\n");
+        self.gen_defs.push(fdef);
+
+        // --- resumable step function ---
+        let mut st = format!(
+            "static int {step}(ax_gen* ax_self, void* ax_out) {{\n    struct {frame}* ax_g = (struct {frame}*)ax_self;\n"
+        );
+        for d in &decls {
+            st.push_str(&format!("    {d}\n"));
+        }
+        if resumes > 0 {
+            st.push_str("    switch (ax_g->ax_h.ax_state) {\n    case 0: break;\n");
+            for k in 1..=resumes {
+                st.push_str(&format!("    case {k}: goto ax_resume_{k};\n"));
+            }
+            st.push_str("    default: return 0;\n    }\n");
+        }
+        st.push_str(&body);
+        st.push_str("    ax_g->ax_h.ax_state = -1;\n    return 0;\n");
+        if let Some(label) = exit_label {
+            // a raise inside the generator unwinds to here: the handle is
+            // finished and the caller's pending check propagates the error
+            st.push_str(&format!("    {label}:;\n    ax_g->ax_h.ax_state = -1;\n    return 0;\n"));
+        }
+        st.push_str("}\n");
+
+        // --- the entry point: allocate, seed, return the handle ---
+        let mut params: Vec<String> = f.params.iter().map(|p| self.c_decl(&p.ty, &self.c_ident(&p.name))).collect();
+        if params.is_empty() {
+            params.push("void".to_string());
+        }
+        let declarator = format!("{}({})", sig.0, params.join(", "));
+        let header = self.c_decl(&sig.1, &declarator);
+        let mut fac = format!(
+            "{header} {{\n    struct {frame}* ax_g = (struct {frame}*)__builtin_malloc(sizeof(struct {frame}));\n    __builtin_memset(ax_g, 0, sizeof(struct {frame}));\n    ax_g->ax_h.ax_step = {step};\n    ax_g->ax_h.ax_state = 0;\n"
+        );
+        for p in &f.params {
+            let id = self.c_ident(&p.name);
+            fac.push_str(&format!("    ax_g->{id} = {id};\n"));
+        }
+        fac.push_str("    return (ax_gen*)ax_g;\n}\n");
+        let proto = header;
+        Ok((proto, format!("{st}\n{fac}")))
+    }
+
     fn line(&mut self, indent: usize, text: &str) {
         for _ in 0..indent {
             self.out.push_str("    ");
@@ -1985,15 +3527,85 @@ impl<'a> GenC<'a> {
     fn declare(&mut self, name: &str, ty: &Type) {
         if !self.locals.contains_key(name) {
             let decl = self.c_decl(ty, &self.c_ident(name));
-            self.decls.push(format!("{decl};"));
+            if self.in_gen_frame {
+                // a generator local lives in the heap FRAME: its value must
+                // survive a `yield` (a C local would not)
+                self.gen_fields.push(decl);
+            } else {
+                self.decls.push(format!("{decl};"));
+            }
             self.locals.insert(name.to_string(), ty.clone());
+        }
+    }
+
+    /// The C expression that names a local variable: `name` in an ordinary
+    /// function, `ax_g->name` while emitting a generator's state-machine step
+    /// (the frame field holds the value across yields).
+    fn var_ref(&self, name: &str) -> String {
+        let id = self.c_ident(name);
+        if self.in_gen_frame {
+            format!("ax_g->{id}")
+        } else {
+            id
+        }
+    }
+
+    /// A fresh temporary that must survive a `yield`: a frame field while
+    /// emitting a generator (returned as `ax_g->name`), otherwise an ordinary
+    /// function-scope C local (returned as its name). Used by the generator
+    /// `for` loops and `with`'s hidden resource slot.
+    fn persistent_temp(&mut self, ty: &Type) -> String {
+        let n = self.tmpn;
+        self.tmpn += 1;
+        let ident = format!("ax_gt{n}");
+        let decl = self.c_decl(ty, &ident);
+        if self.in_gen_frame {
+            self.gen_fields.push(decl);
+            format!("ax_g->{ident}")
+        } else {
+            self.decls.push(format!("{decl};"));
+            ident
         }
     }
 
     /// emit `e` so it initializes a slot of type `want` (v0.40.0): a plain
     /// `T` widens into `T | None` (tag set), a `None` literal into the same
     /// struct (tag clear). Everything else passes through untouched.
+    ///
+    /// The unreleased C4 residual adds a second widening: a concrete struct
+    /// implementing `trait T` boxes into a `T` handle (`ax_box_T_S(value)`)
+    /// wherever a `T` (or `T | None`) is expected. The checker proved the
+    /// impl exists; the box carries the pointer to the concrete type's
+    /// vtable. Everything else still passes through untouched.
     fn emit_coerced(&mut self, e: &Expr, want: &Type) -> Result<Type, String> {
+        // an array literal initialized into an annotated array type
+        // (unreleased, C4 residual): each element is coerced against the
+        // ANNOTATION's element type — which is how a heterogeneous
+        // `[Circle(...), Rect(...)]` becomes a `[Shape; 2]` (and how a list of
+        // plain values becomes `[int | None; N]`). This runs BEFORE `hint(e)`:
+        // a heterogeneous literal has no inferred element type at all, so the
+        // annotation is the only thing that can type it. When the inferred and
+        // annotated element types already agree this emits exactly the text
+        // the plain literal path did.
+        if let Type::Array { elem: welem, len: wlen } = want {
+            if let Expr::ArrayLit { elems, .. } = e {
+                if elems.len() == *wlen {
+                    let ct = self.c_type(want);
+                    self.out.push_str(&format!("({ct}){{.data = {{"));
+                    for (i, el) in elems.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        let t = self.emit_coerced(el, welem)?;
+                        if t != **welem {
+                            return Err("internal error: mixed element types in array literal".into());
+                        }
+                    }
+                    self.out.push_str("}}");
+                    return Ok(want.clone());
+                }
+            }
+        }
         let t = self.hint(e)?;
         if let Type::Opt(inner) = want {
             if t == **inner {
@@ -2009,6 +3621,35 @@ impl<'a> GenC<'a> {
                 self.out.push_str(&format!("(struct {name}){{ .value = {z}, .has = 0 }}"));
                 return Ok(want.clone());
             }
+            // `Trait | None` initialized from a concrete struct: box, then tag
+            if **inner != Type::None {
+                if let Some(boxf) = self.trait_box_fn(inner, &t) {
+                    let name = format!("ax_opt_{}", Self::type_token(inner));
+                    self.out.push_str(&format!("(struct {name}){{ .value = {boxf}("));
+                    self.emit_expr_inner(e)?;
+                    self.out.push_str("), .has = 1 }");
+                    return Ok(want.clone());
+                }
+            }
+        }
+        // concrete struct -> trait handle: heap-box the value with its vtable
+        if let Some(boxf) = self.trait_box_fn(want, &t) {
+            self.out.push_str(&boxf);
+            self.out.push('(');
+            self.emit_expr_inner(e)?;
+            self.out.push(')');
+            return Ok(want.clone());
+        }
+        // A raw function pointer coerces to a closure of the same signature
+        // (unreleased, C2): wrap it in a thunk that receives the pointer from
+        // the `env` slot and calls it.
+        if let (Type::Closure { .. }, Type::FnPtr { .. }) = (want, &t) {
+            let ct = self.c_type(want);
+            let thunk = self.ensure_raw_thunk(want)?;
+            self.out.push_str(&format!("(({ct}){{ (void (*)(void)){thunk}, (void*)(long long)("));
+            self.emit_expr_inner(e)?;
+            self.out.push_str(") })");
+            return Ok(want.clone());
         }
         self.emit_expr_inner(e)
     }
@@ -2024,14 +3665,18 @@ impl<'a> GenC<'a> {
     /// zero value of a type, for the `.value` slot of a `None` carrier
     fn zero_value(&mut self, t: &Type) -> String {
         match t {
+            // a trait value is a box handle: its zero is the null pointer
+            Type::Struct(n) if self.traits.contains_key(n) => "0".to_string(),
             Type::Struct(n) => format!("(struct {}){{0}}", self.c_ident(n)),
             Type::Array { .. } | Type::Tuple(_) => format!("({}){{0}}", self.c_type(t)),
+            Type::Closure { .. } => "(struct ax_closure){0, 0}".to_string(),
             _ => "0".to_string(),
         }
     }
 
 /// the element type of an array literal, mirroring the checker's join:
-/// `[1, None, 3]` is `[int | None; 3]` (v0.40.0)
+/// `[1, None, 3]` is `[int | None; 3]` (v0.40.0); a concrete struct and a
+/// trait it implements join at the trait (unreleased, C4 residual)
     fn array_elem_type(g: &mut GenC, elems: &[Expr]) -> Result<Type, String> {
         let first = g.hint(&elems[0])?;
         if elems.len() == 1 {
@@ -2045,7 +3690,10 @@ impl<'a> GenC<'a> {
                 saw_none = true;
             } else if let Some(prev) = &inner {
                 if *prev != t {
-                    return Err("internal error: mixed element types in array literal".into());
+                    match g.trait_join(prev, &t) {
+                        Some(w) => inner = Some(w),
+                        None => return Err("internal error: mixed element types in array literal".into()),
+                    }
                 }
             } else {
                 inner = Some(t);
@@ -2115,7 +3763,9 @@ fn block_returns_all(block: &Block) -> bool {
         // leaves the slot set; every frame hops to its nearest handler or
         // its unwind exit. Raise/Try manage their own control flow and a
         // Return hands the flag to the caller's check.
-        let skip = matches!(stmt, Stmt::Try { .. } | Stmt::Raise { .. } | Stmt::Return { .. });
+        // `Yield` handles its own pending check (the raise must propagate
+        // BEFORE the value is copied out and the step returns 1)
+        let skip = matches!(stmt, Stmt::Try { .. } | Stmt::Raise { .. } | Stmt::Return { .. } | Stmt::Yield { .. });
         if !skip {
             // Test for an unwind target BEFORE walking the statement. With no
             // target the check below can never emit anything, so walking first
@@ -2179,7 +3829,11 @@ fn block_returns_all(block: &Block) -> bool {
             Stmt::If { cond, .. } | Stmt::While { cond, .. } => self.expr_may_raise(cond),
             Stmt::For { iter, .. } => match iter {
                 ForIter::Range(args) => args.iter().any(|a| self.expr_may_raise(a)),
-                ForIter::Array(e) | ForIter::Dict(e) => self.expr_may_raise(e),
+                // a `for` over a GENERATOR steps its body inside this frame:
+                // the checker marked the site, so it may raise
+                ForIter::Array(e) | ForIter::Dict(e) => {
+                    self.gen_sites.contains(&(s as *const Stmt as usize)) || self.expr_may_raise(e)
+                }
             },
             // a `with` statement's own emitted lines (the resource evaluation,
             // the body statements, the release call) manage their own
@@ -2190,8 +3844,21 @@ fn block_returns_all(block: &Block) -> bool {
     }
 
     fn expr_may_raise(&self, e: &Expr) -> bool {
+        // A closure call can target any lambda in the program. When some lambda
+        // body can raise, conservatively mark every expression as potentially
+        // raising so every frame carries an unwind target and checks the slot.
+        if self.closure_may_raise {
+            return true;
+        }
         match e {
             Expr::Call { name, args, .. } => {
+                // `next(g)` steps a generator in this frame: may raise
+                if self.gen_sites.contains(&(e as *const Expr as usize)) {
+                    return true;
+                }
+                if crate::reflection::may_raise(name) {
+                    return true;
+                }
                 if self.fn_raises.contains(name) || matches!(self.locals.get(name), Some(Type::FnPtr { .. })) {
                     return true;
                 }
@@ -2204,7 +3871,13 @@ fn block_returns_all(block: &Block) -> bool {
             Expr::MethodCall { recv, args, .. } => {
                 let node = e as *const Expr as usize;
                 if let Some(mname) = self.call_map.get(&node) {
-                    if self.fn_raises.contains(mname) {
+                    // a dynamic trait dispatch may reach any impl of that
+                    // method; `compute_fn_raises` already marks the calling
+                    // function as a raiser when one of them raises, so treat
+                    // the call itself as potentially raising (a harmless
+                    // over-approximation: only functions with a real unwind
+                    // target emit a check)
+                    if mname.starts_with("@trait:") || self.fn_raises.contains(mname) {
                         return true;
                     }
                 }
@@ -2372,13 +4045,15 @@ fn block_returns_all(block: &Block) -> bool {
             // a narrowed Opt is captured as the value the branch SEES
             let (cap_ty, arg) = match (self.narrowed.get(name), &t) {
                 (Some(nt), Type::Opt(_)) if *nt == Type::None => (Type::None, "0LL".to_string()),
-                (Some(nt), Type::Opt(_)) => (nt.clone(), format!("{}.value", self.c_ident(name))),
-                _ => (t, self.c_ident(name)),
+                (Some(nt), Type::Opt(_)) => (nt.clone(), format!("{}.value", self.var_ref(name))),
+                _ => (t, self.var_ref(name)),
             };
             caps.push((name.clone(), cap_ty, arg));
         }
 
         // 3. emit the body in the helper's scope: captures + loop variable
+        // (the helper is a SEPARATE C function, so its locals are plain helper
+        // parameters even when the comprehension sits inside a generator)
         let mut helper_locals: Locals = HashMap::default();
         for (name, ty, _) in &caps {
             helper_locals.insert(name.clone(), ty.clone());
@@ -2386,6 +4061,7 @@ fn block_returns_all(block: &Block) -> bool {
         helper_locals.insert(var.to_string(), elem_ty.clone());
         let saved_locals = std::mem::replace(&mut self.locals, helper_locals);
         let saved_narrow = std::mem::take(&mut self.narrowed);
+        let saved_gen = std::mem::replace(&mut self.in_gen_frame, false);
         let built = (|| -> Result<(String, String, String, Type, bool, bool), String> {
             let key_text = match key {
                 Some(k) => {
@@ -2426,6 +4102,7 @@ fn block_returns_all(block: &Block) -> bool {
         })();
         self.locals = saved_locals;
         self.narrowed = saved_narrow;
+        self.in_gen_frame = saved_gen;
         let (key_text, val_text, cond_text, ret_ty, body_raise, cond_raise) = built?;
 
         // 4. the helper itself
@@ -2491,6 +4168,224 @@ fn block_returns_all(block: &Block) -> bool {
         Ok(ret_ty)
     }
 
+    /// Emit one `lambda` expression (unreleased, language-gaps C2) and build
+    /// its generated helper the first time the site is seen.
+    fn emit_lambda(&mut self, expr: &Expr) -> Result<Type, String> {
+        let Expr::Lambda { params, body, .. } = expr else {
+            return Err("internal error: emit_lambda on a non-lambda expression".into());
+        };
+        let site = expr as *const Expr as usize;
+        let info = self
+            .closure_info
+            .get(&site)
+            .cloned()
+            .ok_or_else(|| format!("internal error: lambda at line {} has no checker info", expr.pos().line))?;
+        let n = if let Some(&n) = self.lambda_sites.get(&site) {
+            n
+        } else {
+            let n = self.lambda_count;
+            self.lambda_count += 1;
+            self.lambda_sites.insert(site, n);
+            n
+        };
+
+        // Capture arguments are evaluated in the ENCLOSING scope. A narrowed
+        // nullable captures the payload the branch sees; a `ref` variable
+        // captures the object it currently names (by value).
+        let mut cap_args: Vec<String> = Vec::new();
+        if !info.raw {
+            for (name, _cap_ty) in &info.captures {
+                // `var_ref`: inside a generator a captured local lives in the
+                // frame (`ax_g->name`), so the capture argument must read there
+                let id = self.var_ref(name);
+                let text = match (self.narrowed.get(name).cloned(), self.locals.get(name).cloned()) {
+                    (Some(nt), Some(Type::Opt(_))) => {
+                        if nt == Type::None {
+                            "0LL".to_string()
+                        } else {
+                            format!("{id}.value")
+                        }
+                    }
+                    (_, Some(Type::Ref(_))) => format!("(*{id})"),
+                    _ => id,
+                };
+                cap_args.push(text);
+            }
+        }
+
+        if !self.lambda_helpers.contains_key(&n) {
+            // Emit the body in a clean helper-local scope. `emit_coerced_expr`
+            // splits its text off `self.out`, so the enclosing expression
+            // prefix is not disturbed.
+            let saved_locals = std::mem::take(&mut self.locals);
+            let saved_narrowed = std::mem::take(&mut self.narrowed);
+            let saved_ret = std::mem::replace(&mut self.cur_ret, info.ret.clone());
+            // the lambda helper is a SEPARATE C function: its parameters and
+            // captures are plain C locals even when the lambda sits inside a
+            // generator body (unreleased, C3 x C2)
+            let saved_gen = std::mem::replace(&mut self.in_gen_frame, false);
+            let mut helper_locals: Locals = HashMap::default();
+            for (p, ty) in params.iter().zip(info.params.iter()) {
+                helper_locals.insert(p.name.clone(), ty.clone());
+            }
+            for (name, ty) in &info.captures {
+                helper_locals.insert(name.clone(), ty.clone());
+            }
+            self.locals = helper_locals;
+            let built = self.emit_coerced_expr(body, &info.ret);
+            self.locals = saved_locals;
+            self.narrowed = saved_narrowed;
+            self.cur_ret = saved_ret;
+            self.in_gen_frame = saved_gen;
+            let (body_text, _) = built?;
+
+            if info.raw {
+                let mut pdecls: Vec<String> = params
+                    .iter()
+                    .zip(info.params.iter())
+                    .map(|(p, ty)| self.c_decl(ty, &self.c_ident(&p.name)))
+                    .collect();
+                if pdecls.is_empty() {
+                    pdecls.push("void".to_string());
+                }
+                let decl = self.c_decl(&info.ret, &format!("ax_lam_{n}({})", pdecls.join(", ")));
+                let ret_stmt = if info.ret == Type::Void {
+                    format!("    {body_text};\n    return;\n")
+                } else {
+                    format!("    return {body_text};\n")
+                };
+                let proto = format!("static {decl};");
+                let def = format!("static {decl} {{\n{ret_stmt}}}\n");
+                self.lambda_helpers.insert(n, (vec![proto], def));
+            } else {
+                self.used_closure = true;
+                let env_name = format!("ax_lam_env_{n}");
+                let mut defs = String::new();
+                if !info.captures.is_empty() {
+                    defs.push_str(&format!("struct {env_name} {{\n"));
+                    for (name, ty) in &info.captures {
+                        let id = self.c_ident(name);
+                        let d = self.c_decl(ty, &id);
+                        defs.push_str(&format!("    {d};\n"));
+                    }
+                    defs.push_str("};\n");
+                }
+                // The thunk's hidden env pointer and roll-call locals must not
+                // collide with user parameter/capture identifiers.
+                let mut used_names: Vec<String> = params.iter().map(|p| self.c_ident(&p.name)).collect();
+                used_names.extend(info.captures.iter().map(|(name, _)| self.c_ident(name)));
+                let mut env_v = format!("ax_lam_env_v_{n}");
+                while used_names.contains(&env_v) {
+                    env_v.push('_');
+                }
+                let mut env_p = format!("ax_lam_env_p_{n}");
+                while used_names.contains(&env_p) || env_p == env_v {
+                    env_p.push('_');
+                }
+                let mut thunk_params = vec![format!("void* {env_v}")];
+                for (p, ty) in params.iter().zip(info.params.iter()) {
+                    thunk_params.push(self.c_decl(ty, &self.c_ident(&p.name)));
+                }
+                let thunk_decl = self.c_decl(&info.ret, &format!("ax_lam_{n}({})", thunk_params.join(", ")));
+                let mut tb = String::new();
+                if !info.captures.is_empty() {
+                    tb.push_str(&format!("    struct {env_name}* {env_p} = (struct {env_name}*){env_v};\n"));
+                    for (name, ty) in &info.captures {
+                        let id = self.c_ident(name);
+                        let d = self.c_decl(ty, &id);
+                        tb.push_str(&format!("    {d} = {env_p}->{id};\n"));
+                    }
+                }
+                if info.ret == Type::Void {
+                    tb.push_str(&format!("    {body_text};\n    return;\n"));
+                } else {
+                    tb.push_str(&format!("    return {body_text};\n"));
+                }
+                let thunk_proto = format!("static {thunk_decl};");
+                defs.push_str(&format!("static {thunk_decl} {{\n{tb}}}\n"));
+
+                // The factory takes the captured VALUES and builds the env.
+                // Its parameter names are synthetic, so a capture can never
+                // collide with a local.
+                let mut fparams = Vec::new();
+                for (i, (_, ty)) in info.captures.iter().enumerate() {
+                    fparams.push(self.c_decl(ty, &format!("ax_lam_p_{n}_{i}")));
+                }
+                let fparam_text = if fparams.is_empty() { "void".to_string() } else { fparams.join(", ") };
+                let fdecl = format!("static struct ax_closure ax_make_lam_{n}({fparam_text})");
+                let fe = format!("ax_lam_e_{n}");
+                let fc = format!("ax_lam_c_{n}");
+                let mut fb = String::new();
+                if !info.captures.is_empty() {
+                    fb.push_str(&format!(
+                        "    struct {env_name}* {fe} = (struct {env_name}*)__builtin_malloc(sizeof(struct {env_name}));\n"
+                    ));
+                    for (i, (name, _)) in info.captures.iter().enumerate() {
+                        let id = self.c_ident(name);
+                        fb.push_str(&format!("    {fe}->{id} = ax_lam_p_{n}_{i};\n"));
+                    }
+                }
+                fb.push_str(&format!("    struct ax_closure {fc};\n"));
+                fb.push_str(&format!("    {fc}.fn = (void (*)(void))ax_lam_{n};\n"));
+                if info.captures.is_empty() {
+                    fb.push_str(&format!("    {fc}.env = 0;\n"));
+                } else {
+                    fb.push_str(&format!("    {fc}.env = (void*){fe};\n"));
+                }
+                fb.push_str(&format!("    return {fc};\n"));
+                let factory_proto = format!("{fdecl};");
+                defs.push_str(&format!("{fdecl} {{\n{fb}}}\n"));
+                self.lambda_helpers.insert(n, (vec![thunk_proto, factory_proto], defs));
+            }
+        }
+
+        if info.raw {
+            self.out.push_str(&format!("ax_lam_{n}"));
+        } else {
+            self.out.push_str(&format!("ax_make_lam_{n}("));
+            for (i, arg) in cap_args.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(arg);
+            }
+            self.out.push(')');
+        }
+        Ok(info.ty.clone())
+    }
+
+    /// One wrapper thunk per distinct closure signature, turning a raw C
+    /// function pointer into a closure whose `env` slot holds that pointer.
+    fn ensure_raw_thunk(&mut self, closure_ty: &Type) -> Result<String, String> {
+        let Type::Closure { ret, params } = closure_ty else {
+            return Err("internal error: raw-thunk wrapper for a non-closure type".into());
+        };
+        let key = Self::type_token(closure_ty);
+        let fname = format!("ax_raw_thunk_{key}");
+        if self.raw_thunks.contains_key(&key) {
+            return Ok(fname);
+        }
+        let ps: Vec<String> = params.iter().map(|p| self.c_type(p)).collect();
+        let args_ty = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
+        let rt = self.c_type(ret);
+        let mut pdecls = vec!["void* ax_raw_env".to_string()];
+        for (i, t) in params.iter().enumerate() {
+            pdecls.push(self.c_decl(t, &format!("ax_raw_p_{i}")));
+        }
+        let header = self.c_decl(ret, &format!("{fname}({})", pdecls.join(", ")));
+        let call_args: Vec<String> = (0..params.len()).map(|i| format!("ax_raw_p_{i}")).collect();
+        let call = format!("(({rt} (*)({args_ty}))ax_raw_env)({})", call_args.join(", "));
+        let body = if **ret == Type::Void {
+            format!("    {call};\n    return;\n")
+        } else {
+            format!("    return {call};\n")
+        };
+        let proto = format!("static {header};");
+        let def = format!("static {header} {{\n{body}}}\n");
+        self.raw_thunks.insert(key, (proto, def));
+        Ok(fname)
+    }
+
     fn emit_stmt_inner(&mut self, stmt: &Stmt, indent: usize) -> Result<(), String> {
         match stmt {
             Stmt::Let { name, ty, expr, .. } => {
@@ -2510,7 +4405,7 @@ fn block_returns_all(block: &Block) -> bool {
                     };
                     let (text, _) = self.emit_ref_text(target)?;
                     self.declare(name, &rt);
-                    self.line(indent, &format!("{} = {text};", self.c_ident(name)));
+                    self.line(indent, &format!("{} = {text};", self.var_ref(name)));
                     return Ok(());
                 }
                 // the binding type comes from a prior binding, else the
@@ -2523,8 +4418,8 @@ fn block_returns_all(block: &Block) -> bool {
                 // for a reference variable — the object it names (`p = e`
                 // writes THROUGH `p`; re-binding it needs `ref` on the right).
                 let (bind_ty, slot) = match self.locals.get(name).cloned() {
-                    Some(Type::Ref(inner)) => (*inner, format!("(*{})", self.c_ident(name))),
-                    Some(t) => (t, self.c_ident(name)),
+                    Some(Type::Ref(inner)) => (*inner, format!("(*{})", self.var_ref(name))),
+                    Some(t) => (t, self.var_ref(name)),
                     None => match ty.clone() {
                         // the checker rejects `r: ref T = <value>`: a pointer
                         // cannot start life by storing a value through itself
@@ -2534,10 +4429,10 @@ fn block_returns_all(block: &Block) -> bool {
                                 expr.pos().line
                             ));
                         }
-                        Some(t) => (t, self.c_ident(name)),
+                        Some(t) => (t, self.var_ref(name)),
                         None => {
                             let t = self.hint(expr)?;
-                            (t, self.c_ident(name))
+                            (t, self.var_ref(name))
                         }
                     },
                 };
@@ -2595,7 +4490,7 @@ fn block_returns_all(block: &Block) -> bool {
                 for (i, name) in names.iter().enumerate() {
                     let et = elems[i].clone();
                     self.declare(name, &et);
-                    self.line(indent, &format!("{} = {tmp}._{i};", self.c_ident(name)));
+                    self.line(indent, &format!("{} = {tmp}._{i};", self.var_ref(name)));
                     self.narrowed.remove(name);
                 }
             }
@@ -2735,6 +4630,19 @@ fn block_returns_all(block: &Block) -> bool {
                 self.line(indent, "continue;");
             }
             Stmt::Return { expr, .. } => {
+                // a generator's `return` (the checker allows only a bare one)
+                // ENDS the iteration: release any active `with` resources and
+                // answer "done" on the next step. The state is set to -1 so a
+                // later step never re-enters the frame.
+                if self.in_gen_frame {
+                    let pos = crate::typecheck::stmt_pos(stmt);
+                    if !self.withs.is_empty() {
+                        self.emit_with_cleanups(indent, 0, &pos)?;
+                    }
+                    self.line(indent, "ax_g->ax_h.ax_state = -1;");
+                    self.line(indent, "return 0;");
+                    return Ok(());
+                }
                 if self.withs.is_empty() {
                     // unchanged fast path (byte-identical C for programs
                     // without `with`, which the self-host fixed point needs)
@@ -2770,6 +4678,51 @@ fn block_returns_all(block: &Block) -> bool {
                         }
                     }
                 }
+            }
+            Stmt::Yield { expr, .. } => {
+                // `yield <expr>` (unreleased, language-gaps C3): the value is
+                // coerced into the generator's element type, copied through
+                // `ax_out`, the NEXT resume point is saved and the step function
+                // returns 1. On the next call the `switch` at the top of the
+                // step function jumps straight to the label after the yield.
+                let Type::Generator(elem) = self.cur_ret.clone() else {
+                    return Err(format!(
+                        "internal error: `yield` outside a generator at codegen (line {})",
+                        crate::typecheck::stmt_pos(stmt).line
+                    ));
+                };
+                let (val, _) = self.emit_coerced_expr(expr, &elem)?;
+                // a step-local (decls) holds the value long enough to copy it;
+                // it never spans a yield itself
+                let t = self.fresh_tmp();
+                let decl = self.c_decl(&elem, &t);
+                self.decls.push(format!("{decl};"));
+                self.line(indent, &format!("{t} = {val};"));
+                // if the yielded expression itself raised, the error must
+                // propagate from the CALLER'S frame: jumping to the handler /
+                // unwind exit here returns 0 without yielding a value, so the
+                // pending check after the consumer's step sees it. Releases any
+                // `with` entered in the same unwind region first, like every
+                // other raising statement.
+                if self.expr_may_raise(expr) {
+                    if let Some(target) = self.catch_labels.last().cloned().or_else(|| self.exit_label.clone()) {
+                        let mark = self.target_with_mark();
+                        if mark < self.withs.len() {
+                            self.line(indent, "if (ax_err_pending) {");
+                            self.emit_with_cleanups(indent + 1, mark, &crate::typecheck::stmt_pos(stmt))?;
+                            self.line(indent + 1, &format!("goto {target};"));
+                            self.line(indent, "}");
+                        } else {
+                            self.line(indent, &format!("if (ax_err_pending) {{ goto {target}; }}"));
+                        }
+                    }
+                }
+                self.line(indent, &format!("__builtin_memcpy(ax_out, &{t}, sizeof({t}));"));
+                let k = self.gen_resumes + 1;
+                self.gen_resumes = k;
+                self.line(indent, &format!("ax_g->ax_h.ax_state = {k};"));
+                self.line(indent, "return 1;");
+                self.line(indent, &format!("ax_resume_{k}:;"));
             }
             Stmt::Raise { expr, .. } => {
                 self.used_err = true;
@@ -2811,7 +4764,7 @@ fn block_returns_all(block: &Block) -> bool {
                 match err_name {
                     Some(name) => {
                         self.declare(name, &Type::Str);
-                        self.line(indent, &format!("{} = ax_err_msg; ax_err_pending = 0;", self.c_ident(name)));
+                        self.line(indent, &format!("{} = ax_err_msg; ax_err_pending = 0;", self.var_ref(name)));
                     }
                     None => {
                         self.line(indent, "ax_err_msg = 0; ax_err_pending = 0;");
@@ -2836,12 +4789,19 @@ fn block_returns_all(block: &Block) -> bool {
                 // the resource is captured in a HIDDEN slot the release reads:
                 // the body may re-assign the user's binding, and the release
                 // must still close what was acquired on entry
-                let slot = self.fresh_tmp();
-                let sdecl = self.c_decl(&rty, &slot);
-                self.decls.push(format!("{sdecl};"));
+                // (inside a generator the slot must survive a `yield` in the
+                // body, so it is a frame field rather than a C local)
+                let slot = if self.in_gen_frame {
+                    self.persistent_temp(&rty)
+                } else {
+                    let s = self.fresh_tmp();
+                    let sdecl = self.c_decl(&rty, &s);
+                    self.decls.push(format!("{sdecl};"));
+                    s
+                };
                 self.line(indent, &format!("{slot} = {val};"));
                 self.declare(name, &rty);
-                self.line(indent, &format!("{} = {slot};", self.c_ident(name)));
+                self.line(indent, &format!("{} = {slot};", self.var_ref(name)));
                 // if the resource expression itself raised, the resource was
                 // never acquired: propagate without running the body or a
                 // release (the release call would read an uninitialised slot),
@@ -2921,7 +4881,7 @@ fn block_returns_all(block: &Block) -> bool {
                     for (i, b) in arm.bindings.iter().enumerate() {
                         let ft = fields[i].clone();
                         self.declare(b, &ft);
-                        self.line(indent + 1, &format!("{} = {tmp}->ax_u.v{vi}.f{i};", self.c_ident(b)));
+                        self.line(indent + 1, &format!("{} = {tmp}->ax_u.v{vi}.f{i};", self.var_ref(b)));
                     }
                     self.emit_block(&arm.body, indent + 1)?;
                 }
@@ -2937,6 +4897,12 @@ fn block_returns_all(block: &Block) -> bool {
     /// as the LLVM backend), and array elements are copied into it per
     /// iteration.
     fn emit_for(&mut self, var: &str, iter: &ForIter, body: &Block, indent: usize) -> Result<(), String> {
+        // inside a GENERATOR every loop counter must live in the heap frame so
+        // a `yield` in the body can suspend and resume the loop (unreleased,
+        // language-gaps C3). The ordinary path below is left byte-identical.
+        if self.in_gen_frame {
+            return self.emit_for_gen(var, iter, body, indent);
+        }
         match iter {
             ForIter::Range(args) => {
                 // range(n) -> 0..n, range(a, b) -> a..b, range(a, b, step)
@@ -2976,6 +4942,12 @@ fn block_returns_all(block: &Block) -> bool {
             }
             ForIter::Array(e) | ForIter::Dict(e) => {
                 let ty = self.hint(e)?;
+                // `for x in g` (unreleased, language-gaps C3): pull one value
+                // per step from the generator handle; the source is evaluated
+                // once at loop entry, like every other `for` source.
+                if let Type::Generator(elem) = &ty {
+                    return self.emit_for_generator(var, &(**elem).clone(), e, body, indent);
+                }
                 if let Type::Set(elem) = &ty {
                     // `for x in s` walks the ELEMENT array in insertion order
                     // (unreleased, E7)
@@ -3071,6 +5043,161 @@ fn block_returns_all(block: &Block) -> bool {
         Ok(())
     }
 
+    /// `for x in <generator>:` (unreleased, language-gaps C3). Works in an
+    /// ordinary function and inside a generator alike: the handle and the
+    /// current element are persistent temporaries (frame fields when emitting
+    /// a step function), and the loop is a plain `while (ax_gen_step(...))`.
+    /// The source expression is evaluated ONCE, before the first step.
+    /// A step that raises returns 0 and leaves `ax_err_pending` set; the
+    /// statement-level propagation check (the checker marked this For node in
+    /// `gen_sites`) jumps to the handler / unwind exit after the loop ends.
+    fn emit_for_generator(
+        &mut self,
+        var: &str,
+        elem: &Type,
+        e: &Expr,
+        body: &Block,
+        indent: usize,
+    ) -> Result<(), String> {
+        self.used_gen = true;
+        let h = self.persistent_temp(&Type::Generator(Box::new(elem.clone())));
+        let v = self.persistent_temp(elem);
+        let (val, _) = self.emit_expr(e)?;
+        self.line(indent, "{");
+        self.line(indent + 1, &format!("{h} = {val};"));
+        self.declare(var, elem);
+        let vi = self.var_ref(var);
+        self.line(indent + 1, &format!("while (ax_gen_step({h}, &{v})) {{"));
+        self.line(indent + 2, &format!("{vi} = {v};"));
+        self.emit_block(body, indent + 2)?;
+        self.line(indent + 1, "}");
+        self.line(indent, "}");
+        Ok(())
+    }
+
+    /// The `for` loop inside a GENERATOR function (unreleased, language-gaps
+    /// C3): identical semantics to [`Self::emit_for`], but the loop counters are
+    /// frame fields (`ax_g->ax_gtN`) because a `yield` in the body returns from
+    /// the C step function and the next step `goto`s back into the loop — a C
+    /// block local would be gone. Non-lvalue sources are materialized into a
+    /// frame field as well (evaluated exactly once).
+    fn emit_for_gen(&mut self, var: &str, iter: &ForIter, body: &Block, indent: usize) -> Result<(), String> {
+        match iter {
+            ForIter::Range(args) => {
+                let (s_text, e_text, st_text) = match args.len() {
+                    1 => {
+                        let (e, _) = self.emit_expr(&args[0])?;
+                        ("0LL".to_string(), e, "1LL".to_string())
+                    }
+                    2 => {
+                        let (s, _) = self.emit_expr(&args[0])?;
+                        let (e, _) = self.emit_expr(&args[1])?;
+                        (s, e, "1LL".to_string())
+                    }
+                    _ => {
+                        let (s, _) = self.emit_expr(&args[0])?;
+                        let (e, _) = self.emit_expr(&args[1])?;
+                        let (st, _) = self.emit_expr(&args[2])?;
+                        (s, e, st)
+                    }
+                };
+                self.declare(var, &Type::Int);
+                let tv = self.persistent_temp(&Type::Int);
+                let te = self.persistent_temp(&Type::Int);
+                let ts = self.persistent_temp(&Type::Int);
+                let vi = self.var_ref(var);
+                self.line(indent, "{");
+                self.line(indent + 1, &format!("{tv} = {s_text};"));
+                self.line(indent + 1, &format!("{te} = {e_text};"));
+                self.line(indent + 1, &format!("{ts} = {st_text};"));
+                self.line(
+                    indent + 1,
+                    &format!("for ({vi} = {tv}; ({ts} > 0) ? ({vi} < {te}) : ({vi} > {te}); {vi} = {vi} + {ts}) {{"),
+                );
+                self.emit_block(body, indent + 2)?;
+                self.line(indent + 1, "}");
+                self.line(indent, "}");
+            }
+            ForIter::Array(e) | ForIter::Dict(e) => {
+                let ty = self.hint(e)?;
+                if let Type::Generator(elem) = &ty {
+                    return self.emit_for_generator(var, &(**elem).clone(), e, body, indent);
+                }
+                if let Type::Set(elem) = &ty {
+                    let tmp = self.persistent_temp(&ty);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{tmp} = {val};"));
+                    self.declare(var, &(**elem).clone());
+                    let idx = self.persistent_temp(&Type::Int);
+                    let vi = self.var_ref(var);
+                    self.line(indent, "{");
+                    self.line(indent + 1, &format!("for ({idx} = 0; {idx} < {tmp}->len; {idx}++) {{"));
+                    self.line(indent + 2, &format!("{vi} = {tmp}->items[{idx}];"));
+                    self.emit_block(body, indent + 2)?;
+                    self.line(indent + 1, "}");
+                    self.line(indent, "}");
+                    return Ok(());
+                }
+                if let Type::Dict(_) = &ty {
+                    let tmp = self.persistent_temp(&ty);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{tmp} = {val};"));
+                    self.declare(var, &Type::Str);
+                    let idx = self.persistent_temp(&Type::Int);
+                    let vi = self.var_ref(var);
+                    self.line(indent, "{");
+                    self.line(indent + 1, &format!("for ({idx} = 0; {idx} < {tmp}->len; {idx}++) {{"));
+                    self.line(indent + 2, &format!("{vi} = {tmp}->keys[{idx}];"));
+                    self.emit_block(body, indent + 2)?;
+                    self.line(indent + 1, "}");
+                    self.line(indent, "}");
+                    return Ok(());
+                }
+                if ty == Type::Str {
+                    self.used_str_seq = true;
+                    let tmp = self.persistent_temp(&Type::Str);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{tmp} = {val};"));
+                    self.declare(var, &Type::Str);
+                    let len = self.persistent_temp(&Type::Int);
+                    let idx = self.persistent_temp(&Type::Int);
+                    let vi = self.var_ref(var);
+                    self.line(indent, "{");
+                    self.line(indent + 1, &format!("{len} = (long long)__builtin_strlen({tmp});"));
+                    self.line(indent + 1, &format!("for ({idx} = 0; {idx} < {len}; {idx}++) {{"));
+                    self.line(indent + 2, &format!("{vi} = ax_str_at({tmp}, {idx});"));
+                    self.emit_block(body, indent + 2)?;
+                    self.line(indent + 1, "}");
+                    self.line(indent, "}");
+                    return Ok(());
+                }
+                let (elem, len) = match &ty {
+                    Type::Array { elem, len } => ((**elem).clone(), *len),
+                    other => return Err(format!("internal error: iterating {other} at codegen")),
+                };
+                let base = if e.is_lvalue() {
+                    let (text, _) = self.emit_lvalue_text(e)?;
+                    text
+                } else {
+                    let tmp = self.persistent_temp(&ty);
+                    let (val, _) = self.emit_expr(e)?;
+                    self.line(indent, &format!("{tmp} = {val};"));
+                    tmp
+                };
+                self.declare(var, &elem);
+                let idx = self.persistent_temp(&Type::Int);
+                let vi = self.var_ref(var);
+                self.line(indent, "{");
+                self.line(indent + 1, &format!("for ({idx} = 0; {idx} < {len}LL; {idx}++) {{"));
+                self.line(indent + 2, &format!("{vi} = {base}.data[{idx}];"));
+                self.emit_block(body, indent + 2)?;
+                self.line(indent + 1, "}");
+                self.line(indent, "}");
+            }
+        }
+        Ok(())
+    }
+
     // ---- expression emission (writes C text into self.out, returns the type) ----
 
     /// capturing form of [`Self::emit_lvalue`]: returns the rendered text
@@ -3092,7 +5219,7 @@ fn block_returns_all(block: &Block) -> bool {
             if matches!(self.locals.get(name), Some(Type::Opt(_))) {
                 if let Some(nt) = self.narrowed.get(name).cloned() {
                     if nt != Type::None {
-                        self.out.push_str(&format!("{}.value", self.c_ident(name)));
+                        self.out.push_str(&format!("{}.value", self.var_ref(name)));
                         return Ok(nt);
                     }
                 }
@@ -3112,7 +5239,7 @@ fn block_returns_all(block: &Block) -> bool {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| format!("internal error: unknown variable '{name}' at codegen"))?;
-                let n = self.c_ident(name);
+                let n = self.var_ref(name);
                 // a reference variable's OBJECT is the lvalue (unreleased,
                 // A1): `p.x = 1` and `p = 1` both write the object `p` names,
                 // so the path starts at `(*p)`. The pointer itself is never
@@ -3284,7 +5411,7 @@ fn block_returns_all(block: &Block) -> bool {
                 // A1): every value position sees `(*p)` typed `T`, so no
                 // other arm needs to know a reference exists
                 Some(Type::Ref(inner)) => {
-                    let n = self.c_ident(name);
+                    let n = self.var_ref(name);
                     self.out.push_str(&format!("(*{n})"));
                     Ok((*inner).clone())
                 }
@@ -3298,13 +5425,13 @@ fn block_returns_all(block: &Block) -> bool {
                                 self.out.push_str("0LL");
                                 Ok(Type::None)
                             } else {
-                                let n = self.c_ident(name);
+                                let n = self.var_ref(name);
                                 self.out.push_str(&format!("{n}.value"));
                                 Ok(nt)
                             }
                         }
                         _ => {
-                            let n = self.c_ident(name);
+                            let n = self.var_ref(name);
                             self.out.push_str(&n);
                             Ok(t)
                         }
@@ -3532,6 +5659,7 @@ fn block_returns_all(block: &Block) -> bool {
             Expr::Comp { dict, key, expr, var, iter, cond, .. } => {
                 self.build_comp(*dict, key.as_deref(), expr, var, iter, cond.as_deref())
             }
+            Expr::Lambda { .. } => self.emit_lambda(expr),
             Expr::StructLit { name, fields, .. } => {
                 let iter = fields.iter().map(|(n, e)| (n, e));
                 self.emit_struct_construction(name, iter)
@@ -3600,7 +5728,7 @@ fn block_returns_all(block: &Block) -> bool {
     fn emit_ref_text(&mut self, target: &Expr) -> Result<(String, Type), String> {
         if let Expr::Var { name, .. } = target {
             if let Some(Type::Ref(inner)) = self.locals.get(name).cloned() {
-                return Ok((self.c_ident(name), Type::Ref(inner)));
+                return Ok((self.var_ref(name), Type::Ref(inner)));
             }
         }
         let (text, t) = self.emit_lvalue_text(target)?;
@@ -3643,12 +5771,258 @@ fn block_returns_all(block: &Block) -> bool {
         Ok(Type::Struct(name.to_string()))
     }
 
+    /// `next(g)` (unreleased, language-gaps C3): one helper per element type
+    /// (keyed by its type token, emitted in BTreeMap order):
+    ///
+    /// ```c
+    /// static struct ax_opt_T ax_gen_next_T(ax_gen* g) {
+    ///     struct ax_opt_T r; T v;
+    ///     memset(&r, 0, sizeof(r)); memset(&v, 0, sizeof(v));
+    ///     if (ax_gen_step(g, &v)) { r.has = 1; r.value = v; }
+    ///     return r;
+    /// }
+    /// ```
+    ///
+    /// so `next(g)` is a plain C expression of type `T | None`.
+    fn emit_gen_next(&mut self, elem: &Type, arg: &Expr) -> Result<Type, String> {
+        self.used_gen = true;
+        let opt = Type::Opt(Box::new(elem.clone()));
+        let opt_c = self.c_type(&opt);
+        let tok = Self::type_token(elem);
+        let helper = format!("ax_gen_next_{tok}");
+        if !self.gen_next_helpers.contains_key(&tok) {
+            let decl_v = self.c_decl(elem, "ax_v");
+            let text = format!(
+                "static {opt_c} {helper}(ax_gen* ax_g) {{\n    {opt_c} ax_r;\n    {decl_v};\n    __builtin_memset(&ax_r, 0, sizeof(ax_r));\n    __builtin_memset(&ax_v, 0, sizeof(ax_v));\n    if (ax_gen_step(ax_g, &ax_v)) {{ ax_r.has = 1; ax_r.value = ax_v; }}\n    return ax_r;\n}}\n"
+            );
+            self.gen_next_helpers.insert(tok.clone(), text);
+        }
+        self.out.push_str(&format!("{helper}("));
+        self.emit_expr_inner(arg)?;
+        self.out.push(')');
+        Ok(opt)
+    }
+
+    /// Runtime reflection (unreleased, language-gaps A4) builtins. Returns
+    /// `Ok(None)` when `name` is not a reflection builtin, so the ordinary
+    /// call machinery keeps handling every other call unchanged.
+    fn emit_reflect_call(&mut self, name: &str, args: &[Arg]) -> Result<Option<Type>, String> {
+        if !crate::reflection::is_builtin(name) {
+            return Ok(None);
+        }
+        // `type_of(value)`: the operand is evaluated for its effects and the
+        // answer is the static descriptor's address — a real runtime handle
+        // the program can store, pass around, compare and query later.
+        // `(void)(expr)` is valid C for every value type, aggregates and
+        // function designators included.
+        if name == "type_of" {
+            let t = self.hint(&args[0].value)?;
+            let id = self.reflect_register(&t)?;
+            self.used_reflect = true;
+            self.out.push_str("((void)(");
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push_str(&format!("), &ax_ti_{id})"));
+            return Ok(Some(Type::TypeInfo));
+        }
+        // `reflect(value)`: box a copy of the value together with its
+        // descriptor. A per-type helper takes the value BY VALUE, so a
+        // struct/array literal or call result needs no address at the call.
+        if name == "reflect" {
+            let t = self.hint(&args[0].value)?;
+            let id = self.reflect_register(&t)?;
+            self.used_reflect = true;
+            self.reflect_boxed.insert(id);
+            self.out.push_str(&format!("ax_reflect_make_{id}("));
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push(')');
+            return Ok(Some(Type::ReflectValue));
+        }
+        // value-level struct field access: the struct is read by a by-value
+        // shim, so any struct expression works (temporary, narrowed nullable
+        // read, call result); the field NAME is runtime data.
+        if matches!(name, "has_field" | "get_field_int" | "get_field_float" | "get_field_bool" | "get_field_str") {
+            let t = self.hint(&args[0].value)?;
+            let Type::Struct(sname) = &t else {
+                return Err(format!("internal error: {name} on {t} at codegen"));
+            };
+            if self.enums.contains_key(sname) {
+                return Err(format!("internal error: {name} on enum {sname} at codegen"));
+            }
+            let id = self.reflect_register(&t)?;
+            self.used_reflect = true;
+            if name == "has_field" {
+                // evaluates the value for its effects, then asks the metadata
+                // table whether the struct has that field
+                self.out.push_str("((void)(");
+                self.emit_expr_inner(&args[0].value)?;
+                self.out.push_str(&format!("), (ax_ti_field_index(&ax_ti_{id}, "));
+                self.emit_expr_inner(&args[1].value)?;
+                self.out.push_str(") >= 0))");
+                return Ok(Some(Type::Bool));
+            }
+            self.reflect_getters.insert(id);
+            let helper = match name {
+                "get_field_int" => format!("ax_reflect_get_int_{id}"),
+                "get_field_float" => format!("ax_reflect_get_float_{id}"),
+                "get_field_bool" => format!("ax_reflect_get_bool_{id}"),
+                _ => format!("ax_reflect_get_str_{id}"),
+            };
+            self.out.push_str(&helper);
+            self.out.push('(');
+            self.emit_expr_inner(&args[0].value)?;
+            self.out.push_str(", ");
+            self.emit_expr_inner(&args[1].value)?;
+            self.out.push(')');
+            let ret = match name {
+                "get_field_int" => Type::Int,
+                "get_field_float" => Type::Float,
+                "get_field_bool" => Type::Bool,
+                _ => Type::Str,
+            };
+            return Ok(Some(ret));
+        }
+        // set_field_*: the checker proved the first argument is a struct
+        // lvalue, so `&(lvalue)` is a genuine address of the caller's slot.
+        if matches!(name, "set_field_int" | "set_field_float" | "set_field_bool" | "set_field_str") {
+            let t = self.hint(&args[0].value)?;
+            let Type::Struct(sname) = &t else {
+                return Err(format!("internal error: {name} on {t} at codegen"));
+            };
+            if self.enums.contains_key(sname) {
+                return Err(format!("internal error: {name} on enum {sname} at codegen"));
+            }
+            let id = self.reflect_register(&t)?;
+            self.used_reflect = true;
+            let helper = match name {
+                "set_field_int" => "ax_ti_set_int",
+                "set_field_float" => "ax_ti_set_float",
+                "set_field_bool" => "ax_ti_set_bool",
+                _ => "ax_ti_set_str",
+            };
+            self.out.push_str(&format!("{helper}(&ax_ti_{id}, (void*)&("));
+            self.emit_lvalue(&args[0].value)?;
+            self.out.push_str("), ");
+            self.emit_expr_inner(&args[1].value)?;
+            self.out.push_str(", ");
+            self.emit_expr_inner(&args[2].value)?;
+            self.out.push(')');
+            return Ok(Some(Type::Void));
+        }
+        // metadata queries on a TypeInfo: the arguments are a descriptor
+        // pointer plus int/string indexes, so they emit straight through.
+        let query = match name {
+            "type_name" => Some("ax_ti_name"),
+            "type_kind" => Some("ax_ti_kind"),
+            "type_size" => Some("ax_ti_size"),
+            "field_count" => Some("ax_ti_field_count"),
+            "field_name" => Some("ax_ti_field_name"),
+            "field_kind" => Some("ax_ti_field_kind"),
+            "field_type" => Some("ax_ti_field_type"),
+            "field_index" => Some("ax_ti_field_index"),
+            "variant_count" => Some("ax_ti_variant_count"),
+            "variant_name" => Some("ax_ti_variant_name"),
+            "variant_arity" => Some("ax_ti_variant_arity"),
+            "variant_field_name" => Some("ax_ti_variant_field_name"),
+            "variant_field_kind" => Some("ax_ti_variant_field_kind"),
+            "variant_field_type" => Some("ax_ti_variant_field_type"),
+            "variant_index" => Some("ax_ti_variant_index"),
+            "elem_type" => Some("ax_ti_elem_type"),
+            "array_len" => Some("ax_ti_array_len"),
+            "tuple_len" => Some("ax_ti_tuple_len"),
+            "tuple_type" => Some("ax_ti_tuple_type"),
+            "fn_param_count" => Some("ax_ti_fn_param_count"),
+            "fn_param_type" => Some("ax_ti_fn_param_type"),
+            "fn_ret_type" => Some("ax_ti_fn_ret_type"),
+            _ => None,
+        };
+        if let Some(helper) = query {
+            self.used_reflect = true;
+            self.out.push_str(helper);
+            self.out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.emit_expr_inner(&a.value)?;
+            }
+            self.out.push(')');
+            let ret = match name {
+                "type_name" | "type_kind" | "field_name" | "field_kind" | "variant_name"
+                | "variant_field_name" | "variant_field_kind" => Type::Str,
+                "field_type" | "variant_field_type" | "elem_type" | "tuple_type" | "fn_param_type"
+                | "fn_ret_type" => Type::TypeInfo,
+                _ => Type::Int,
+            };
+            return Ok(Some(ret));
+        }
+        // boxed ReflectValue accessors: handles and scalars, emitted straight
+        // through to the matching helper.
+        let rv = match name {
+            "reflect_type" => Some("ax_reflect_type"),
+            "reflect_kind" => Some("ax_reflect_kind"),
+            "reflect_int" => Some("ax_reflect_int"),
+            "reflect_float" => Some("ax_reflect_float"),
+            "reflect_bool" => Some("ax_reflect_bool"),
+            "reflect_str" => Some("ax_reflect_str"),
+            "reflect_len" => Some("ax_reflect_len"),
+            "reflect_field" => Some("ax_reflect_field"),
+            "reflect_elem" => Some("ax_reflect_elem"),
+            "reflect_variant_index" => Some("ax_reflect_variant_index"),
+            "reflect_variant_name" => Some("ax_reflect_variant_name"),
+            "reflect_variant_field" => Some("ax_reflect_variant_field"),
+            "reflect_has_field" => Some("ax_reflect_has_field"),
+            "reflect_is_none" => Some("ax_reflect_is_none"),
+            "reflect_unwrap" => Some("ax_reflect_unwrap"),
+            "reflect_set_field" => Some("ax_reflect_set_field"),
+            _ => None,
+        };
+        if let Some(helper) = rv {
+            self.used_reflect = true;
+            self.out.push_str(helper);
+            self.out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.emit_expr_inner(&a.value)?;
+            }
+            self.out.push(')');
+            let ret = match name {
+                "reflect_type" => Type::TypeInfo,
+                "reflect_kind" | "reflect_str" | "reflect_variant_name" => Type::Str,
+                "reflect_float" => Type::Float,
+                "reflect_int" | "reflect_len" | "reflect_variant_index" => Type::Int,
+                "reflect_bool" | "reflect_is_none" | "reflect_has_field" => Type::Bool,
+                "reflect_set_field" => Type::Void,
+                _ => Type::ReflectValue,
+            };
+            return Ok(Some(ret));
+        }
+        Err(format!("internal error: unhandled reflection builtin '{name}' at codegen"))
+    }
+
     fn emit_call(&mut self, name: &str, args: &[Arg], pos: &Pos, expr: &Expr) -> Result<Type, String> {
         // generic calls are routed to their monomorphized instance
         let node = expr as *const Expr as usize;
         let routed = self.call_map.get(&node).map(|s| s.as_str());
         let name: &str = routed.unwrap_or(name);
         let _ = pos;
+
+        // `next(g)` (unreleased, language-gaps C3): step a generator once.
+        // Contextual by ARGUMENT TYPE, mirroring the checker: a generator
+        // argument selects the builtin (`T | None`); anything else is an
+        // ordinary call, so a user-defined `next` keeps working.
+        if name == "next" && args.len() == 1 {
+            if let Type::Generator(elem) = self.hint(&args[0].value)? {
+                return self.emit_gen_next(&elem, &args[0].value);
+            }
+        }
+
+        // runtime reflection (unreleased, language-gaps A4): the names are
+        // reserved builtins, routed before every other call form.
+        if let Some(t) = self.emit_reflect_call(name, args)? {
+            return Ok(t);
+        }
 
         // assert / exit / command-line arguments (v0.42.0)
         if name == "assert" {
@@ -4255,11 +6629,28 @@ fn block_returns_all(block: &Block) -> bool {
                 let cast_args = if ps.is_empty() { "void".to_string() } else { ps.join(", ") };
                 let rt = self.c_type(&ret);
                 // `((T)callee)(args...)`: the cast parentheses are the whole trick
-                self.out.push_str(&format!("(({rt} (*)({cast_args})){})(", self.c_ident(name)));
+                self.out.push_str(&format!("(({rt} (*)({cast_args})){})(", self.var_ref(name)));
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
+                    self.emit_expr_inner(&a.value)?;
+                }
+                self.out.push(')');
+                return Ok(*ret);
+            }
+            // indirect call through a closure value (unreleased, C2): the
+            // value is `{code, env}`; call the code with the environment as
+            // its hidden first argument.
+            if let Some(Type::Closure { ret, params }) = self.locals.get(name).cloned() {
+                let ps: Vec<String> = params.iter().map(|p| self.c_type(p)).collect();
+                let cast_args = if ps.is_empty() { "void*".to_string() } else { format!("void*, {}", ps.join(", ")) };
+                let rt = self.c_type(&ret);
+                // `var_ref`: a closure stored in a generator frame is `ax_g->f`
+                let id = self.var_ref(name);
+                self.out.push_str(&format!("(({rt} (*)({cast_args})){id}.fn)({id}.env"));
+                for a in args.iter() {
+                    self.out.push_str(", ");
                     self.emit_expr_inner(&a.value)?;
                 }
                 self.out.push(')');
@@ -4381,6 +6772,42 @@ fn block_returns_all(block: &Block) -> bool {
             Some(n) => n.clone(),
             None => return Err(format!("internal error: method call '{name}' has no resolved target at codegen")),
         };
+        // `s.m(args)` on a TRAIT-typed receiver (unreleased, C4 residual): the
+        // checker recorded `@trait:<Trait>:<method>`, and the call goes through
+        // the per-method dispatch helper `ax_call_<Trait>_<method>` which loads
+        // the vtable slot from the box handle. Arguments are coerced exactly
+        // like a direct call (a concrete value handed to a trait-typed
+        // parameter is boxed on the way in).
+        if let Some(rest) = mname.strip_prefix("@trait:") {
+            let (tname, method) = rest
+                .split_once(':')
+                .ok_or_else(|| format!("internal error: malformed trait dispatch marker '{mname}'"))?;
+            let methods = self
+                .traits
+                .get(tname)
+                .cloned()
+                .ok_or_else(|| format!("internal error: dispatch on unknown trait '{tname}'"))?;
+            let (_, params, ret) = methods
+                .iter()
+                .find(|(n, _, _)| n == method)
+                .cloned()
+                .ok_or_else(|| format!("internal error: trait '{tname}' has no method '{method}' at codegen"))?;
+            self.out.push_str(&format!("ax_call_{}_{}(", self.c_ident(tname), self.c_ident(method)));
+            self.emit_coerced(recv, &Type::Struct(tname.to_string()))?;
+            for (i, a) in args.iter().enumerate() {
+                if i >= params.len() {
+                    return Err(format!(
+                        "internal error: trait method '{tname}.{method}' called with too many arguments at line {}",
+                        expr.pos().line
+                    ));
+                }
+                self.out.push_str(", ");
+                let want = params[i].clone();
+                self.emit_coerced(&a.value, &want)?;
+            }
+            self.out.push(')');
+            return Ok(ret);
+        }
         let mut vals: Vec<&Expr> = Vec::with_capacity(args.len() + 1);
         vals.push(recv);
         for a in args {
@@ -4655,6 +7082,11 @@ if matches!(op, Is | IsNot) {
         match expr {
             Expr::Cast { to, .. } => Ok(to.clone()),
             Expr::SizeOf { .. } => Ok(Type::Int),
+            Expr::Lambda { .. } => self
+                .closure_info
+                .get(&(expr as *const Expr as usize))
+                .map(|i| i.ty.clone())
+                .ok_or_else(|| "internal error: lambda has no checked closure info in type hint".to_string()),
             Expr::Int(..) => Ok(Type::Int),
             Expr::Float(..) => Ok(Type::Float),
             Expr::Bool(..) => Ok(Type::Bool),
@@ -4716,6 +7148,12 @@ if matches!(op, Is | IsNot) {
                     .call_map
                     .get(&node)
                     .ok_or_else(|| "internal error: method call has no resolved target in type hint".to_string())?;
+                // a dynamic trait dispatch (unreleased, C4 residual): the
+                // marker names the trait and method, whose declared return
+                // type is the expression's type
+                if let Some((_, _, _, ret)) = self.trait_target(mname) {
+                    return Ok(ret);
+                }
                 match self.sigs.get(mname) {
                     Some(sig) => Ok(sig.ret.clone()),
                     None => Err(format!("internal error: unknown method '{mname}' in type hint")),
@@ -4728,11 +7166,24 @@ if matches!(op, Is | IsNot) {
                     .get(&node)
                     .map(|s| s.as_str())
                     .unwrap_or(name.as_str());
+                // `next(g)` (unreleased, language-gaps C3): `T | None` when the
+                // argument is a generator — checked BEFORE the signature table
+                // so a user `next(x: int)` cannot hide the builtin
+                if eff == "next" && args.len() == 1 {
+                    if let Some(a) = args.first() {
+                        if let Type::Generator(elem) = self.hint(&a.value)? {
+                            return Ok(Type::Opt(elem));
+                        }
+                    }
+                }
                 if let Some(sig) = self.sigs.get(eff) {
                     return Ok(sig.ret.clone());
                 }
                 // indirect call through a local function pointer (v0.40.0)
                 if let Some(Type::FnPtr { ret, .. }) = self.locals.get(eff) {
+                    return Ok((**ret).clone());
+                }
+                if let Some(Type::Closure { ret, .. }) = self.locals.get(eff) {
                     return Ok((**ret).clone());
                 }
                 if self.struct_names.contains(eff) {
@@ -4803,6 +7254,34 @@ if matches!(op, Is | IsNot) {
                 }
                 if eff == "load_f64" {
                     return Ok(Type::Float);
+                }
+                // runtime reflection (unreleased, language-gaps A4): the
+                // static result type of every reflection builtin. The checker
+                // has already validated the call; this mirrors its answer for
+                // bindings, nested calls and `hint`-driven emission.
+                let reflect_ret = match eff {
+                    "type_of" => Some(Type::TypeInfo),
+                    "reflect" | "reflect_unwrap" | "reflect_field" | "reflect_elem" | "reflect_variant_field" => {
+                        Some(Type::ReflectValue)
+                    }
+                    "type_name" | "type_kind" | "field_name" | "field_kind" | "variant_name"
+                    | "variant_field_name" | "variant_field_kind" | "get_field_str" | "reflect_kind"
+                    | "reflect_str" | "reflect_variant_name" => Some(Type::Str),
+                    "field_type" | "variant_field_type" | "elem_type" | "tuple_type" | "fn_param_type"
+                    | "fn_ret_type" | "reflect_type" => Some(Type::TypeInfo),
+                    "get_field_float" | "reflect_float" => Some(Type::Float),
+                    "has_field" | "get_field_bool" | "reflect_bool" | "reflect_is_none" | "reflect_has_field" => {
+                        Some(Type::Bool)
+                    }
+                    "set_field_int" | "set_field_float" | "set_field_bool" | "set_field_str"
+                    | "reflect_set_field" => Some(Type::Void),
+                    "type_size" | "field_count" | "field_index" | "variant_count" | "variant_arity"
+                    | "variant_index" | "array_len" | "tuple_len" | "fn_param_count" | "get_field_int"
+                    | "reflect_int" | "reflect_len" | "reflect_variant_index" => Some(Type::Int),
+                    _ => None,
+                };
+                if let Some(t) = reflect_ret {
+                    return Ok(t);
                 }
                 Err(format!("internal error: unknown call '{eff}' in type hint"))
             }

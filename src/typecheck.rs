@@ -3,7 +3,7 @@
 //! against the declared param types (T / length N), a concrete instance is
 //! cloned+substituted, queued for checking, and codegen receives the instance.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::*;
 use crate::hashing::FastBuild;
@@ -53,6 +53,41 @@ impl EnumInfo {
 
 pub type EnumTable = HashMap<String, EnumInfo, FastBuild>;
 
+/// one method of a `trait` declaration (unreleased, C4 residual): the
+/// signature after the receiver. The receiver is always the trait itself, so
+/// it is not repeated here — `params` are the explicit arguments in order.
+#[derive(Debug, Clone)]
+pub struct TraitMethod {
+    pub name: String,
+    /// explicit parameters after the receiver: (name, type)
+    pub params: Vec<(String, Type)>,
+    pub ret: Type,
+    pub pos: Pos,
+}
+
+/// one `trait` declaration's resolved contract (unreleased, C4 residual).
+#[derive(Debug, Clone)]
+pub struct TraitInfo {
+    pub methods: Vec<TraitMethod>,
+}
+
+pub type TraitTable = HashMap<String, TraitInfo, FastBuild>;
+
+/// validated `(trait, struct)` implementation pairs (unreleased, C4
+/// residual). A trait is implemented at most once per struct; this set is
+/// what `assignable` and the `where T: Trait` constraint consult.
+pub type ImplSet = HashSet<(String, String), FastBuild>;
+
+/// is a trait type a structural (compound) value for `==`? A trait value is
+/// an opaque handle; comparing handles is not equality of what they hold, so
+/// like a struct it refuses `==` without an operator protocol.
+fn is_trait_type(t: &Type, traits: &TraitTable) -> Option<String> {
+    match t {
+        Type::Struct(n) if traits.contains_key(n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
 /// internal maps keyed by short identifiers use the fast hasher
 /// (see hashing.rs); their iteration order is never observable
 type SigMap = HashMap<String, FnSig, FastBuild>;
@@ -76,6 +111,14 @@ pub struct Tc<'a> {
     /// `enum` declarations (unreleased, language-gaps B1): name -> variants.
     /// An enum's type is `Type::Struct(name)`; this table distinguishes it.
     pub enums: &'a EnumTable,
+    /// `trait` declarations (unreleased, C4 residual): a trait shares the
+    /// type-name space, so a trait-typed value is `Type::Struct(trait)` too.
+    /// This table is what tells the checker that name is an interface (so a
+    /// method call on it dispatches dynamically) rather than a struct.
+    pub traits: &'a TraitTable,
+    /// validated `(trait, struct)` implementations: the widening table for
+    /// `concrete -> trait` and the `where T: Trait` constraint check.
+    pub impls: &'a ImplSet,
     pub generics: &'a GenMap,
     /// file whose function body is currently being checked
     pub cur_file: u32,
@@ -110,6 +153,20 @@ pub struct Tc<'a> {
     /// checked on saved copies of this set and intersected afterwards; a
     /// loop or `try` body keeps nothing it binds.
     ref_bound: HashSet<String, FastBuild>,
+    /// is the function being checked a GENERATOR (unreleased, language-gaps
+    /// C3)? Set once per body from the return type + the presence of a
+    /// `yield`; `return` and `yield` rules read it.
+    cur_is_generator: bool,
+    /// AST node addresses the emitter must treat as raising because a
+    /// GENERATOR runs there: `Stmt::For` nodes iterating a generator (its
+    /// step may raise) and `next(g)` calls. Keyed by address, like call_map.
+    gen_sites: HashSet<usize>,
+    /// lambda expression -> its checked signature and capture list
+    closure_info: HashMap<usize, ClosureInfo>,
+    /// > 0 while checking a lambda body (unreleased, C2): `ref` is refused
+    /// there because captures are copies, so a reference would name the
+    /// thunk's private copy rather than the caller's object.
+    lambda_depth: usize,
 }
 
 pub struct CheckOutput {
@@ -118,14 +175,31 @@ pub struct CheckOutput {
     pub sigs: SigMap,
     pub instances: Vec<FnDecl>,
     pub call_map: HashMap<usize, String>,
+    /// generator consumption sites (For statements and `next` calls) whose
+    /// step function may raise (unreleased, language-gaps C3)
+    pub gen_sites: HashSet<usize>,
+    /// per-lambda-expression facts (unreleased, language-gaps C2): parameter
+    /// and capture types, plus whether the site emits a raw `fn` or a closure.
+    /// Keyed by the checked AST node's address, the same way `call_map` is.
+    pub closure_info: HashMap<usize, ClosureInfo>,
 }
 
 pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     // a fresh compile owns the warning channel (warnings cannot ride the
     // `Result`, so they are collected thread-locally and drained by the caller)
     crate::clear_warnings();
-    let structs = collect_structs_with_enums(&program.structs, &program.enums)?;
+    // Trait names are validated first (duplicate / reserved capability), then
+    // reserved in the struct table by `collect_structs_with_enums` BEFORE the
+    // field pass — a struct field, an enum variant field and every signature
+    // may then name a trait like any other type (unreleased, C4 residual).
+    check_trait_names(&program.traits)?;
+    let structs = collect_structs_with_enums(&program.structs, &program.enums, &program.traits)?;
+    let traits = collect_traits(&program.traits, &structs)?;
     let enums = collect_enums(&program.enums, &structs)?;
+    // structural impl errors first: a duplicate impl must read as a duplicate
+    // IMPL, not as a duplicate `<Type>.<method>` function from pass 1, and an
+    // unknown impl target must name the target rather than its first use
+    check_impl_targets(&program.impls, &traits, &structs, &enums)?;
     let mut sigs: SigMap = HashMap::default();
     let mut generics: GenMap = HashMap::default();
 
@@ -174,6 +248,9 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         }
         if sigs.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("function '{}' is defined more than once", f.name)));
+        }
+        if traits.contains_key(&f.name) {
+            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a trait", f.name)));
         }
         if structs.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a struct", f.name)));
@@ -322,11 +399,41 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         if sigs.contains_key(&f.name) || generics.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("function '{}' is defined more than once", f.name)));
         }
+        if traits.contains_key(&f.name) {
+            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a trait", f.name)));
+        }
         if structs.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a struct", f.name)));
         }
+        // `where T: X` (unreleased; C4 residual extended it): X is either one
+        // of the builtin operator capabilities or a declared `trait`. The
+        // parser accepts any identifier so a trait from another module can be
+        // named; the name is validated HERE, at the declaration, whether or
+        // not the generic is ever instantiated.
+        for (tp, cap) in &f.constraints {
+            if !is_capability(cap) && !traits.contains_key(cap) {
+                return Err(Diag::at(
+                    "type",
+                    f.pos.file,
+                    f.pos.line,
+                    f.pos.col,
+                    format!(
+                        "unknown constraint '{cap}' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print, or a declared trait), for type parameter '{tp}'"
+                    ),
+                ));
+            }
+        }
         generics.insert(f.name.clone(), f.clone());
     }
+
+    // pass 3: validate every `impl Trait for Type:` against the trait's
+    // contract and the signatures pass 1 collected (unreleased, C4 residual).
+    // The impl's methods are ordinary `<Type>.<name>` functions in `sigs`, so
+    // a validated impl is exactly a table entry + a signature match.
+    let impls = collect_impls(&program.impls, &traits, &structs, &enums, &sigs)?;
+    // a trait declaration used only through a generic constraint or a typed
+    // binding must still have an `impl` for each concrete type at the point
+    // of use — validated by `assignable` / `instantiate_call` below.
 
     if !sigs.contains_key("main") {
         return Err(Diag::at("type", 0, 1, 1, "program has no 'main' function"));
@@ -336,6 +443,8 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         sigs,
         structs: &structs,
         enums: &enums,
+        traits: &traits,
+        impls: &impls,
         generics: &generics,
         cur_file: 0,
         call_map: HashMap::new(),
@@ -347,6 +456,10 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         local_decls: Vec::new(),
         local_reads: HashSet::new(),
         ref_bound: HashSet::default(),
+        cur_is_generator: false,
+        gen_sites: HashSet::new(),
+        closure_info: HashMap::new(),
+        lambda_depth: 0,
     };
 
     // pass 3: check concrete non-extern bodies
@@ -367,7 +480,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         tc.check_fn_body(&inst)?;
         tc.instances.push(inst);
     }
-    let Tc { sigs, call_map, instances, .. } = tc;
+    let Tc { sigs, call_map, instances, gen_sites, closure_info, .. } = tc;
 
     Ok(CheckOutput {
         structs,
@@ -375,6 +488,8 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         sigs,
         instances,
         call_map,
+        gen_sites,
+        closure_info,
     })
 }
 
@@ -384,10 +499,115 @@ impl<'a> Tc<'a> {
         Diag::at("type", self.cur_file, line, col, message)
     }
 
+    /// may a value of type `actual` be stored where `declared` is expected?
+    ///
+    /// v0.40.0 added exactly one widening: a `T` (or `None`) goes into a
+    /// `T | None` slot. C2 adds the fn-pointer -> closure coercion in the free
+    /// `assignable` these rules delegate to. The unreleased C4 residual adds
+    /// the trait widening: a concrete struct widens into a `trait` it
+    /// implements (`impl Shape for Circle:`), which is where the runtime boxes
+    /// it and attaches the vtable. Nothing else is implicit — an `int` never
+    /// becomes a `float`, a trait value never becomes a concrete struct (there
+    /// is no downcast), and a trait never becomes another trait.
+    fn assignable(&self, declared: &Type, actual: &Type) -> bool {
+        // the plain rules (identity, `T | None` and the C2 closure coercion)
+        // need no tables; only the trait widening does
+        if assignable(declared, actual) {
+            return true;
+        }
+        match declared {
+            Type::Opt(inner) => matches!(actual, Type::None) || self.assignable(inner, actual),
+            Type::Struct(t) if self.traits.contains_key(t) => match actual {
+                Type::Struct(s) => self.impls.contains(&(t.clone(), s.clone())),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The common type of two array-literal element types: identical types
+    /// stay themselves; a concrete struct and a trait it implements join at
+    /// the trait (unreleased, C4 residual), so `[c, s]` with `c: Circle` and
+    /// `s: Shape` is a `[Shape; 2]` and the `Circle` element is boxed. Anything
+    /// else has no join.
+    fn join_types(&self, a: &Type, b: &Type) -> Option<Type> {
+        if a == b {
+            return Some(a.clone());
+        }
+        if let Type::Struct(t) = a {
+            if self.traits.contains_key(t) && self.assignable(a, b) {
+                return Some(a.clone());
+            }
+        }
+        if let Type::Struct(t) = b {
+            if self.traits.contains_key(t) && self.assignable(b, a) {
+                return Some(b.clone());
+            }
+        }
+        None
+    }
+
+    /// When an assignment/argument/return fails and a TRAIT is involved, a
+    /// sentence that says which way: a concrete struct that lacks
+    /// `impl Trait for Struct:`, a different trait, or a trait value handed
+    /// where a concrete struct is expected (there is no downcast). `None` for
+    /// every other mismatch, so unrelated diagnostics are unchanged.
+    fn trait_mismatch_note(&self, declared: &Type, actual: &Type) -> Option<String> {
+        let target_trait = match declared {
+            Type::Opt(inner) => is_trait_type(inner, self.traits),
+            _ => is_trait_type(declared, self.traits),
+        };
+        if let Some(tname) = target_trait {
+            if let Type::Struct(s) = actual {
+                if self.traits.contains_key(s) {
+                    return Some(format!(
+                        "; '{s}' is a different trait, and a trait value only satisfies its own trait ('{tname}')"
+                    ));
+                }
+                return Some(format!(
+                    "; type {s} does not implement trait '{tname}' (add `impl {tname} for {s}:`)"
+                ));
+            }
+            return None;
+        }
+        if let Some(tname) = is_trait_type(actual, self.traits) {
+            return Some(format!(
+                "; a trait value of type {tname} cannot become {declared}: there is no downcast — only the trait's own methods can be called on it"
+            ));
+        }
+        None
+    }
+
     fn check_fn_body(&mut self, f: &FnDecl) -> Result<(), Diag> {
         if self.trace {
             eprintln!("[tc] {}", f.name);
         }
+        // generators (unreleased, language-gaps C3): a function that writes
+        // `yield` is a generator and MUST declare `generator[T]` as its return
+        // type; a function that declares `generator[T]` WITHOUT a `yield` is
+        // an ordinary function returning a generator handle (a factory:
+        // `def wrap() -> generator[int]: return count(3)`).
+        let first_yield = block_first_yield(&f.body);
+        let is_gen = matches!(f.ret, Type::Generator(_)) && first_yield.is_some();
+        if let Some(yp) = first_yield {
+            if !matches!(f.ret, Type::Generator(_)) {
+                return Err(self.err(yp.line, yp.col, format!(
+                    "'yield' outside a generator: function '{}' has return type {}, and a function that yields must declare `-> generator[T]` (for example `-> generator[int]`)",
+                    f.name, f.ret
+                )));
+            }
+        }
+        if is_gen {
+            for p in &f.params {
+                if contains_ref(&p.ty) {
+                    return Err(self.err(p.pos.line, p.pos.col, format!(
+                        "generator function '{}' cannot take a reference parameter: its frame outlives the call, so the reference would outlive the object it names",
+                        f.name
+                    )));
+                }
+            }
+        }
+        self.cur_is_generator = is_gen;
         // Aoxn bindings are function-scoped (Python-like): blocks never pop,
         // `let` on an existing name is a re-assignment — names are unique,
         // so a map preserves the old reversed-linear-scan semantics
@@ -419,8 +639,8 @@ impl<'a> Tc<'a> {
                 ));
             }
             let mut outer: Scopes = Scopes::default();
-            let t = self.check_expr(d, &mut outer)?;
-            if !assignable(&p.ty, &t) {
+            let t = self.check_expr_expected(d, &mut outer, Some(&p.ty))?;
+            if !self.assignable(&p.ty, &t) {
                 return Err(Diag::at(
                     "type",
                     d.pos().file,
@@ -433,6 +653,12 @@ impl<'a> Tc<'a> {
         // per-function warning state (W001): what was bound, what was read
         self.local_decls.clear();
         self.local_reads.clear();
+        // branch narrowing (`is None` / `is not None`) is PER-FUNCTION state:
+        // the emitter clears its mirror in gen_fn, and the checker must too —
+        // otherwise a variable narrowed in one function stays flagged as
+        // "declared nullable" in the next function that happens to reuse the
+        // name (breaking `ref x` / `addr_of(x)` there)
+        self.narrowed.clear();
         // a `ref` parameter is bound by the call; nothing else is yet
         self.ref_bound = f
             .params
@@ -442,12 +668,14 @@ impl<'a> Tc<'a> {
             .collect();
         let returns_all = self.check_block(&f.body, f, &mut scopes, 0, 0)?;
         // strict rule: non-void functions must return a value on every path
-        if f.ret != Type::Void && !returns_all {
+        // (a GENERATOR may reach the end of its body: that is `StopIteration`)
+        if f.ret != Type::Void && !returns_all && !is_gen {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!(
                     "function '{}' returns {} but does not return a value on all paths",
                     f.name, f.ret
                 )));
         }
+        self.cur_is_generator = false;
         // W001 — a binding that is never read. Typechecking a local that is
         // only ever written is almost always a leftover from an edit, and
         // "unused" is the one lint the AI repair loop wants most: it is
@@ -527,11 +755,32 @@ impl<'a> Tc<'a> {
                     self.ref_bound.insert(name.clone());
                     return Ok(());
                 }
+                // Reject a stored reference in the annotation BEFORE the
+                // initializer is checked. The expected-type path now looks
+                // inside arrays/dicts/tuples; without this, `[ref int; 2] =
+                // [1, 2]` would report an element mismatch instead of the
+                // dedicated cannot-store-a-reference diagnostic.
+                if let Some(ann) = ty {
+                    if contains_ref(ann) && !matches!(ann, Type::Ref(_)) {
+                        return Err(self.err(pos.line, pos.col, REF_NOT_STORED));
+                    }
+                }
                 // An empty dict literal has no entry to infer a value type
                 // from, so it takes it from the annotation — which is exactly
                 // what the "needs an annotation" diagnostic tells the user to
                 // write. `check_expr` is not handed the expected type, so the
                 // one case that needs it is resolved here.
+                // The annotation is the expected type for the initializer. It
+                // is what lets an unannotated `lambda x: ...` take its
+                // parameter types from `f: closure(int) -> int = ...`.
+                let expected: Option<Type> = match ty {
+                    Some(a) => Some(a.clone()),
+                    None => match scopes.get(name) {
+                        Some(Type::Ref(inner)) => Some((**inner).clone()),
+                        Some(dt) => Some(self.narrowed.get(name).cloned().unwrap_or_else(|| dt.clone())),
+                        None => None,
+                    },
+                };
                 let t = match (expr, ty.as_ref()) {
                     (Expr::DictLit { entries, .. }, Some(Type::Dict(v))) if entries.is_empty() => Type::Dict(v.clone()),
                     // `{}` under a `set[T]` annotation is the EMPTY SET
@@ -544,7 +793,32 @@ impl<'a> Tc<'a> {
                         resolve_set_elem(v).map_err(|m| self.err(pos.line, pos.col, m))?;
                         Type::Set(v.clone())
                     }
-                    _ => self.check_expr(expr, scopes)?,
+                    // an array literal under an array annotation is checked
+                    // ELEMENT-WISE against the annotation (unreleased, C4
+                    // residual): `xs: [Shape; 2] = [Circle(...), Rect(...)]`
+                    // accepts both concrete types because each widens to the
+                    // trait, and each element may also widen into `T | None`.
+                    // Without the annotation there is nothing to infer the
+                    // trait from, so the literal join is unchanged. A closure
+                    // element takes the expected-type path instead (C2), which
+                    // gives lambdas their parameter/return types.
+                    (Expr::ArrayLit { elems, .. }, Some(Type::Array { elem, len }))
+                        if elems.len() == *len && !mentions_callable(ty.as_ref().unwrap()) =>
+                    {
+                        for (i, e) in elems.iter().enumerate() {
+                            let et = self.check_expr(e, scopes)?;
+                            if !self.assignable(elem, &et) {
+                                let note = self.trait_mismatch_note(elem, &et).unwrap_or_default();
+                                return Err(self.err(e.pos().line, e.pos().col, format!(
+                                    "array literal element {} of `{}` must be {elem}, found {et}{note}",
+                                    i + 1,
+                                    ty.as_ref().unwrap()
+                                )));
+                            }
+                        }
+                        ty.clone().unwrap()
+                    }
+                    _ => self.check_expr_expected(expr, scopes, expected.as_ref())?,
                 };
                 if t == Type::Void {
                     return Err(self.err(pos.line, pos.col, format!("cannot bind a void expression to '{name}'")));
@@ -572,7 +846,7 @@ impl<'a> Tc<'a> {
                             )));
                         }
                     }
-                    if !assignable(&inner, &t) {
+                    if !self.assignable(&inner, &t) {
                         return Err(self.err(pos.line, pos.col, format!(
                             "cannot assign a value of type {t} through '{name}: ref {inner}'"
                         )));
@@ -598,8 +872,9 @@ impl<'a> Tc<'a> {
                                     )));
                             }
                         }
-                        if !assignable(real, &t) {
-                            return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to '{name}: {real}'")));
+                        if !self.assignable(real, &t) {
+                            let note = self.trait_mismatch_note(real, &t).unwrap_or_default();
+                            return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to '{name}: {real}'{note}")));
                         }
                         // re-narrow the view (v0.40.0): `x = e` on a narrowed
                         // variable is a Let, and the branch now sees `t`
@@ -632,9 +907,10 @@ impl<'a> Tc<'a> {
                                     "a reference binding is initialized with an object to name, not with a value: write '{name} = ref <variable>'"
                                 )));
                             }
-                            if !assignable(ann, &t) {
+                            if !self.assignable(ann, &t) {
+                                let note = self.trait_mismatch_note(ann, &t).unwrap_or_default();
                                 return Err(self.err(pos.line, pos.col, format!(
-                                        "cannot initialize '{name}: {ann}' with an expression of type {t}"
+                                        "cannot initialize '{name}: {ann}' with an expression of type {t}{note}"
                                     )));
                             }
                             scopes.insert(name.clone(), ann.clone());
@@ -699,9 +975,10 @@ impl<'a> Tc<'a> {
                     Expr::Var { name, .. } => self.narrowed.get(name).cloned().unwrap_or_else(|| scopes.get(name).cloned().unwrap_or(Type::Void)),
                     _ => self.lvalue_type(target, scopes)?,
                 };
-                let t = self.check_expr(expr, scopes)?;
-                if !assignable(&dt, &t) {
-                    return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to a target of type {dt}")));
+                let t = self.check_expr_expected(expr, scopes, Some(&dt))?;
+                if !self.assignable(&dt, &t) {
+                    let note = self.trait_mismatch_note(&dt, &t).unwrap_or_default();
+                    return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to a target of type {dt}{note}")));
                 }
                 // re-narrow the view (v0.40.0): the variable now provably
                 // holds a value of type t, so the branch sees exactly that
@@ -820,6 +1097,15 @@ impl<'a> Tc<'a> {
                             // iterating a set walks its ELEMENTS in insertion
                             // order (unreleased, E7)
                             Type::Set(elem) => *elem,
+                            // iterating a GENERATOR pulls one value per step
+                            // (unreleased, language-gaps C3): the body runs
+                            // lazily, one `yield` per iteration. Mark the For
+                            // node so the emitter/raise analysis knows the
+                            // step function may raise.
+                            Type::Generator(elem) => {
+                                self.gen_sites.insert(stmt as *const Stmt as usize);
+                                *elem
+                            }
                             // iterating a string walks its BYTES, one one-byte
                             // string each (v0.51.2) — the same byte-wise
                             // contract `len(s)` and `s[i]` already have.
@@ -861,14 +1147,26 @@ impl<'a> Tc<'a> {
                 Ok(())
             }
             Stmt::Return { expr, pos } => {
+                // a generator's `return` ENDS the iteration; it cannot carry a
+                // value (a generator yields values, it does not return one)
+                if self.cur_is_generator {
+                    return match expr {
+                        None => Ok(()),
+                        Some(_) => Err(self.err(pos.line, pos.col, format!(
+                            "generator '{}' cannot return a value: use `yield` to emit a value, or a bare `return` to stop the iteration early",
+                            f.name
+                        ))),
+                    };
+                }
                 match (expr, &f.ret) {
                     (None, Type::Void) => Ok(()),
                     (None, ret) => Err(self.err(pos.line, pos.col, format!("'return' must return a value of type {ret}"))),
                     (Some(_), Type::Void) => Err(self.err(pos.line, pos.col, "void function cannot return a value")),
                     (Some(e), ret) => {
-                        let t = self.check_expr(e, scopes)?;
-                        if !assignable(ret, &t) {
-                            return Err(self.err(pos.line, pos.col, format!("'return' type mismatch: expected {ret}, found {t}")));
+                        let t = self.check_expr_expected(e, scopes, Some(ret))?;
+                        if !self.assignable(ret, &t) {
+                            let note = self.trait_mismatch_note(ret, &t).unwrap_or_default();
+                            return Err(self.err(pos.line, pos.col, format!("'return' type mismatch: expected {ret}, found {t}{note}")));
                         }
                         Ok(())
                     }
@@ -878,6 +1176,35 @@ impl<'a> Tc<'a> {
                 let t = self.check_expr(expr, scopes)?;
                 if t != Type::Str {
                     return Err(self.err(pos.line, pos.col, format!("raise requires a string message, found {t}")));
+                }
+                Ok(())
+            }
+            Stmt::Yield { expr, pos } => {
+                // `yield <expr>` (unreleased, language-gaps C3). The parser
+                // accepts the statement anywhere; here is where it is gated:
+                // the enclosing function must be a generator and the value
+                // must fit the declared `generator[T]` element type.
+                if !self.cur_is_generator {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "'yield' outside a generator: function '{}' must declare `-> generator[T]` to yield (for example `-> generator[int]`)",
+                        f.name
+                    )));
+                }
+                let Type::Generator(elem) = f.ret.clone() else {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "'yield' outside a generator: function '{}' returns {}, not generator[T]",
+                        f.name, f.ret
+                    )));
+                };
+                let t = self.check_expr(expr, scopes)?;
+                if t == Type::Void {
+                    return Err(self.err(pos.line, pos.col, "'yield' needs a value: a void expression cannot be yielded"));
+                }
+                if !assignable(&elem, &t) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "generator '{}' yields {elem}, but this `yield` has type {t}: every yield in one generator must match its `generator[T]` return type",
+                        f.name
+                    )));
                 }
                 Ok(())
             }
@@ -913,6 +1240,11 @@ impl<'a> Tc<'a> {
                         "a `with` resource must be a struct type with a `close` method, found {t}"
                     )));
                 };
+                if is_trait_type(&t, self.traits).is_some() {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "a `with` resource cannot be a trait value ({t}): the release calls a concrete `close` method, and a trait value is opaque — use a concrete resource or a function taking the trait value"
+                    )));
+                }
                 let mname = format!("{s}.close");
                 let sig = match self.sigs.get(&mname).cloned() {
                     Some(sig) => sig,
@@ -1164,6 +1496,11 @@ impl<'a> Tc<'a> {
             }
             Expr::Field { obj, name, pos } => {
                 let ot = self.check_expr(obj, scopes)?;
+                if let Some(tname) = is_trait_type(&ot, self.traits) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "cannot access field '{name}' on trait value {tname}: a trait value is opaque — call a method declared by trait '{tname}' instead"
+                    )));
+                }
                 match field_type(&ot, name, self.structs) {
                     Some(fty) => Ok(fty.clone()),
                     None => Err(self.err(pos.line, pos.col, format!("type {ot} has no field '{name}'"))),
@@ -1177,6 +1514,93 @@ impl<'a> Tc<'a> {
     }
 
     fn check_expr(&mut self, expr: &Expr, scopes: &mut Scopes) -> Result<Type, Diag> {
+        self.check_expr_expected(expr, scopes, None)
+    }
+
+    /// The expected-type-aware entry point (unreleased, language-gaps C2).
+    /// A `lambda` gets its parameter/return types from the expected
+    /// `closure(...) -> ...` or `fn(...) -> ...` type; the surrounding
+    /// container forms propagate the expectation to their elements so
+    /// `f: closure(int) -> int = lambda x: x + 1` and
+    /// `fs: [closure(int) -> int; 2] = [lambda x: x + 1, lambda x: x * 2]`
+    /// both work without spelling the types twice.
+    fn check_expr_expected(&mut self, expr: &Expr, scopes: &mut Scopes, expected: Option<&Type>) -> Result<Type, Diag> {
+        // `T` widens into `T | None`: a lambda is a plain T value, so an
+        // expected nullable closure still gives it the inner closure context.
+        if let Some(Type::Opt(inner)) = expected {
+            if matches!(expr, Expr::Lambda { .. }) {
+                return self.check_lambda(expr, scopes, Some(inner));
+            }
+        }
+        match expr {
+            Expr::Lambda { .. } => self.check_lambda(expr, scopes, expected),
+            Expr::IfExp { then_expr, cond, else_expr, pos } => {
+                self.check_if_exp(then_expr, cond, else_expr, *pos, scopes, expected)
+            }
+            Expr::ArrayLit { elems, pos, .. }
+                if matches!(expected, Some(Type::Array { .. })) && expected.is_some_and(mentions_callable) =>
+            {
+                let Type::Array { elem, len } = expected.unwrap() else { unreachable!() };
+                if elems.len() != *len {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "array literal has {} element(s), but the expected type has length {len}",
+                        elems.len()
+                    )));
+                }
+                for e in elems {
+                    let t = self.check_expr_expected(e, scopes, Some(elem))?;
+                    if !assignable(elem, &t) {
+                        return Err(self.err(e.pos().line, e.pos().col, format!(
+                            "array element must be {elem}, found {t}"
+                        )));
+                    }
+                }
+                Ok(Type::Array { elem: elem.clone(), len: *len })
+            }
+            Expr::DictLit { entries, .. }
+                if matches!(expected, Some(Type::Dict(_))) && expected.is_some_and(mentions_callable) =>
+            {
+                let Type::Dict(val) = expected.unwrap() else { unreachable!() };
+                for (k, v) in entries {
+                    let kt = self.check_expr(k, scopes)?;
+                    if kt != Type::Str {
+                        return Err(self.err(k.pos().line, k.pos().col, format!("dict keys must be strings, found {kt}")));
+                    }
+                    let vt = self.check_expr_expected(v, scopes, Some(val))?;
+                    if !assignable(val, &vt) {
+                        return Err(self.err(v.pos().line, v.pos().col, format!(
+                            "dict value must be {val}, found {vt}"
+                        )));
+                    }
+                }
+                Ok(Type::Dict(val.clone()))
+            }
+            Expr::TupleLit { elems, pos }
+                if matches!(expected, Some(Type::Tuple(_))) && expected.is_some_and(mentions_callable) =>
+            {
+                let Type::Tuple(want) = expected.unwrap() else { unreachable!() };
+                if elems.len() != want.len() {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "tuple has {} element(s), but the expected type has {}",
+                        elems.len(),
+                        want.len()
+                    )));
+                }
+                for (e, w) in elems.iter().zip(want) {
+                    let t = self.check_expr_expected(e, scopes, Some(w))?;
+                    if !assignable(w, &t) {
+                        return Err(self.err(e.pos().line, e.pos().col, format!(
+                            "tuple element must be {w}, found {t}"
+                        )));
+                    }
+                }
+                Ok(Type::Tuple(want.clone()))
+            }
+            _ => self.check_expr_inner(expr, scopes),
+        }
+    }
+
+    fn check_expr_inner(&mut self, expr: &Expr, scopes: &mut Scopes) -> Result<Type, Diag> {
         match expr {
             // `ref e` is not a value (unreleased, A1). It is accepted in
             // exactly two places, each checked where it is legal: a `ref`
@@ -1189,6 +1613,11 @@ impl<'a> Tc<'a> {
                 pos.line,
                 pos.col,
                 "`ref x` is only valid as the argument of a `ref` parameter or as the value bound to a `ref` variable (`r = ref x`)",
+            )),
+            Expr::Lambda { pos, .. } => Err(self.err(
+                pos.line,
+                pos.col,
+                "internal error: lambda expression reached the checker without an expected type",
             )),
             Expr::SizeOf { ty, pos } => {
                 // sizeof(T) (unreleased): the C representation's byte size.
@@ -1260,6 +1689,15 @@ impl<'a> Tc<'a> {
                     self.local_reads.insert(name.clone());
                     Ok(t)
                 }
+                // a bare TRAIT name is a type, not a value (unreleased, C4
+                // residual): say what to write instead of "unknown variable"
+                None if self.traits.contains_key(name) => Err(self.err(
+                    pos.line,
+                    pos.col,
+                    format!(
+                        "'{name}' is a trait, not a value: bind a concrete struct to a trait-typed variable (`s: {name} = ...`), pass one to a generic `where T: {name}`, or call a method on a trait-typed value"
+                    ),
+                )),
                 // a bare function name in value position is its address
                 // (v0.40.0): `cb = handler` yields a function pointer typed by
                 // the declaration. Locals shadow globals because `scopes` is
@@ -1360,6 +1798,11 @@ impl<'a> Tc<'a> {
             }
             Expr::Field { obj, name, pos } => {
                 let ot = self.check_expr(obj, scopes)?;
+                if let Some(tname) = is_trait_type(&ot, self.traits) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "cannot access field '{name}' on trait value {tname}: a trait value is opaque — call a method declared by trait '{tname}' instead"
+                    )));
+                }
                 match field_type(&ot, name, self.structs) {
                     Some(fty) => Ok(fty.clone()),
                     None => Err(self.err(pos.line, pos.col, format!("type {ot} has no field '{name}'"))),
@@ -1373,7 +1816,11 @@ impl<'a> Tc<'a> {
                 let mut elem = first.clone();
                 // v0.40.0: `[1, None, 3]` infers `[int | None; 3]` — the one
                 // nullable join the language makes implicitly, because a
-                // literal is where absence shows up in practice
+                // literal is where absence shows up in practice. The
+                // unreleased C4 residual adds a second join: a concrete
+                // struct and a trait it implements join at the trait, so
+                // `[s, c]` (s: Shape, c: Circle) is a `[Shape; 2]` and the
+                // concrete element is boxed.
                 if elems.len() > 1 {
                     let mut saw_none = first == Type::None;
                     let mut inner: Option<Type> = if first == Type::None { None } else { Some(first) };
@@ -1383,7 +1830,11 @@ impl<'a> Tc<'a> {
                             saw_none = true;
                         } else if let Some(prev) = &inner {
                             if *prev != t {
-                                return Err(self.err(e.pos().line, e.pos().col, format!("array literal elements must share one type: found {prev} and {t}")));
+                                if let Some(w) = self.join_types(prev, &t) {
+                                    inner = Some(w);
+                                } else {
+                                    return Err(self.err(e.pos().line, e.pos().col, format!("array literal elements must share one type: found {prev} and {t}")));
+                                }
                             }
                         } else {
                             inner = Some(t);
@@ -1552,6 +2003,11 @@ impl<'a> Tc<'a> {
                 Ok(Type::Set(Box::new(first)))
             }
             Expr::StructLit { name, fields, pos, .. } => {
+                if self.traits.contains_key(name) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "cannot construct trait '{name}': a trait value comes from a concrete struct that implements it (`impl {name} for SomeStruct:`), e.g. `s: {name} = SomeStruct(...)`"
+                    )));
+                }
                 let layout = self.structs.get(name).ok_or_else(|| self.err(pos.line, pos.col, format!("unknown struct '{name}'")))?;
                 // every field exactly once (any order), types must match
                 for (fname, fexpr) in fields {
@@ -1559,9 +2015,10 @@ impl<'a> Tc<'a> {
                         .field_type(fname)
                         .ok_or_else(|| self.err(fexpr.pos().line, fexpr.pos().col, format!("struct '{name}' has no field '{fname}'")))?;
                     let t = self.check_expr(fexpr, scopes)?;
-                    if !assignable(fty, &t) {
+                    if !self.assignable(fty, &t) {
+                        let note = self.trait_mismatch_note(fty, &t).unwrap_or_default();
                         return Err(self.err(fexpr.pos().line, fexpr.pos().col, format!(
-                                "field '{fname}' of '{name}' must be {fty}, found {t}"
+                                "field '{fname}' of '{name}' must be {fty}, found {t}{note}"
                             )));
                     }
                 }
@@ -1635,6 +2092,38 @@ impl<'a> Tc<'a> {
                     }
                 }
                 let rt = self.check_expr(recv, scopes)?;
+                // `s.m(args)` where `s: SomeTrait` (unreleased, C4 residual):
+                // a TRAIT-typed value is opaque — the call is resolved against
+                // the trait's declared methods and dispatched at runtime
+                // through the box's vtable. The call_map entry carries the
+                // `@trait:<Trait>:<method>` marker so codegen emits the
+                // dispatch helper instead of a direct call.
+                if let Some(tname) = is_trait_type(&rt, self.traits) {
+                    let tinfo = self.traits.get(&tname).cloned().expect("trait in table");
+                    let Some(tm) = tinfo.methods.iter().find(|m| m.name == *name).cloned() else {
+                        let declared: Vec<String> = tinfo.methods.iter().map(|m| format!("'{}'", m.name)).collect();
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "trait '{tname}' has no method '{name}' (declared methods: {}); a trait value is opaque — only the trait's own methods can be called on it",
+                            declared.join(", ")
+                        )));
+                    };
+                    if args.iter().any(|a| a.name.is_some()) {
+                        return Err(self.err(pos.line, pos.col, format!("method '{name}' takes positional arguments only")));
+                    }
+                    if args.len() != tm.params.len() {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "method '{name}' of trait '{tname}' expects {} argument(s), found {}",
+                            tm.params.len(),
+                            args.len()
+                        )));
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        let want = tm.params[i].1.clone();
+                        self.check_arg_against(&a.value, &want, i, &format!("{tname}.{name}"), scopes)?;
+                    }
+                    self.call_map.insert(expr as *const Expr as usize, format!("@trait:{tname}:{name}"));
+                    return Ok(tm.ret);
+                }
                 let mname = match &rt {
                     Type::Struct(s) => format!("{s}.{name}"),
                     other => {
@@ -1724,6 +2213,13 @@ impl<'a> Tc<'a> {
                         Type::Str
                     };
                     return Ok(ret);
+                }
+                // runtime reflection (unreleased, language-gaps A4): type
+                // metadata queries, value-level struct field access and the
+                // boxed ReflectValue layer. Routed BEFORE user signatures —
+                // the names are reserved builtins, exactly like `len`.
+                if let Some(t) = self.check_reflection_call(name, args, *pos, scopes)? {
+                    return Ok(t);
                 }
                 // builtins first (they are not in the function table)
                 // assert / exit / command-line arguments (v0.42.0)
@@ -2098,6 +2594,45 @@ impl<'a> Tc<'a> {
                     }
                     return Ok(Type::Int);
                 }
+                // `next(g)` (unreleased, language-gaps C3): pull the next
+                // value out of a generator. CONTEXTUAL BY ARGUMENT TYPE: when
+                // the single argument is a generator the builtin applies and
+                // answers `T | None` (`None` = exhausted, so `x = next(g)`
+                // narrows with the ordinary `is None` / `is not None` rules);
+                // for every other argument the name is an ordinary call, so a
+                // program that declares its own `next` keeps working
+                // unchanged — and can coexist with the builtin.
+                if name == "next" {
+                    let user_defined = self.sigs.contains_key("next") || self.generics.contains_key("next");
+                    // a `ref x` argument can never be a generator: leave it to
+                    // ordinary resolution (check_expr would reject the `ref`
+                    // spelling outside a `ref` parameter's argument)
+                    let probe = args.len() == 1
+                        && args[0].name.is_none()
+                        && !matches!(args[0].value, Expr::RefOf { .. });
+                    if !probe {
+                        if !user_defined {
+                            return Err(self.err(pos.line, pos.col, "next expects exactly 1 positional argument (a generator)"));
+                        }
+                        // fall through: a user function named `next` may take
+                        // any signature; ordinary resolution reports arity
+                    } else {
+                        let t = self.check_expr(&args[0].value, scopes)?;
+                        if let Type::Generator(elem) = t {
+                            // remember the site: stepping the generator runs
+                            // its body, which may raise
+                            self.gen_sites.insert(expr as *const Expr as usize);
+                            return Ok(Type::Opt(elem));
+                        }
+                        if !user_defined {
+                            return Err(self.err(pos.line, pos.col, format!("next(g) requires a generator, found {t}")));
+                        }
+                        // a user-defined `next(...)` handles non-generator
+                        // arguments; fall through to ordinary resolution (the
+                        // argument was checked once already — checking it
+                        // again is side-effect free)
+                    }
+                }
                 // generic call: unify arguments, monomorphize
                 if self.sigs.get(name).is_none() {
                     if self.generics.contains_key(name) {
@@ -2126,7 +2661,7 @@ impl<'a> Tc<'a> {
                         }
                         for (i, a) in args.iter().enumerate() {
                             let t = self.check_expr(&a.value, scopes)?;
-                            if !assignable(&params[i], &t) {
+                            if !self.assignable(&params[i], &t) {
                                 return Err(self.err(a.value.pos().line, a.value.pos().col, format!(
                                         "argument {} of '{}' must be {}, found {}",
                                         i + 1,
@@ -2135,6 +2670,24 @@ impl<'a> Tc<'a> {
                                         t
                                     )));
                             }
+                        }
+                        return Ok(*ret);
+                    }
+                    // indirect call through a closure value (unreleased, C2)
+                    if let Some(Type::Closure { ret, params }) = scopes.get(name).cloned() {
+                        self.local_reads.insert(name.clone());
+                        if args.iter().any(|a| a.name.is_some()) {
+                            return Err(self.err(pos.line, pos.col, format!("closure '{name}' takes positional arguments only")));
+                        }
+                        if args.len() != params.len() {
+                            return Err(self.err(pos.line, pos.col, format!(
+                                "closure '{name}' expects {} argument(s), found {}",
+                                params.len(),
+                                args.len()
+                            )));
+                        }
+                        for (i, a) in args.iter().enumerate() {
+                            self.check_arg_against(&a.value, &params[i], i, name, scopes)?;
                         }
                         return Ok(*ret);
                     }
@@ -2238,7 +2791,7 @@ impl<'a> Tc<'a> {
                                     sig.params[0]
                                 )));
                             }
-                            if !assignable(&sig.params[1], &rt) {
+                            if !self.assignable(&sig.params[1], &rt) {
                                 return Err(self.err(pos.line, pos.col, format!(
                                     "'{}' on {lt} calls '{mname}', which expects a {} as its right operand, found {rt}",
                                     op_str(*op), sig.params[1]
@@ -2392,9 +2945,320 @@ impl<'a> Tc<'a> {
                 }
             }
             Expr::IfExp { then_expr, cond, else_expr, pos } => {
-                self.check_if_exp(then_expr, cond, else_expr, *pos, scopes)
+                self.check_if_exp(then_expr, cond, else_expr, *pos, scopes, None)
             }
         }
+    }
+
+    // ---- runtime reflection (unreleased, language-gaps A4) ----
+
+    /// Check one call to a reflection builtin; `Ok(None)` means `name` is not
+    /// one of them and the ordinary call machinery should handle it.
+    ///
+    /// This is where "unknown / wrong-type" becomes a NAMED compile
+    /// diagnostic: a TypeInfo query on an int, a field getter on an enum, a
+    /// setter on a temporary, a wrong value type. What only run time can
+    /// judge — a field NAME that does not exist, an index out of range, the
+    /// active variant, the boxed value's runtime kind — is a catchable
+    /// runtime error raised through the ordinary error slot.
+    fn check_reflection_call(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        pos: Pos,
+        scopes: &mut Scopes,
+    ) -> Result<Option<Type>, Diag> {
+        if !crate::reflection::is_builtin(name) {
+            return Ok(None);
+        }
+        if args.iter().any(|a| a.name.is_some()) {
+            return Err(self.err(pos.line, pos.col, format!("{name} takes positional arguments only")));
+        }
+        // ---- type queries: one TypeInfo argument ----
+        if matches!(
+            name,
+            "type_name"
+                | "type_kind"
+                | "type_size"
+                | "field_count"
+                | "variant_count"
+                | "array_len"
+                | "tuple_len"
+                | "fn_param_count"
+                | "elem_type"
+                | "fn_ret_type"
+        ) {
+            if args.len() != 1 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a TypeInfo)")));
+            }
+            self.reflect_ti_arg(name, 0, args, scopes)?;
+            let ret = match name {
+                "type_name" | "type_kind" => Type::Str,
+                "elem_type" | "fn_ret_type" => Type::TypeInfo,
+                _ => Type::Int,
+            };
+            return Ok(Some(ret));
+        }
+        // ---- (TypeInfo, int) ----
+        if matches!(
+            name,
+            "field_name" | "field_kind" | "field_type" | "variant_name" | "variant_arity" | "tuple_type" | "fn_param_type"
+        ) {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a TypeInfo, index: int)")));
+            }
+            self.reflect_ti_arg(name, 0, args, scopes)?;
+            self.reflect_int_arg(name, 1, args, scopes, "index")?;
+            let ret = match name {
+                "field_type" | "tuple_type" | "fn_param_type" => Type::TypeInfo,
+                "field_name" | "field_kind" | "variant_name" => Type::Str,
+                _ => Type::Int,
+            };
+            return Ok(Some(ret));
+        }
+        // ---- (TypeInfo, name: string) ----
+        if name == "field_index" || name == "variant_index" {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a TypeInfo, name: string)")));
+            }
+            self.reflect_ti_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "name")?;
+            return Ok(Some(Type::Int));
+        }
+        // ---- (TypeInfo, variant index, field index) ----
+        if matches!(name, "variant_field_name" | "variant_field_kind" | "variant_field_type") {
+            if args.len() != 3 {
+                return Err(self.err(
+                    pos.line,
+                    pos.col,
+                    format!("{name} expects (a TypeInfo, variant_index: int, field_index: int)"),
+                ));
+            }
+            self.reflect_ti_arg(name, 0, args, scopes)?;
+            self.reflect_int_arg(name, 1, args, scopes, "variant index")?;
+            self.reflect_int_arg(name, 2, args, scopes, "field index")?;
+            let ret = if name == "variant_field_type" { Type::TypeInfo } else { Type::Str };
+            return Ok(Some(ret));
+        }
+        // ---- type_of(value) / reflect(value) ----
+        if name == "type_of" || name == "reflect" {
+            if args.len() != 1 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a value)")));
+            }
+            let t = self.check_expr(&args[0].value, scopes)?;
+            // void is not a value and `None` has no type of its own: it is
+            // the absence of one, only meaningful in a nullable slot.
+            if t == Type::Void || t == Type::None {
+                return Err(self.err(pos.line, pos.col, format!("{name} requires a value, found {t}")));
+            }
+            if name == "reflect" && t == Type::ReflectValue {
+                return Err(self.err(pos.line, pos.col, "reflect expects an Aoxn value, found ReflectValue (it is already boxed)".to_string()));
+            }
+            return Ok(Some(if name == "type_of" { Type::TypeInfo } else { Type::ReflectValue }));
+        }
+        // ---- value-level struct field access: (struct, name) ----
+        if matches!(name, "has_field" | "get_field_int" | "get_field_float" | "get_field_bool" | "get_field_str") {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a struct value, field name: string)")));
+            }
+            self.reflect_struct_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "field name")?;
+            let ret = match name {
+                "has_field" | "get_field_bool" => Type::Bool,
+                "get_field_int" => Type::Int,
+                "get_field_float" => Type::Float,
+                _ => Type::Str,
+            };
+            return Ok(Some(ret));
+        }
+        // ---- set_field_*: (struct lvalue, name, value) ----
+        if matches!(name, "set_field_int" | "set_field_float" | "set_field_bool" | "set_field_str") {
+            if args.len() != 3 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a struct lvalue, field name: string, value)")));
+            }
+            self.reflect_struct_lvalue_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "field name")?;
+            let want = match name {
+                "set_field_int" => Type::Int,
+                "set_field_float" => Type::Float,
+                "set_field_bool" => Type::Bool,
+                _ => Type::Str,
+            };
+            let vt = self.check_expr(&args[2].value, scopes)?;
+            if vt != want {
+                let p = args[2].value.pos();
+                return Err(self.err(p.line, p.col, format!("{name} value must be {want}, found {vt}")));
+            }
+            return Ok(Some(Type::Void));
+        }
+        // ---- ReflectValue accessors: (rv) ----
+        if matches!(
+            name,
+            "reflect_type"
+                | "reflect_kind"
+                | "reflect_int"
+                | "reflect_float"
+                | "reflect_bool"
+                | "reflect_str"
+                | "reflect_len"
+                | "reflect_variant_index"
+                | "reflect_variant_name"
+                | "reflect_is_none"
+                | "reflect_unwrap"
+        ) {
+            if args.len() != 1 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a ReflectValue)")));
+            }
+            self.reflect_rv_arg(name, 0, args, scopes)?;
+            let ret = match name {
+                "reflect_type" => Type::TypeInfo,
+                "reflect_kind" | "reflect_str" | "reflect_variant_name" => Type::Str,
+                "reflect_float" => Type::Float,
+                "reflect_int" | "reflect_len" | "reflect_variant_index" => Type::Int,
+                "reflect_bool" | "reflect_is_none" => Type::Bool,
+                _ => Type::ReflectValue,
+            };
+            return Ok(Some(ret));
+        }
+        // ---- ReflectValue accessors: (rv, name: string) ----
+        if name == "reflect_field" || name == "reflect_has_field" {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a ReflectValue, name: string)")));
+            }
+            self.reflect_rv_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "name")?;
+            return Ok(Some(if name == "reflect_has_field" { Type::Bool } else { Type::ReflectValue }));
+        }
+        // ---- ReflectValue accessors: (rv, index: int) ----
+        if name == "reflect_elem" || name == "reflect_variant_field" {
+            if args.len() != 2 {
+                return Err(self.err(pos.line, pos.col, format!("{name} expects (a ReflectValue, index: int)")));
+            }
+            self.reflect_rv_arg(name, 0, args, scopes)?;
+            self.reflect_int_arg(name, 1, args, scopes, "index")?;
+            return Ok(Some(Type::ReflectValue));
+        }
+        // ---- reflect_set_field(rv, name, value: ReflectValue) ----
+        if name == "reflect_set_field" {
+            if args.len() != 3 {
+                return Err(self.err(
+                    pos.line,
+                    pos.col,
+                    "reflect_set_field expects (a ReflectValue, name: string, value: ReflectValue)".to_string(),
+                ));
+            }
+            self.reflect_rv_arg(name, 0, args, scopes)?;
+            self.reflect_str_arg(name, 1, args, scopes, "name")?;
+            self.reflect_rv_arg(name, 2, args, scopes)?;
+            return Ok(Some(Type::Void));
+        }
+        // Every name in reflection::BUILTIN_NAMES is handled above; reaching
+        // here would mean the two lists drifted apart.
+        Err(self.err(pos.line, pos.col, format!("internal error: reflection builtin '{name}' has no checker rule")))
+    }
+
+    /// Check that argument `i` is a `TypeInfo` (from `type_of`).
+    fn reflect_ti_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes) -> Result<(), Diag> {
+        let t = self.check_expr(&args[i].value, scopes)?;
+        if t != Type::TypeInfo {
+            let p = args[i].value.pos();
+            return Err(self.err(
+                p.line,
+                p.col,
+                format!("argument {} of '{name}' must be a TypeInfo (from type_of(x)), found {t}", i + 1),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check that argument `i` is an `int` (an index) — `what` names it.
+    fn reflect_int_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes, what: &str) -> Result<(), Diag> {
+        let t = self.check_expr(&args[i].value, scopes)?;
+        if t != Type::Int {
+            let p = args[i].value.pos();
+            return Err(self.err(p.line, p.col, format!("{name} {what} must be int, found {t}")));
+        }
+        Ok(())
+    }
+
+    /// Check that argument `i` is a `string` — `what` names it.
+    fn reflect_str_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes, what: &str) -> Result<(), Diag> {
+        let t = self.check_expr(&args[i].value, scopes)?;
+        if t != Type::Str {
+            let p = args[i].value.pos();
+            return Err(self.err(p.line, p.col, format!("{name} {what} must be a string, found {t}")));
+        }
+        Ok(())
+    }
+
+    /// Check that argument `i` is a `ReflectValue` (from `reflect`).
+    fn reflect_rv_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes) -> Result<(), Diag> {
+        let t = self.check_expr(&args[i].value, scopes)?;
+        if t != Type::ReflectValue {
+            let p = args[i].value.pos();
+            return Err(self.err(p.line, p.col, format!("{name} expects a ReflectValue (from reflect(x)), found {t}")));
+        }
+        Ok(())
+    }
+
+    /// Check that argument `i` is a STRUCT value (an enum is `Type::Struct`
+    /// internally too, so the enum table decides): the value-level field
+    /// getters only know plain structs.
+    fn reflect_struct_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes) -> Result<(), Diag> {
+        let p = args[i].value.pos();
+        let t = self.check_expr(&args[i].value, scopes)?;
+        match &t {
+            Type::Struct(s) if !self.enums.contains_key(s) => Ok(()),
+            Type::Struct(s) => Err(self.err(
+                p.line,
+                p.col,
+                format!(
+                    "{name} requires a struct value, found enum {s} (an enum is a handle: read its variant metadata from type_of(v) — variant_count / variant_name / variant_field_* — or box the value with reflect(v))"
+                ),
+            )),
+            other => Err(self.err(p.line, p.col, format!("{name} requires a struct value, found {other}"))),
+        }
+    }
+
+    /// Like `reflect_struct_arg`, and argument `i` must be an LVALUE the
+    /// write can reach (variable, struct field or array element), not a
+    /// temporary. A narrowed nullable root is refused for the same reason
+    /// `addr_of` refuses it: the C slot is the tagged carrier, not the
+    /// struct.
+    fn reflect_struct_lvalue_arg(&mut self, name: &str, i: usize, args: &[Arg], scopes: &mut Scopes) -> Result<(), Diag> {
+        let target = &args[i].value;
+        let p = target.pos();
+        if !target.is_lvalue() {
+            return Err(self.err(
+                p.line,
+                p.col,
+                format!("{name} first argument must be an lvalue (a variable, a struct field or an array element) so the write reaches the caller's value; a temporary has no address"),
+            ));
+        }
+        self.reflect_struct_arg(name, i, args, scopes)?;
+        let mut root = target;
+        loop {
+            match root {
+                Expr::Field { obj, .. } => root = obj,
+                Expr::Index { arr, .. } => root = arr,
+                _ => break,
+            }
+        }
+        if let Expr::Var { name: vname, .. } = root {
+            let declared_opt = matches!(self.narrowed.get(vname), Some(Type::Opt(_)));
+            let shown = scopes.get(vname).cloned();
+            if declared_opt && !matches!(shown, Some(Type::Opt(_))) {
+                return Err(self.err(
+                    p.line,
+                    p.col,
+                    format!(
+                        "cannot write a field of '{vname}' here: it is narrowed to {} in this branch, and a narrowed nullable has no single address (a read is its payload, a write also sets the tag). Work on a plain copy and assign it back, or write the whole value with `{vname} = ...`",
+                        shown.unwrap_or(Type::Void)
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// One argument of a direct call against its parameter (unreleased, A1
@@ -2434,12 +3298,13 @@ impl<'a> Tc<'a> {
                 ));
             }
             _ => {
-                let t = self.check_expr(value, scopes)?;
-                if !assignable(want, &t) {
+                let t = self.check_expr_expected(value, scopes, Some(want))?;
+                if !self.assignable(want, &t) {
+                    let note = self.trait_mismatch_note(want, &t).unwrap_or_default();
                     return Err(self.err(
                         value.pos().line,
                         value.pos().col,
-                        format!("argument {} of '{}' must be {want}, found {t}", i + 1, callee),
+                        format!("argument {} of '{}' must be {want}, found {t}{note}", i + 1, callee),
                     ));
                 }
             }
@@ -2468,6 +3333,17 @@ impl<'a> Tc<'a> {
     /// tagged carrier, so "the value" has no single address — the same
     /// reason `addr_of` refuses one, narrowed or not).
     fn ref_target_type(&mut self, target: &Expr, pos: Pos, scopes: &mut Scopes) -> Result<Type, Diag> {
+        // A lambda captures its free variables BY VALUE (unreleased, C2):
+        // inside its body there is no caller object to name, only the thunk's
+        // private copy. Taking a reference there would silently write to a
+        // copy that disappears when the call returns.
+        if self.lambda_depth > 0 {
+            return Err(self.err(
+                pos.line,
+                pos.col,
+                "`ref` cannot be used inside a lambda: a lambda captures its free variables by value, so a reference there would name the thunk's private copy, not the caller's object (take the reference outside the lambda, or pass a heap handle)",
+            ));
+        }
         if let Expr::Var { name, .. } = target {
             // forwarding: `ref p` passes the pointer on
             if let Some(Type::Ref(inner)) = scopes.get(name).cloned() {
@@ -2533,19 +3409,220 @@ impl<'a> Tc<'a> {
     /// implicit conversion, and admitting a pair that only "unifies" would
     /// mean inventing a conversion rule at exactly the place a reader is
     /// least looking for one.
-    fn check_if_exp(&mut self, then_expr: &Expr, cond: &Expr, else_expr: &Expr, pos: Pos, scopes: &mut Scopes) -> Result<Type, Diag> {
+    fn check_if_exp(
+        &mut self,
+        then_expr: &Expr,
+        cond: &Expr,
+        else_expr: &Expr,
+        pos: Pos,
+        scopes: &mut Scopes,
+        expected: Option<&Type>,
+    ) -> Result<Type, Diag> {
         let ct = self.check_expr(cond, scopes)?;
         if ct != Type::Bool {
             return Err(self.err(pos.line, pos.col, format!("the condition of a conditional expression must be bool, found {ct}")));
         }
-        let tt = self.check_expr(then_expr, scopes)?;
-        let et = self.check_expr(else_expr, scopes)?;
+        let tt = self.check_expr_expected(then_expr, scopes, expected)?;
+        let et = self.check_expr_expected(else_expr, scopes, expected)?;
         if tt != et {
             return Err(self.err(pos.line, pos.col, format!(
                     "both branches of a conditional expression must have the same type, found {tt} and {et}"
                 )));
         }
         Ok(tt)
+    }
+
+    /// Check one `lambda` expression (unreleased, language-gaps C2).
+    ///
+    /// Captures are BY VALUE and fixed at creation time: the lambda's
+    /// environment stores a copy of every outer local its body reads. A
+    /// `ref` variable captures the object it currently names (its value), and
+    /// a narrowed nullable captures the payload the branch sees. This keeps
+    /// Aoxn's value semantics: mutating an outer variable after the lambda is
+    /// created does not change what the closure sees, and the closure cannot
+    /// write back into the caller's frame. A heap handle (dict / set / Vec /
+    /// TVec) still shares its storage, as everywhere else.
+    fn check_lambda(&mut self, expr: &Expr, scopes: &mut Scopes, expected: Option<&Type>) -> Result<Type, Diag> {
+        let Expr::Lambda { params, ret, body, pos } = expr else {
+            return Err(self.err(expr.pos().line, expr.pos().col, "internal: check_lambda on a non-lambda expression"));
+        };
+        let expected_sig: Option<(Vec<Type>, Type, bool)> = match expected {
+            Some(Type::Closure { ret, params }) => Some((params.clone(), (**ret).clone(), false)),
+            Some(Type::FnPtr { ret, params }) => Some((params.clone(), (**ret).clone(), true)),
+            Some(other) => {
+                return Err(self.err(
+                    pos.line,
+                    pos.col,
+                    format!("a lambda has a callable type (`closure(...) -> ...` or `fn(...) -> ...`), so it cannot be used where {other} is expected"),
+                ))
+            }
+            None => None,
+        };
+        if let Some((ep, _, _)) = &expected_sig {
+            if ep.len() != params.len() {
+                return Err(self.err(
+                    pos.line,
+                    pos.col,
+                    format!("lambda has {} parameter(s), but the expected callable takes {}", params.len(), ep.len()),
+                ));
+            }
+        }
+        for (i, p) in params.iter().enumerate() {
+            if params[..i].iter().any(|q| q.name == p.name) {
+                return Err(self.err(p.pos.line, p.pos.col, format!("duplicate lambda parameter '{}'", p.name)));
+            }
+        }
+        let mut param_tys: Vec<Type> = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let annotated = match &p.ty {
+                Some(t) => {
+                    if *t == Type::Void {
+                        return Err(self.err(p.pos.line, p.pos.col, format!("lambda parameter '{}' cannot have type void", p.name)));
+                    }
+                    if contains_ref(t) {
+                        return Err(self.err(
+                            p.pos.line,
+                            p.pos.col,
+                            format!("lambda parameter '{}' cannot be a reference: {REF_NOT_STORED}", p.name),
+                        ));
+                    }
+                    resolve_ty(t, self.structs).map_err(|m| self.err(p.pos.line, p.pos.col, format!("lambda parameter '{}': {m}", p.name)))?;
+                    Some(t.clone())
+                }
+                None => None,
+            };
+            let ty = match (annotated, expected_sig.as_ref()) {
+                (Some(t), Some((ep, _, _))) => {
+                    if t != ep[i] {
+                        return Err(self.err(
+                            p.pos.line,
+                            p.pos.col,
+                            format!("lambda parameter '{}' is {t}, but the expected callable says {}", p.name, ep[i]),
+                        ));
+                    }
+                    t
+                }
+                (Some(t), None) => t,
+                (None, Some((ep, _, _))) => ep[i].clone(),
+                (None, None) => {
+                    return Err(self.err(
+                        p.pos.line,
+                        p.pos.col,
+                        format!(
+                            "cannot infer the type of lambda parameter '{}': give the target a callable type (`f: closure(int) -> int = lambda {}: ...`) or write `lambda ({}: int) -> int: ...`",
+                            p.name, p.name, p.name
+                        ),
+                    ))
+                }
+            };
+            param_tys.push(ty);
+        }
+        let ann_ret: Option<Type> = match ret {
+            Some(t) => {
+                if contains_ref(t) {
+                    return Err(self.err(body.pos().line, body.pos().col, format!("lambda return type cannot be a reference: {REF_NOT_STORED}")));
+                }
+                resolve_ty(t, self.structs).map_err(|m| self.err(pos.line, pos.col, format!("lambda return type: {m}")))?;
+                Some(t.clone())
+            }
+            None => None,
+        };
+        // The free names of the body that are OUTER locals become captures.
+        // Lambda parameters are bound by the lambda itself; globals (functions,
+        // structs, enums) are not captured.
+        let mut free: BTreeSet<String> = BTreeSet::new();
+        let mut bound: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        collect_lambda_free_vars(body, &mut bound, scopes, &mut free);
+        let mut captures: Vec<(String, Type)> = Vec::new();
+        for name in &free {
+            if let Some(outer_ty) = scopes.get(name).cloned() {
+                let cap_ty = match outer_ty {
+                    Type::Ref(inner) => {
+                        self.require_bound(name, *pos)?;
+                        (*inner).clone()
+                    }
+                    other => other,
+                };
+                // using a local inside a lambda counts as reading it (W001)
+                self.local_reads.insert(name.clone());
+                captures.push((name.clone(), cap_ty));
+            }
+        }
+        let mut inner = scopes.clone();
+        for (p, ty) in params.iter().zip(&param_tys) {
+            // A lambda is a nested function scope: its parameters may shadow
+            // an outer local without changing the outer binding.
+            inner.insert(p.name.clone(), ty.clone());
+        }
+        // The body's expected type is the lambda's declared/expected return
+        // type, so a lambda returning a closure can itself use an unannotated
+        // inner lambda: `lambda (n: int) -> closure(int) -> int: lambda x: x + n`.
+        let body_expected: Option<Type> = match (&expected_sig, &ann_ret) {
+            (Some((_, er, _)), _) => Some(er.clone()),
+            (None, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        };
+        self.lambda_depth += 1;
+        let body_res = self.check_expr_expected(body, &mut inner, body_expected.as_ref());
+        self.lambda_depth -= 1;
+        let body_ty = body_res?;
+        let (effective_ret, ty) = match (expected_sig, ann_ret) {
+            (Some((ep, er, raw)), ann) => {
+                if let Some(a) = ann {
+                    if !assignable(&er, &a) {
+                        return Err(self.err(
+                            body.pos().line,
+                            body.pos().col,
+                            format!("lambda returns {a}, but the expected callable returns {er}"),
+                        ));
+                    }
+                }
+                if !assignable(&er, &body_ty) {
+                    return Err(self.err(
+                        body.pos().line,
+                        body.pos().col,
+                        format!("lambda body has type {body_ty}, but the expected return type is {er}"),
+                    ));
+                }
+                let ty = if raw {
+                    if !captures.is_empty() {
+                        let names: Vec<&str> = captures.iter().map(|(n, _)| n.as_str()).collect();
+                        return Err(self.err(
+                            pos.line,
+                            pos.col,
+                            format!(
+                                "this lambda captures {} and cannot be a raw `fn(...) -> ...` function pointer: give the target a `closure(...) -> ...` type instead (a closure carries its environment)",
+                                names.join(", ")
+                            ),
+                        ));
+                    }
+                    Type::FnPtr { ret: Box::new(er.clone()), params: ep.clone() }
+                } else {
+                    Type::Closure { ret: Box::new(er.clone()), params: ep.clone() }
+                };
+                (er, ty)
+            }
+            (None, Some(a)) => {
+                if !assignable(&a, &body_ty) {
+                    return Err(self.err(
+                        body.pos().line,
+                        body.pos().col,
+                        format!("lambda body has type {body_ty}, but its return annotation is {a}"),
+                    ));
+                }
+                (a.clone(), Type::Closure { ret: Box::new(a), params: param_tys.clone() })
+            }
+            (None, None) => {
+                let ty = Type::Closure { ret: Box::new(body_ty.clone()), params: param_tys.clone() };
+                (body_ty, ty)
+            }
+        };
+        let raw = matches!(ty, Type::FnPtr { .. });
+        self.closure_info.insert(
+            expr as *const Expr as usize,
+            ClosureInfo { ty: ty.clone(), params: param_tys, ret: effective_ret, captures, raw },
+        );
+        Ok(ty)
     }
 
     /// `p.name(args)` — resolve the method `Type.name` on the receiver's
@@ -2611,6 +3688,49 @@ impl<'a> Tc<'a> {
         Ok(sig.ret)
     }
 
+    /// Unify one already-checked argument against the generic declaration's
+    /// parameter `i`, with the reference-word diagnostics in one place.
+    fn unify_call_arg(
+        &mut self,
+        name: &str,
+        i: usize,
+        value: &Expr,
+        at: &Type,
+        subst_t: &mut HashMap<String, Type>,
+        len_subst: &mut HashMap<usize, usize>,
+    ) -> Result<(), Diag> {
+        let g = &self.generics[name];
+        // `ref x` handed to a VALUE parameter (unreleased, A1): the word
+        // is the mismatch, so say that rather than "must be T"
+        if matches!(at, Type::Ref(_)) && !matches!(g.params[i].ty, Type::Ref(_)) {
+            return Err(self.err(value.pos().line, value.pos().col, format!(
+                "argument {} of '{}' takes a value, not a reference: remove the `ref`",
+                i + 1,
+                name
+            )));
+        }
+        if !unify(&g.params[i].ty, at, &g.type_params, subst_t, len_subst) {
+            // the one mismatch worth naming: a value handed to a `ref`
+            // parameter is missing the word, not the type
+            if matches!(g.params[i].ty, Type::Ref(_)) && !matches!(at, Type::Ref(_)) {
+                return Err(self.err(value.pos().line, value.pos().col, format!(
+                    "argument {} of '{}' is a reference parameter (`{}`): pass `ref <variable>` so the call shows that the argument may be modified (found a value of type {at})",
+                    i + 1,
+                    name,
+                    g.params[i].ty
+                )));
+            }
+            return Err(self.err(value.pos().line, value.pos().col, format!(
+                "argument {} of '{}' must be {}, found {}",
+                i + 1,
+                name,
+                g.params[i].ty,
+                at
+            )));
+        }
+        Ok(())
+    }
+
     /// unify arguments against the generic declaration, create/reuse the
     /// monomorphized instance, and route codegen to it via call_map
     fn instantiate_call(
@@ -2633,9 +3753,19 @@ impl<'a> Tc<'a> {
                     args.len()
                 )));
         }
-        // check arguments, then unify against declared param types
-        let mut arg_types: Vec<Type> = Vec::with_capacity(args.len());
-        for a in args {
+        // Two passes: check and unify the non-lambda arguments first, so a
+        // lambda argument can take its parameter types from the now-concrete
+        // expected type (`apply(lambda x: x + 1, 3)` with `def apply[T](f:
+        // closure(T) -> T, x: T)` sees T = int before checking the lambda).
+        let mut arg_types: Vec<Option<Type>> = vec![None; args.len()];
+        let mut subst_t: HashMap<String, Type> = HashMap::new();
+        // length-parameter sentinel index -> concrete length, one entry per
+        // `[T; N]`-style parameter actually inferred at the call site
+        let mut len_subst: HashMap<usize, usize> = HashMap::new();
+        for (i, a) in args.iter().enumerate() {
+            if matches!(a.value, Expr::Lambda { .. }) {
+                continue;
+            }
             // a `ref` argument contributes its REFERENCE type (unreleased,
             // A1), so `def swap[T](a: ref T, b: ref T)` unifies `T` with the
             // type of the object named — the same body then serves every type
@@ -2643,54 +3773,42 @@ impl<'a> Tc<'a> {
                 Expr::RefOf { .. } => self.check_ref_of(&a.value, scopes)?,
                 other => self.check_expr(other, scopes)?,
             };
-            arg_types.push(t);
+            self.unify_call_arg(name, i, &a.value, &t, &mut subst_t, &mut len_subst)?;
+            arg_types[i] = Some(t);
         }
-        let mut subst_t: HashMap<String, Type> = HashMap::new();
-        // length-parameter sentinel index -> concrete length, one entry per
-        // `[T; N]`-style parameter actually inferred at the call site
-        let mut len_subst: HashMap<usize, usize> = HashMap::new();
-        for (i, at) in arg_types.iter().enumerate() {
-            let g = &self.generics[name];
-            // `ref x` handed to a VALUE parameter (unreleased, A1): the word
-            // is the mismatch, so say that rather than "must be T"
-            if matches!(at, Type::Ref(_)) && !matches!(g.params[i].ty, Type::Ref(_)) {
-                return Err(self.err(args[i].value.pos().line, args[i].value.pos().col, format!(
-                    "argument {} of '{}' takes a value, not a reference: remove the `ref`",
-                    i + 1,
-                    name
-                )));
+        for (i, a) in args.iter().enumerate() {
+            if !matches!(a.value, Expr::Lambda { .. }) {
+                continue;
             }
-            if !unify(&g.params[i].ty, at, &g.type_params, &mut subst_t, &mut len_subst) {
-                // the one mismatch worth naming: a value handed to a `ref`
-                // parameter is missing the word, not the type
-                if matches!(g.params[i].ty, Type::Ref(_)) && !matches!(at, Type::Ref(_)) {
-                    return Err(self.err(args[i].value.pos().line, args[i].value.pos().col, format!(
-                        "argument {} of '{}' is a reference parameter (`{}`): pass `ref <variable>` so the call shows that the argument may be modified (found a value of type {at})",
-                        i + 1,
-                        name,
-                        g.params[i].ty
-                    )));
-                }
-                return Err(self.err(args[i].value.pos().line, args[i].value.pos().col, format!(
-                    "argument {} of '{}' must be {}, found {}",
-                    i + 1,
-                    name,
-                    g.params[i].ty,
-                    at
-                )));
-            }
+            let expected = {
+                let g = &self.generics[name];
+                let concrete = subst_type(&g.params[i].ty, &subst_t, &len_subst).ok();
+                concrete.filter(|t| !mentions_type_param(t, &g.type_params))
+            };
+            let t = self.check_expr_expected(&a.value, scopes, expected.as_ref())?;
+            self.unify_call_arg(name, i, &a.value, &t, &mut subst_t, &mut len_subst)?;
+            arg_types[i] = Some(t);
         }
         let ret = subst_type(&self.generics[name].ret, &subst_t, &len_subst).map_err(|m| self.err(pos.line, pos.col, m))?;
         let key = mangle(name, &self.generics[name].type_params, &subst_t, &len_subst, &self.generics[name].len_params);
         self.call_map.insert(call_expr as *const Expr as usize, key.clone());
         if !self.done.contains(&key) {
             // `where` constraints (unreleased, language-gaps B5): check the
-            // concrete type bound to each constrained parameter
+            // concrete type bound to each constrained parameter. A capability
+            // (`Eq` `Ord` ...) is checked against the type's operators/protocol
+            // methods; any other name is a `trait` (unreleased, C4 residual)
+            // and the concrete type must have a validated `impl` for it (a
+            // trait value itself satisfies its own trait).
             for (tp, cap) in &self.generics[name].constraints {
                 if let Some(actual) = subst_t.get(tp) {
-                    check_constraint(actual, cap, &self.sigs, self.structs).map_err(|m| self.err(pos.line, pos.col, format!(
-                        "constraint `{tp}: {cap}` of '{name}' is not satisfied by {actual}: {m}"
-                    )))?;
+                    let checked = if self.traits.contains_key(cap) {
+                        check_trait_constraint(actual, cap, self.traits, self.impls)
+                    } else {
+                        check_constraint(actual, cap, &self.sigs, self.structs)
+                    };
+                    checked.map_err(|m| {
+                        self.err(pos.line, pos.col, format!("constraint `{tp}: {cap}` of '{name}' is not satisfied by {actual}: {m}"))
+                    })?;
                 }
             }
             self.done.insert(key.clone());
@@ -2725,6 +3843,14 @@ impl<'a> Tc<'a> {
         pos: Pos,
         scopes: &mut Scopes,
     ) -> Result<Type, Diag> {
+        // a trait name lives in the struct table as an empty entry (so it
+        // resolves as a type); it is not constructible — a trait value comes
+        // from a concrete struct widened into it (unreleased, C4 residual)
+        if self.traits.contains_key(name) {
+            return Err(self.err(pos.line, pos.col, format!(
+                "cannot construct trait '{name}': a trait value comes from a concrete struct that implements it (`impl {name} for SomeStruct:`), e.g. `s: {name} = SomeStruct(...)`"
+            )));
+        }
         // all arguments must be named
         for a in args {
             if a.name.is_none() {
@@ -2736,9 +3862,10 @@ impl<'a> Tc<'a> {
             let fty = layout
                 .field_type(fname)
                 .ok_or_else(|| self.err(a.value.pos().line, a.value.pos().col, format!("struct '{name}' has no field '{fname}'")))?;
-            let t = self.check_expr(&a.value, scopes)?;
-            if !assignable(fty, &t) {
-                return Err(self.err(a.value.pos().line, a.value.pos().col, format!("field '{fname}' of '{name}' must be {fty}, found {t}")));
+            let t = self.check_expr_expected(&a.value, scopes, Some(fty))?;
+            if !self.assignable(fty, &t) {
+                let note = self.trait_mismatch_note(fty, &t).unwrap_or_default();
+                return Err(self.err(a.value.pos().line, a.value.pos().col, format!("field '{fname}' of '{name}' must be {fty}, found {t}{note}")));
             }
         }
         // duplicates (error points at the duplicate argument itself)
@@ -2835,6 +3962,17 @@ fn unify(
             Type::Set(ae) => unify(de, ae, params, subst_t, len_subst),
             _ => false,
         },
+        // closures (unreleased, C2): the signature unifies element-wise. A
+        // raw function pointer also matches a closure parameter (the caller
+        // will wrap it in an environment-less closure).
+        Type::Closure { ret: dr, params: dp } => match actual {
+            Type::Closure { ret: ar, params: ap } | Type::FnPtr { ret: ar, params: ap } => {
+                dp.len() == ap.len()
+                    && dp.iter().zip(ap).all(|(d, a)| unify(d, a, params, subst_t, len_subst))
+                    && unify(dr, ar, params, subst_t, len_subst)
+            }
+            _ => false,
+        },
         _ => declared == actual,
     }
 }
@@ -2873,6 +4011,15 @@ fn subst_type(t: &Type, subst_t: &HashMap<String, Type>, len_subst: &HashMap<usi
         }
         Type::Set(inner) => Ok(Type::Set(Box::new(subst_type(inner, subst_t, len_subst)?))),
         Type::Dict(inner) => Ok(Type::Dict(Box::new(subst_type(inner, subst_t, len_subst)?))),
+        Type::Generator(inner) => Ok(Type::Generator(Box::new(subst_type(inner, subst_t, len_subst)?))),
+        Type::FnPtr { ret, params } => Ok(Type::FnPtr {
+            ret: Box::new(subst_type(ret, subst_t, len_subst)?),
+            params: params.iter().map(|p| subst_type(p, subst_t, len_subst)).collect::<Result<Vec<_>, _>>()?,
+        }),
+        Type::Closure { ret, params } => Ok(Type::Closure {
+            ret: Box::new(subst_type(ret, subst_t, len_subst)?),
+            params: params.iter().map(|p| subst_type(p, subst_t, len_subst)).collect::<Result<Vec<_>, _>>()?,
+        }),
         other => Ok(other.clone()),
     }
 }
@@ -2930,18 +4077,53 @@ fn check_constraint(
     Err(format!("{t} does not satisfy `{cap}`"))
 }
 
+/// Check a `where T: Trait` constraint (unreleased, C4 residual) against the
+/// concrete type bound to T at an instantiation. A concrete struct satisfies
+/// it exactly when a validated `impl Trait for Struct:` exists; a trait value
+/// satisfies its own trait (so a generic function can be called with a
+/// dynamically dispatched value and its body then dispatches on that value).
+fn check_trait_constraint(actual: &Type, trait_name: &str, traits: &TraitTable, impls: &ImplSet) -> Result<(), String> {
+    match actual {
+        Type::Struct(s) if s == trait_name => Ok(()),
+        Type::Struct(s) => {
+            if impls.contains(&(trait_name.to_string(), s.clone())) {
+                Ok(())
+            } else if traits.contains_key(s) {
+                Err(format!(
+                    "trait '{s}' does not implement trait '{trait_name}' (a trait value only satisfies its own trait)"
+                ))
+            } else if traits.contains_key(trait_name) {
+                Err(format!("type {s} does not implement trait '{trait_name}' (add `impl {trait_name} for {s}:`)"))
+            } else {
+                Err(format!("unknown trait '{trait_name}'"))
+            }
+        }
+        other => Err(format!("{other} cannot implement trait '{trait_name}': only a struct can implement a trait")),
+    }
+}
+
 /// may a value of type `actual` be stored where `declared` is expected?
 ///
 /// v0.40.0 added exactly one widening: a `T` (or `None`) goes into a
-/// `T | None` slot. Nothing else is implicit — in particular an `int` never
+/// `T | None` slot. Nothing else is implicit: in particular an `int` never
 /// becomes a `float`, and a `T | None` never becomes a bare `T` (narrow it
-/// with `is None` first).
+/// with `is None` first). C2 adds the fn-pointer -> closure coercion.
 fn assignable(declared: &Type, actual: &Type) -> bool {
     if declared == actual {
         return true;
     }
     match declared {
         Type::Opt(inner) => matches!(actual, Type::None) || **inner == *actual,
+        // A named function is a raw C pointer; a closure value is `{code,
+        // env}`. A raw function can be wrapped without an environment, so
+        // `fn(...) -> ...` coerces into `closure(...) -> ...` of the SAME
+        // signature. The reverse is not allowed: a capturing closure cannot
+        // become a bare C function pointer.
+        Type::Closure { ret: dr, params: dp } => match actual {
+            Type::FnPtr { ret: ar, params: ap } => dr == ar && dp == ap,
+            Type::Closure { ret: ar, params: ap } => dr == ar && dp == ap,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -2975,7 +4157,41 @@ fn has_generic_len(t: &Type) -> bool {
         Type::Array { elem, len } => is_generic_len(*len) || has_generic_len(elem),
         Type::Tuple(elems) => elems.iter().any(has_generic_len),
         Type::Ref(inner) => has_generic_len(inner),
-        Type::Set(inner) | Type::Dict(inner) | Type::Opt(inner) => has_generic_len(inner),
+        Type::Set(inner) | Type::Dict(inner) | Type::Opt(inner) | Type::Generator(inner) => has_generic_len(inner),
+        Type::FnPtr { ret, params } | Type::Closure { ret, params } => {
+            has_generic_len(ret) || params.iter().any(has_generic_len)
+        }
+        _ => false,
+    }
+}
+
+/// Does `t` still mention one of the generic declaration's type parameters?
+/// Used by `instantiate_call` to decide whether an expected closure type is
+/// concrete enough to give an unannotated lambda its parameter types.
+fn mentions_type_param(t: &Type, type_params: &[String]) -> bool {
+    match t {
+        Type::Struct(n) => type_params.iter().any(|p| p == n),
+        Type::Opt(i) | Type::Dict(i) | Type::Set(i) | Type::Ref(i) => mentions_type_param(i, type_params),
+        Type::Array { elem, .. } => mentions_type_param(elem, type_params),
+        Type::Tuple(elems) => elems.iter().any(|e| mentions_type_param(e, type_params)),
+        Type::FnPtr { ret, params } | Type::Closure { ret, params } => {
+            mentions_type_param(ret, type_params) || params.iter().any(|p| mentions_type_param(p, type_params))
+        }
+        Type::Generator(inner) => mentions_type_param(inner, type_params),
+        _ => false,
+    }
+}
+
+/// Does `t` mention a closure or raw function pointer? Expected-type
+/// propagation into array/dict/tuple literals is used only for these: the
+/// older inference paths keep their exact diagnostics for everything else.
+fn mentions_callable(t: &Type) -> bool {
+    match t {
+        Type::Closure { .. } | Type::FnPtr { .. } => true,
+        Type::Opt(i) | Type::Dict(i) | Type::Set(i) | Type::Ref(i) => mentions_callable(i),
+        Type::Array { elem, .. } => mentions_callable(elem),
+        Type::Tuple(elems) => elems.iter().any(mentions_callable),
+        Type::Generator(inner) => mentions_callable(inner),
         _ => false,
     }
 }
@@ -2984,7 +4200,7 @@ fn has_generic_len(t: &Type) -> bool {
 /// answer is "yes" for every type with a plain C value representation that a
 /// variable can simply hold.
 fn is_refable(t: &Type) -> bool {
-    matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str | Type::Struct(_) | Type::Array { .. } | Type::Tuple(_))
+    matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str | Type::Struct(_) | Type::Array { .. } | Type::Tuple(_) | Type::Closure { .. })
 }
 
 /// why a value of type `t` cannot be named by a reference (unreleased, A1)
@@ -2992,10 +4208,12 @@ fn unrefable_why(t: &Type) -> &'static str {
     match t {
         Type::Dict(_) => "a dict is already a shared handle (every copy sees the same entries), so passing it by value already shares it",
         Type::Set(_) => "a set is already a shared handle (every copy sees the same elements), so passing it by value already shares it",
+        Type::Generator(_) => "a generator is already a shared handle (every copy resumes the same iteration), so passing it by value already shares it",
         Type::Opt(_) | Type::None => "a nullable slot is a tagged carrier, not the value — bind the value to a plain local first (`v = x` inside an `is not None` branch)",
         Type::FnPtr { .. } => "a function pointer is a plain value (its raw address is to_int(f))",
         Type::Void => "void has no value to name",
-        _ => "only an int, float, bool, string, struct, array or tuple value can be named",
+        Type::TypeInfo | Type::ReflectValue => "a reflection handle is a plain pointer value: copy the binding instead of taking a reference to it",
+        _ => "only an int, float, bool, string, struct, array, tuple or closure value can be named",
     }
 }
 
@@ -3005,9 +4223,9 @@ fn unrefable_why(t: &Type) -> &'static str {
 fn contains_ref(t: &Type) -> bool {
     match t {
         Type::Ref(_) => true,
-        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) | Type::Set(elem) => contains_ref(elem),
+        Type::Array { elem, .. } | Type::Opt(elem) | Type::Dict(elem) | Type::Set(elem) | Type::Generator(elem) => contains_ref(elem),
         Type::Tuple(elems) => elems.iter().any(contains_ref),
-        Type::FnPtr { ret, params } => contains_ref(ret) || params.iter().any(contains_ref),
+        Type::FnPtr { ret, params } | Type::Closure { ret, params } => contains_ref(ret) || params.iter().any(contains_ref),
         _ => false,
     }
 }
@@ -3024,6 +4242,108 @@ const REF_NOT_STORED: &str =
 /// counting the prefix is exact.
 fn required_arity(params: &[Param]) -> usize {
     params.iter().take_while(|p| p.default.is_none()).count()
+}
+
+/// The outer locals an expression reads without binding them (unreleased,
+/// language-gaps C2). Used by `check_lambda` to decide what goes into the
+/// closure's environment. Parameters of nested lambdas and comprehension
+/// variables are bound where they appear; a name that is not in `scopes` is a
+/// global (function / struct / enum / builtin) and is never captured.
+fn collect_lambda_free_vars(e: &Expr, bound: &mut Vec<String>, scopes: &Scopes, out: &mut BTreeSet<String>) {
+    let is_free = |name: &str, bound: &[String]| !bound.iter().any(|b| b == name) && scopes.contains_key(name);
+    match e {
+        Expr::Var { name, .. } => {
+            if is_free(name, bound) {
+                out.insert(name.clone());
+            }
+        }
+        Expr::Call { name, args, .. } => {
+            // a call to a local closure / function pointer names that local
+            if is_free(name, bound) {
+                out.insert(name.clone());
+            }
+            for a in args {
+                collect_lambda_free_vars(&a.value, bound, scopes, out);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            collect_lambda_free_vars(recv, bound, scopes, out);
+            for a in args {
+                collect_lambda_free_vars(&a.value, bound, scopes, out);
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => {
+            collect_lambda_free_vars(expr, bound, scopes, out)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_lambda_free_vars(lhs, bound, scopes, out);
+            collect_lambda_free_vars(rhs, bound, scopes, out);
+        }
+        Expr::Index { arr, idx, .. } => {
+            collect_lambda_free_vars(arr, bound, scopes, out);
+            collect_lambda_free_vars(idx, bound, scopes, out);
+        }
+        Expr::Slice { base, from, to, .. } => {
+            collect_lambda_free_vars(base, bound, scopes, out);
+            if let Some(x) = from {
+                collect_lambda_free_vars(x, bound, scopes, out);
+            }
+            if let Some(x) = to {
+                collect_lambda_free_vars(x, bound, scopes, out);
+            }
+        }
+        Expr::IfExp { then_expr, cond, else_expr, .. } => {
+            collect_lambda_free_vars(then_expr, bound, scopes, out);
+            collect_lambda_free_vars(cond, bound, scopes, out);
+            collect_lambda_free_vars(else_expr, bound, scopes, out);
+        }
+        Expr::Field { obj, .. } => collect_lambda_free_vars(obj, bound, scopes, out),
+        Expr::ArrayLit { elems, .. } | Expr::TupleLit { elems, .. } => {
+            for x in elems {
+                collect_lambda_free_vars(x, bound, scopes, out);
+            }
+        }
+        Expr::ArrayRep { elem, .. } => collect_lambda_free_vars(elem, bound, scopes, out),
+        Expr::DictLit { entries, .. } => {
+            for (k, v) in entries {
+                collect_lambda_free_vars(k, bound, scopes, out);
+                collect_lambda_free_vars(v, bound, scopes, out);
+            }
+        }
+        Expr::SetLit { elems, .. } => {
+            for x in elems {
+                collect_lambda_free_vars(x, bound, scopes, out);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_lambda_free_vars(v, bound, scopes, out);
+            }
+        }
+        Expr::Comp { key, expr, iter, cond, var, .. } => {
+            collect_lambda_free_vars(iter, bound, scopes, out);
+            bound.push(var.clone());
+            if let Some(k) = key {
+                collect_lambda_free_vars(k, bound, scopes, out);
+            }
+            collect_lambda_free_vars(expr, bound, scopes, out);
+            if let Some(c) = cond {
+                collect_lambda_free_vars(c, bound, scopes, out);
+            }
+            bound.pop();
+        }
+        Expr::Lambda { params, body, .. } => {
+            let n = params.len();
+            for p in params {
+                bound.push(p.name.clone());
+            }
+            collect_lambda_free_vars(body, bound, scopes, out);
+            for _ in 0..n {
+                bound.pop();
+            }
+        }
+        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..) | Expr::NoneLit(_) | Expr::SizeOf { .. } => {}
+    }
 }
 
 /// The first variable an expression names that `is_forbidden` accepts, for
@@ -3054,6 +4374,13 @@ fn first_var_naming(e: &Expr, is_forbidden: &dyn Fn(&str) -> bool) -> Option<Str
             .find_map(|(k, v)| first_var_naming(k, is_forbidden).or_else(|| first_var_naming(v, is_forbidden))),
         Expr::SetLit { elems, .. } => elems.iter().find_map(|e| first_var_naming(e, is_forbidden)),
         Expr::StructLit { fields, .. } => fields.iter().find_map(|(_, v)| first_var_naming(v, is_forbidden)),
+        // A lambda's own parameters are bound inside its body; any other
+        // name it reads is still evaluated where the lambda is created, so
+        // the same default-value rule applies.
+        Expr::Lambda { params, body, .. } => {
+            let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+            first_var_naming(body, &|n| !names.contains(&n) && is_forbidden(n))
+        }
         Expr::Call { args, .. } => args.iter().find_map(|a| first_var_naming(&a.value, is_forbidden)),
         // `p.norm(x)`: the receiver and the explicit arguments; the method
         // name is a type member, never a variable
@@ -3126,6 +4453,7 @@ fn subst_stmt_types(
             subst_expr(expr, subst_t, len_subst, len_params)?;
             subst_block_types(body, subst_t, len_subst, len_params)
         }
+        Stmt::Yield { expr, .. } => subst_expr(expr, subst_t, len_subst, len_params),
         _ => Ok(()),
     }
 }
@@ -3220,6 +4548,17 @@ fn subst_expr(
             }
         }
         Expr::Cast { expr, .. } => subst_expr(expr, subst_t, len_subst, len_params)?,
+        Expr::Lambda { params, ret, body, .. } => {
+            for p in params {
+                if let Some(t) = &mut p.ty {
+                    *t = subst_type(t, subst_t, len_subst)?;
+                }
+            }
+            if let Some(r) = ret {
+                *r = subst_type(r, subst_t, len_subst)?;
+            }
+            subst_expr(body, subst_t, len_subst, len_params)?;
+        }
         _ => {}
     }
     Ok(())
@@ -3268,6 +4607,7 @@ fn type_slug(t: &Type) -> String {
         Type::Opt(inner) => format!("n{}", type_slug(inner)),
         Type::Dict(inner) => format!("d{}", type_slug(inner)),
         Type::Set(inner) => format!("e{}", type_slug(inner)),
+        Type::Generator(inner) => format!("g{}", type_slug(inner)),
         // a reference to T is `r` + T's slug: `swap[T](a: ref T)` and a
         // by-value twin never share an instance name
         Type::Ref(inner) => format!("r{}", type_slug(inner)),
@@ -3275,6 +4615,11 @@ fn type_slug(t: &Type) -> String {
         Type::Struct(n) => format!("s_{n}"),
         // `Any` has one runtime representation for every element type
         Type::Any => "y".into(),
+        // the reflection handles (unreleased, language-gaps A4) are pointers;
+        // each gets its own generic-instance slug so `show[T](x: T)` over
+        // `TypeInfo` and over `int` never share an instance name
+        Type::TypeInfo => "ti".into(),
+        Type::ReflectValue => "ry".into(),
         // two structurally equal tuples ARE the same type, so the slug has to
         // be built from the element slugs
         Type::Tuple(elems) => {
@@ -3296,10 +4641,345 @@ fn type_slug(t: &Type) -> String {
             }
             slug
         }
+        // A closure is part of a generic instance's identity exactly like a
+        // function pointer: `closure(int) -> int` and `closure(string) -> int`
+        // are different types.
+        Type::Closure { ret, params } => {
+            let mut slug = format!("cl_{}", type_slug(ret));
+            for p in params {
+                slug.push('_');
+                slug.push_str(&type_slug(p));
+            }
+            slug
+        }
     }
 }
 
 // ---- struct table construction ----
+
+/// the eight builtin `where` capabilities (unreleased, B5). Any other name in
+/// a `where` clause must be a declared `trait` (unreleased, C4 residual).
+fn is_capability(name: &str) -> bool {
+    matches!(name, "Eq" | "Ord" | "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Neg" | "Print")
+}
+
+/// Collect `trait Name:` declarations into a `TraitTable` (unreleased, C4
+/// residual). Traits share the type-name space with structs and enums: every
+/// trait name is FIRST reserved as an empty `StructTable` entry, so a
+/// trait-typed value is an ordinary `Type::Struct(trait)` handle that can sit
+/// in a field, array, nullable or generic, and signatures that mention the
+/// trait (including each method's `self: <Trait>`) resolve through the same
+/// `resolve_ty` every other annotation uses.
+///
+/// The contract is validated here, at the declaration:
+///   * the name is not a builtin capability and not already a struct/enum;
+///   * at least one method (an empty trait has no vtable to dispatch through);
+///   * method names are unique in the trait;
+///   * the first parameter is the receiver `self: <Trait>`;
+///   * no default values, no `ref` parameters or return, no void parameter;
+///   * every parameter/return type resolves.
+/// The method ORDER is the runtime vtable slot order.
+/// Names of the `trait` declarations, validated before anything else: a
+/// duplicate trait name and a name reserved for a builtin `where` capability
+/// are rejected here. The names themselves are reserved in the struct table by
+/// `collect_structs_with_enums` (so a struct FIELD may have a trait type — the
+/// field pass then resolves it like any other type name).
+fn check_trait_names(decls: &[TraitDecl]) -> Result<(), Diag> {
+    let mut seen: Vec<&str> = Vec::new();
+    for t in decls {
+        if seen.contains(&t.name.as_str()) {
+            return Err(Diag::at("type", t.pos.file, t.pos.line, t.pos.col, format!("trait '{}' is defined more than once", t.name)));
+        }
+        if is_capability(&t.name) {
+            return Err(Diag::at(
+                "type",
+                t.pos.file,
+                t.pos.line,
+                t.pos.col,
+                format!("trait name '{}' is reserved for a builtin `where` capability; choose another name", t.name),
+            ));
+        }
+        seen.push(&t.name);
+    }
+    Ok(())
+}
+
+/// Collect `trait Name:` declarations into a `TraitTable` (unreleased, C4
+/// residual). Traits share the type-name space with structs and enums: the
+/// trait names were already reserved as EMPTY `StructTable` entries by
+/// `collect_structs_with_enums`, so a trait-typed value is an ordinary
+/// `Type::Struct(trait)` handle that can sit in a field, array, nullable or
+/// generic, and signatures that mention the trait (including each method's
+/// `self: <Trait>`) resolve through the same `resolve_ty` every other
+/// annotation uses.
+///
+/// The contract is validated here, at the declaration:
+///   * at least one method (an empty trait has no vtable to dispatch through);
+///   * method names are unique in the trait;
+///   * the first parameter is the receiver `self: <Trait>`;
+///   * no default values, no `ref` parameters or return, no void parameter;
+///   * every parameter/return type resolves.
+/// The method ORDER is the runtime vtable slot order.
+fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTable, Diag> {
+    let mut table: TraitTable = HashMap::default();
+    for t in decls {
+        table.insert(t.name.clone(), TraitInfo { methods: Vec::new() });
+    }
+    for t in decls {
+        let mut methods: Vec<TraitMethod> = Vec::new();
+        for m in &t.methods {
+            if methods.iter().any(|x| x.name == m.name) {
+                return Err(Diag::at("type", m.pos.file, m.pos.line, m.pos.col, format!("trait '{}' declares method '{}' more than once", t.name, m.name)));
+            }
+            let Some(first) = m.params.first() else {
+                return Err(Diag::at(
+                    "type",
+                    m.pos.file,
+                    m.pos.line,
+                    m.pos.col,
+                    format!("trait method '{}.{}' needs a receiver parameter: write `def {}(self: {}, ...) -> ...`", t.name, m.name, m.name, t.name),
+                ));
+            };
+            if first.ty != Type::Struct(t.name.clone()) {
+                return Err(Diag::at(
+                    "type",
+                    first.pos.file,
+                    first.pos.line,
+                    first.pos.col,
+                    format!(
+                        "trait method '{}.{}' must take the trait itself as its receiver (`self: {}`), found `{}: {}`",
+                        t.name, m.name, t.name, first.name, first.ty
+                    ),
+                ));
+            }
+            for (i, p) in m.params.iter().enumerate() {
+                if m.params[..i].iter().any(|q| q.name == p.name) {
+                    return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("duplicate parameter '{}' in trait method '{}.{}'", p.name, t.name, m.name)));
+                }
+                if p.default.is_some() {
+                    return Err(Diag::at(
+                        "type",
+                        p.pos.file,
+                        p.pos.line,
+                        p.pos.col,
+                        format!(
+                            "a trait method cannot have a default parameter value (found '{}' in '{}.{}'): every impl must match the declared arity",
+                            p.name, t.name, m.name
+                        ),
+                    ));
+                }
+                if p.ty == Type::Void {
+                    return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("parameter '{}' of trait method '{}.{}' cannot have type void", p.name, t.name, m.name)));
+                }
+                if contains_ref(&p.ty) {
+                    return Err(Diag::at(
+                        "type",
+                        p.pos.file,
+                        p.pos.line,
+                        p.pos.col,
+                        format!("a trait method cannot take a reference parameter ('{}'): a reference is non-escaping and cannot cross a dynamic dispatch call", p.name),
+                    ));
+                }
+                resolve_ty(&p.ty, structs).map_err(|msg| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, msg))?;
+            }
+            if contains_ref(&m.ret) {
+                return Err(Diag::at("type", m.pos.file, m.pos.line, m.pos.col, format!("trait method '{}.{}' cannot return a reference", t.name, m.name)));
+            }
+            resolve_ty(&m.ret, structs).map_err(|msg| Diag::at("type", m.pos.file, m.pos.line, m.pos.col, msg))?;
+            methods.push(TraitMethod {
+                name: m.name.clone(),
+                params: m.params[1..].iter().map(|p| (p.name.clone(), p.ty.clone())).collect(),
+                ret: m.ret.clone(),
+                pos: m.pos,
+            });
+        }
+        table.get_mut(&t.name).unwrap().methods = methods;
+    }
+    Ok(table)
+}
+
+/// Structural validation of every `impl Trait for Type:` block (unreleased,
+/// C4 residual): the trait is declared, the target is a concrete struct (not
+/// a trait, not an enum, not an unknown name), and a trait is implemented at
+/// most once per struct. Run BEFORE pass 1 so a duplicate impl is reported as
+/// a duplicate IMPL (not as a duplicate `<Type>.<method>` function), and an
+/// unknown target as an impl-target error.
+fn check_impl_targets(
+    decls: &[ImplDecl],
+    traits: &TraitTable,
+    structs: &StructTable,
+    enums: &EnumTable,
+) -> Result<(), Diag> {
+    let mut seen: ImplSet = HashSet::default();
+    for imp in decls {
+        let (tr, ty) = (&imp.trait_name, &imp.type_name);
+        let diag = |file: u32, line: usize, col: usize, msg: String| Diag::at("type", file, line, col, msg);
+        if !traits.contains_key(tr) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("impl of unknown trait '{tr}' for '{ty}': declare `trait {tr}:` (or import it) before implementing it"),
+            ));
+        }
+        if traits.contains_key(ty) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("a trait cannot implement another trait (`impl {tr} for {ty}`): implement {tr} for a struct instead"),
+            ));
+        }
+        if enums.contains_key(ty) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("only a struct can implement a trait: '{ty}' is an enum (an enum value is already a heap handle — `match` on it instead)"),
+            ));
+        }
+        if !structs.contains_key(ty) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("impl target '{ty}' is not a known struct type: `impl {tr} for {ty}:` needs a struct declared in this program or imported"),
+            ));
+        }
+        if !seen.insert((tr.clone(), ty.clone())) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("duplicate impl of trait '{tr}' for type '{ty}': a trait is implemented at most once per struct"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate every `impl Trait for Type:` block (unreleased, C4 residual)
+/// against the trait and the signatures pass 1 collected. The impl's methods
+/// are already ordinary `<Type>.<name>` functions in `sigs`; this pass proves
+/// the block is a COMPLETE, EXACT implementation:
+///
+///   * the trait is declared; the target is a concrete struct (not a trait,
+///     not an enum, not an unknown name);
+///   * a trait is implemented at most once per struct (duplicate impl);
+///   * every trait method is implemented, and nothing the trait does not
+///     declare is (a block may only contain the trait's methods — extra
+///     behavior is an ordinary `def Type.name` outside the block);
+///   * each method takes `self: <Type>` first, has no defaults, and matches
+///     the trait's explicit parameter types and return type exactly.
+fn collect_impls(
+    decls: &[ImplDecl],
+    traits: &TraitTable,
+    structs: &StructTable,
+    enums: &EnumTable,
+    sigs: &SigMap,
+) -> Result<ImplSet, Diag> {
+    check_impl_targets(decls, traits, structs, enums)?;
+    let mut set: ImplSet = HashSet::default();
+    for imp in decls {
+        let (tr, ty) = (&imp.trait_name, &imp.type_name);
+        let diag = |file: u32, line: usize, col: usize, msg: String| Diag::at("type", file, line, col, msg);
+        let tinfo = traits.get(tr).expect("validated by check_impl_targets");
+        set.insert((tr.clone(), ty.clone()));
+        // a method the trait does not declare is not part of the contract
+        for (mname, mpos) in &imp.methods {
+            if !tinfo.methods.iter().any(|m| &m.name == mname) {
+                let declared: Vec<String> = tinfo.methods.iter().map(|m| m.name.clone()).collect();
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!(
+                        "method '{mname}' in `impl {tr} for {ty}` is not declared by trait '{tr}' (trait methods: {}); put extra behavior in an ordinary `def {ty}.{mname}(...)` outside the impl block",
+                        declared.join(", ")
+                    ),
+                ));
+            }
+        }
+        // every trait method must be present with the exact signature
+        for tm in &tinfo.methods {
+            let Some((_, mpos)) = imp.methods.iter().find(|(n, _)| n == &tm.name) else {
+                return Err(diag(
+                    imp.pos.file,
+                    imp.pos.line,
+                    imp.pos.col,
+                    format!(
+                        "impl of trait '{tr}' for '{ty}' is missing method '{}': add `def {}(self: {ty}, ...) -> ...` to the impl block",
+                        tm.name, tm.name
+                    ),
+                ));
+            };
+            let fname = format!("{ty}.{}", tm.name);
+            let Some(sig) = sigs.get(&fname) else {
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!("internal error: impl method '{fname}' was not registered as a function signature"),
+                ));
+            };
+            // the expected and actual signatures, spelled the way the source does
+            let mut exp_parts: Vec<String> = vec![format!("self: {ty}")];
+            for (n, t) in &tm.params {
+                exp_parts.push(format!("{n}: {t}"));
+            }
+            let expected = format!("def {}({}) -> {}", tm.name, exp_parts.join(", "), tm.ret);
+            let mut got_parts: Vec<String> = Vec::new();
+            for (i, t) in sig.params.iter().enumerate() {
+                let pn = if i == 0 {
+                    "self".to_string()
+                } else {
+                    tm.params.get(i - 1).map(|(n, _)| n.clone()).unwrap_or_else(|| format!("arg{i}"))
+                };
+                got_parts.push(format!("{pn}: {t}"));
+            }
+            let found = format!("def {}({}) -> {}", tm.name, got_parts.join(", "), sig.ret);
+            if sig.params.first() != Some(&Type::Struct(ty.clone())) {
+                let got = sig
+                    .params
+                    .first()
+                    .map(|t| format!("{t}"))
+                    .unwrap_or_else(|| "no parameters".to_string());
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!(
+                        "method '{}' of `impl {tr} for {ty}` must take `self: {ty}` as its first parameter, found {got}",
+                        tm.name
+                    ),
+                ));
+            }
+            if sig.required != sig.params.len() {
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!(
+                        "method '{}' of `impl {tr} for {ty}` cannot have default parameter values: trait '{tr}' fixes the signature `{expected}`",
+                        tm.name
+                    ),
+                ));
+            }
+            let expected_params: Vec<Type> = std::iter::once(Type::Struct(ty.clone()))
+                .chain(tm.params.iter().map(|(_, t)| t.clone()))
+                .collect();
+            if sig.params != expected_params || sig.ret != tm.ret {
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!("method '{}' of `impl {tr} for {ty}` does not match trait '{tr}': expected `{expected}`, found `{found}`", tm.name),
+                ));
+            }
+        }
+    }
+    Ok(set)
+}
 
 /// Collect the `enum` declarations into an `EnumTable` (unreleased,
 /// language-gaps B1). A variant's fields are positional; their declared
@@ -3348,7 +5028,7 @@ std::thread_local! {
     static STRUCT_CYCLE_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl]) -> Result<StructTable, Diag> {
+fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl], trait_decls: &[TraitDecl]) -> Result<StructTable, Diag> {
     let mut table: StructTable = HashMap::default();
 
     // pass 1: reserve all names (allows forward references between structs).
@@ -3366,6 +5046,16 @@ fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl]) -> 
             return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("'{}' is already defined as a struct or enum", e.name)));
         }
         table.insert(e.name.clone(), StructInfo::new(Vec::new()));
+    }
+    // A trait name is a TYPE name and is reserved the same way — before the
+    // field pass below, so `struct Scene: main: Shape` resolves (unreleased,
+    // C4 residual). Its entry stays empty: a trait value is a box handle, not
+    // a by-value field, and the cycle pass leaves it alone.
+    for t in trait_decls {
+        if table.contains_key(&t.name) {
+            return Err(Diag::at("type", t.pos.file, t.pos.line, t.pos.col, format!("'{}' is already defined as a struct or enum", t.name)));
+        }
+        table.insert(t.name.clone(), StructInfo::new(Vec::new()));
     }
 
     // pass 2: resolve field types
@@ -3449,7 +5139,7 @@ mod struct_cycle_tests {
 
     /// the cycle tests predate `enum` declarations and only build structs
     fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
-        collect_structs_with_enums(decls, &[])
+        collect_structs_with_enums(decls, &[], &[])
     }
 
     fn declarations(edges: &[Vec<usize>], order: &[usize]) -> Vec<StructDecl> {
@@ -3587,7 +5277,15 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
             }
             resolve_ty_at(inner, structs, false)
         }
-        Type::Int | Type::Float | Type::Bool | Type::Str | Type::Void | Type::None | Type::Any => Ok(()),
+        Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Str
+        | Type::Void
+        | Type::None
+        | Type::Any
+        | Type::TypeInfo
+        | Type::ReflectValue => Ok(()),
         // an enum name shares the struct table (it is reserved there empty),
         // so a `Type::Struct(enum_name)` resolves the same way
         Type::Array { elem, .. } => resolve_ty_at(elem, structs, false),
@@ -3623,6 +5321,15 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
                 resolve_ty_at(inner, structs, false)
             }
         }
+        Type::Generator(inner) => {
+            if **inner == Type::Void {
+                return Err("void cannot be a generator element type".into());
+            }
+            if contains_ref(inner) {
+                return Err(REF_NOT_STORED.into());
+            }
+            resolve_ty_at(inner, structs, false)
+        }
         Type::Struct(name) => {
             if structs.contains_key(name) {
                 Ok(())
@@ -3630,10 +5337,35 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
                 Err(format!("unknown type '{name}'"))
             }
         }
-        // function-pointer types are never spelled in an annotation (the
-        // surface grammar has no `fn` type yet), so they can only arrive here
-        // synthesized — and there is nothing to resolve.
-        Type::FnPtr { .. } => Ok(()),
+        // function-pointer types are checked for a `ref` (which cannot be
+        // carried through an indirect call) and then resolved element-wise.
+        Type::FnPtr { ret, params } => {
+            if contains_ref(ret) || params.iter().any(contains_ref) {
+                return Err(REF_NOT_STORED.into());
+            }
+            for p in params {
+                if *p == Type::Void {
+                    return Err("void cannot be a function-pointer parameter type".into());
+                }
+                resolve_ty_at(p, structs, false)?;
+            }
+            resolve_ty_at(ret, structs, false)
+        }
+        // `closure(A, ...) -> R` (unreleased, C2): an environment-carrying
+        // callable. No `ref` may be stored in its signature (a closure can
+        // outlive the call that created it), and a parameter cannot be void.
+        Type::Closure { ret, params } => {
+            if contains_ref(ret) || params.iter().any(contains_ref) {
+                return Err(REF_NOT_STORED.into());
+            }
+            for p in params {
+                if *p == Type::Void {
+                    return Err("void cannot be a closure parameter type".into());
+                }
+                resolve_ty_at(p, structs, false)?;
+            }
+            resolve_ty_at(ret, structs, false)
+        }
     }
 }
 
@@ -3716,6 +5448,7 @@ pub(crate) fn stmt_pos(s: &Stmt) -> Pos {
         | Stmt::Try { pos, .. }
         | Stmt::With { pos, .. }
         | Stmt::Match { pos, .. }
+        | Stmt::Yield { pos, .. }
         | Stmt::Return { pos, .. } => *pos,
         Stmt::Pass => Pos { line: 0, col: 0, file: u32::MAX },
         Stmt::ExprStmt { expr } => expr.pos(),
@@ -3769,9 +5502,3 @@ fn op_str(op: BinOp) -> &'static str {
         Or => "||",
     }
 }
-
-
-
-
-
-

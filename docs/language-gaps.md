@@ -18,17 +18,17 @@
 |---|---|---|
 | **A1** ~~没有引用类型~~ —— **unreleased 已落地**（显式、不可逃逸的 `ref` 参数/绑定；值语义仍是默认） | 全值语义，没有 `&T` | 一切「共享可变对象」的**非句柄**形态、push 后递归的 `Vec` 助手、swap/out 参数 |
 | **A2** ~~没有 `sizeof`、不能取结构体地址~~ —— **unreleased 已落地**（`sizeof(T)` + `addr_of(x)` + `stdlib/tvec` 的 `TVec`） | 容器只能装 8 字节槽 | 所有非槽位类型的容器（结构体 / 元组 / 嵌套列表） |
-| **A3** 没有 GC，拼接与 dict 泄漏 | 只增不减 | 长驻进程（web 框架） |
-| **A4** 没有反射 | 无法在运行期问「这是什么」 | pickle、ORM、fixture 注入 |
+| **A3** ~~没有 GC，拼接与 dict 泄漏~~ —— **unreleased 部分解决**：`stdlib/arena.ax` 提供 `with` 自动释放 / `arena_reset` 的 opt-in 区域分配；普通 `+`、f-string、`dict` 等仍泄漏，**无自动 GC** | 只增不减 | 长驻进程（web 框架）可通过 per-request arena 限定峰值；语言级自动回收仍缺 |
+| **A4** ~~没有反射~~ —— **unreleased 已落地**（`TypeInfo` / `ReflectValue` 运行时描述符 + 49 个内建，字段/变体/函数签名查询、运行期字段读写、通用序列化） | 无法在运行期问「这是什么」 | pickle、ORM、fixture 注入；通用 JSON 序列化/对象映射 |
 | **B1** ~~没有 `enum` / 可标记联合 / `Any`~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
 | **B2** ~~`dict[V]` 单值类型 + **O(n) 查找**~~ —— **unreleased 已落地**（每类型开放寻址索引；单值类型不变） | 「一个设置表，不是一个数据库」 | 大规模映射（会话、路由表、词表） |
 | **B3** ~~没有元组 / 多返回值~~ —— **unreleased 已落地**（Rust 编译器；`(A, B)` 类型、`a, b = f()` 解构） | `def f() -> int` 只能返回一个 | 大量自然的 API 形态 |
 | **B4** 没有命名空间，`import` 全部合并 | 重名是**硬错误** | 46 个模块的规模化（**v0.43.0 已解决**） |
 | **B5** ~~泛型只按 (类型, 长度) 单态化，无约束~~ —— **unreleased 已落地**（多长度参数 `[T; N]`/`[T; M]` + `where T: Ord` 约束） | 长度是类型的一部分 | 通用容器、numpy 分发 |
 | **C1** ~~extern 拒绝 fn-ptr 参数~~ —— **unreleased 已闭合**（`fn(...) -> ...` 参数就是真正的 C 函数指针） | ~~但有逃生口（见 §3）~~ | ~~线程~~ ——实际不挡；`qsort` 等回调 C API 直接可调 |
-| **C2** 没有闭包 / lambda | 函数指针只指顶层函数 | 回调生态、装饰器 |
-| **C3** 没有 `yield` / 生成器 | | itertools 惰性、游标 |
-| **C4** ~~没有类 / 方法 / 接口~~ —— **unreleased 落地了方法（struct 方法）**；trait/接口未做（Rust 编译器专有） | | unittest fixture、ORM 实体、多态 |
+| **C2** ~~没有闭包 / lambda~~ —— **unreleased 已落地**（`closure(...) -> ...` + `lambda` 表达式，按值捕获；`fn` 仍是裸 C 函数指针） | 函数指针只指顶层函数 | 回调生态、携带上下文的高阶函数；装饰器仍未做 |
+| **C3** ~~没有 `yield` / 生成器~~ —— **unreleased 已落地**（`generator[T]` + `yield` + `for` / `next(g)`，真正的可恢复惰性帧；Rust 编译器专有） | | itertools 惰性、游标、惰性解析器 |
+| **C4** ~~没有类 / 方法 / 接口~~ —— **unreleased 落地了 struct 方法 + `trait`/`impl` 接口**（静态 `where T: Trait` 与动态 vtable 分派）；类/继承/默认方法未做（Rust 编译器专有） | | unittest fixture、ORM 实体、多态；接口已可写 |
 | **C5** ~~没有运算符重载~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | | `a + b` 的形状语法、BigInt |
 | **C6** ~~没有 `with`~~ —— **unreleased 已落地**（`with <res> as <name>:` + `def T.close(self: T)`，每条出口都 release） | | 确定性资源释放 |
 | **D1** ~~argv 缺失~~ **v0.42.0 已闭合** | `argc()` / `arg(i)`，`main` 签名校验 | sys、argparse、CLI（pytest 还差一个运行器，见 stdlib-todo §0.7） |
@@ -245,7 +245,42 @@ only).」
 **代价　小 → 中。解锁　大** —— 原语很小；容器与它的测试、文档是中等工作量。
 这是 numpy / Pillow / 通用容器的共同前置。
 
-### A3 没有 GC，字符串拼接与 dict 值永不释放
+### A3 没有 GC，字符串拼接与 dict 值永不释放 —— **unreleased 部分解决（opt-in arena）**
+
+**unreleased 的缓解**　`stdlib/arena.ax` 增加了**分块、确定性的区域分配器**，是本节
+所说「arena 只在已知边界处整块释放」的那条路。`with arena_new() as a:` 通过
+已有的 C6 `Arena.close` 在每条出口释放（正常、return、raise、break/continue、
+嵌套 with）；长驻循环可以用 `arena_reset(a)` 复用整块高水位内存。
+
+```Aoxn
+import * from "stdlib/arena"
+
+def render(n: int) -> string:
+    with arena_new() as a:
+        id = arena_from_int(a, n)
+        return arena_keep(arena_concat3(a, "item-", id, ":ok"))
+```
+
+- API：`arena_new/new_cap/alloc/zalloc/copy/str/str_n/sub/concat/concat3/join/
+  from_int/from_float/from_bool`、`arena_keep/keep_n`（拷出到普通堆）、
+  `ABuf` 构建器（`ab_*`）、统计（`cap/used/served/allocs/resets/chunks`），
+  以及 `Arena.reset` / `Arena.close`。
+- 它只回收**在本 arena 里构造**的块与字符串（以及 `ABuf` 缓冲）；普通 `+`、
+  f-string、`str(n)`、`s[i]`、`s[a:b]`、`str_sub`、dict/set/enum/Any/Vec/
+  TVec/StrBuf 仍然 `malloc` 且不释放。`arena_keep` 拷出的字符串也不会自动释放。
+- 生命周期是显式的：`arena_reset` / `arena_close` 之后旧指针失效；arena 字符串
+  不能跨 reset 存进 dict/struct/Vec；`raise` 的 payload 若来自 arena，需先
+  `arena_keep`。单线程使用。
+- **这不是完整 GC。** 为什么没有做保守式 mark-sweep：两套分配器（codegen 的
+  `__builtin_malloc` 与 stdlib 的外部 `malloc`）、字符串的 `char*`/内部指针、
+  无栈图（stack map）、线程栈、以及字节级不变性都会让「只跟踪自己的块」的
+  收集器不安全；完整方案需改值表示、分配点与 stdlib 全部。证据与边界见
+  `docs/gc-notes.md`，测试 `tests/gc.rs`（5 条：3000 轮 reset 峰值 16 KiB /
+  服务 9.6 MB、400 MiB 关闭后 RSS 峰值 6 MiB、with 各出口、所有 primitive、
+  copy-out/raise 生命周期）。
+
+**结论**　长驻服务**可以**按请求/单位工作套 arena 把临时内存峰值压到高水位，
+但语言级的自动回收（尤其普通 `+` 与 dict）仍未落地，A3 **部分关闭**。
 
 **缺什么**　`docs/spec.md:96`：拼接结果堆分配且**故意不释放**；
 `docs/spec.md:757`：dict 值也活到程序结束。
@@ -261,7 +296,46 @@ arena」策略（arena 只在已知边界处整块释放，比逐个 free 容易
 **代价　大。** 但注意：**这是一个「已知会疼但可以晚疼」的问题**——
 只有在写长驻服务时才疼。
 
-### A4 没有反射
+### A4 没有反射 —— **unreleased 已落地（运行时元数据 + `ReflectValue`）**
+
+**unreleased 的实现**　两个标识符引导的运行时类型和 49 个内建（无需 import）：
+
+- **`TypeInfo`**：不透明的运行时类型描述符（`const struct ax_typeinfo*`），
+  `type_of(v)` 返回它；可以比较 `==`/`!=`。`type_name/type_kind/type_size`、
+  `field_count/name/kind/type/index`、`variant_count/name/arity/field_name/
+  field_kind/field_type/index`、`elem_type`、`array_len`、`tuple_len/type`、
+  `fn_param_count/param_type/ret_type` 都是对它的**运行期**查询（描述符在
+  元数据表里，不是把常量折进调用点）。
+- **`ReflectValue`**：`reflect(v)` 把任意值**按值装箱**成堆句柄（带 `TypeInfo`
+  和一份拷贝/共享句柄），可动态遍历：`reflect_type/kind/int/float/bool/str/
+  len/field/elem/variant_index/variant_name/variant_field/has_field/is_none/
+  unwrap/set_field`。struct/array/tuple 是拷贝；enum/dict/set/Any 是共享句柄，
+  dict/set/Any 只描述、不可遍历。
+- **运行期字段名读写**：`has_field(v, "name")`、`get_field_{int,float,bool,str}(v,
+  "name")`（任意 struct 表达式）、`set_field_*`（必须是 struct lvalue，写回
+  调用方；收窄 nullable 根拒绝）。字段名与字段种类在运行期检查，错误是
+  **可捕获**的普通 `raise`（缺字段、越界、错误 kind、unwrap None…），首个错误
+  获胜并穿过 helper/with；错误的静态用法（错误参数类型/元数/非 struct/临时量/
+  `print`/比较）是具名 `type` 诊断。
+- **通用序列化示例**：`tests/reflection.rs` 里只用 `reflect` + `ReflectValue`
+  写了一个 `json[T]` + 递归 `to_json_text`，覆盖嵌套 struct、struct 数组、
+  tuple、nullable、enum 变体（0–2 字段）；这就是 A4 想解锁的「按字段遍历一个
+  值」的能力。`TypeInfo` 也可以描述 `closure(...) -> ...` / `fn(...) -> ...`
+  的签名（和 C2 合流后的用例）。
+- **C 发射**：类型元数据表、`ax_ti_*`/`ax_reflect*` helper 和错误槽**只在程序
+  使用反射时**发射（`used_reflect`）；不用反射的程序（即使声明了 struct/enum）
+  的 C 逐字节不变，且反射 C 文本跨进程可复现。无新语法（只有两个标识符引导的
+  类型名，和 `Any` 一样），元数据按首次使用编号。
+- **边界**：`get_field_*`/`set_field_*` 只支持普通 struct 的标量字段；嵌套/
+  enum/dict/set/tuple 走 `ReflectValue`。没有动态构造（`new_instance`）、全局
+  类型枚举、字段字节偏移内建、locals/参数名/默认值/闭包捕获的反射；`dict`/
+  `set`/`Any` 在 `ReflectValue` 里不透明；`ReflectValue` 对 struct 字段取出的是
+  独立盒子（写回用 `reflect_set_field` 或 typed `set_field_*`）。完整边界见
+  `docs/reflection-notes.md` §5。
+- **自举边界**：`selfhost/parser.ax` 按名拒绝 `TypeInfo`/`ReflectValue` 类型和
+  所有 49 个反射内建调用；`tests/reflection.rs` 的
+  `selfhost_stage2_refuses_reflection_by_name` 用真实 stage-2 CLI 钉住拒绝 +
+  Rust 接受同一源码。测试共 10 条（`tests/reflection.rs`）。
 
 **缺什么**　没有任何运行期类型查询：这个值是什么类型、有哪些字段、
 这个函数签名是什么。
@@ -476,9 +550,54 @@ per function」；长度是类型的一部分、泛型按 (类型, 长度) 各�
 
 ## C. 抽象与回调
 
-### C2 没有闭包 / lambda
+### C2 没有闭包 / lambda —— **unreleased 已落地**
 
-**缺什么**　`docs/spec.md:601` 的函数指针是一个**裸地址**：无捕获环境。
+**unreleased 的实现**　新增 `closure(A, ...) -> R` 类型和 `lambda` 表达式。
+`fn(...) -> ...` 保持原来的裸 C 函数指针（ABI 不变、`extern` 回调不变）；
+闭包是另一个**两字值**：`{ code, env }`，其中 env 是一个堆块，存放创建时
+**按值**捕获的外层局部变量。语法两种：
+
+- `lambda x, y: expr`（Python 风格）：参数/返回类型从期望的
+  `closure(...) -> ...` 或 `fn(...) -> ...` 取（绑定注解、函数参数、返回类型、
+  结构体字段、dict 值、数组元素都会传播期望类型）。
+- `lambda (x: int, y: int) -> int: expr`（显式类型）：可独立使用；参数注解和
+  `-> R` 都可省略（但有未注解参数时仍需要上下文）。
+- 零参数：`lambda: expr` / `lambda () -> R: expr`。lambda 体只能是**一个表达式**；
+  多语句请写命名 `def`。
+
+捕获与值语义：
+
+- 自由外层局部变量在**创建时按值复制**进环境；之后改外层变量不影响闭包。
+  heap handle（dict/set/Vec/TVec…）仍按普通赋值共享底层存储。
+- 收窄的 nullable 捕获当前分支看到的 payload；`ref` 变量捕获其指向对象的**值**。
+- lambda 是嵌套作用域：参数可以遮蔽外层局部变量。全局函数/struct/enum 不捕获。
+- **lambda 体内禁止 `ref`**：捕获是副本，引用会指向 thunk 的私有副本而不是调用方
+  对象；需要可变共享请用 heap handle，或在 lambda 外取引用。
+- lambda 体内的调用/除零等若可能 raise，错误槽会传播给闭包的调用者：外层
+  `try` 能抓到，未捕获则是普通的报告 + exit 1。
+
+与 `fn` 的关系：具名函数在与 `closure` 签名**完全相同**时隐式转成闭包
+（`f: closure(int) -> int = twice`）；**不捕获**的 lambda 在期望 `fn(...)` 的
+位置会编译成普通静态函数（可用于 `thread_spawn` 之类）；**捕获**的 lambda
+不能当裸 `fn`，会得到具名错误。闭包不能反向转成 `fn`，`to_int` 只接受裸函数指针。
+
+泛型调用先推断非 lambda 实参，再给 lambda 实参具体期望类型（所以
+`apply(lambda x: x + 1, 41)` 对 `def apply[T](f: closure(T) -> T, x: T)` 可用）；
+只能从自身推断类型参数的 lambda 必须显式标注。
+
+**C 发射**　每个 lambda 站点生成按首次使用顺序编号的静态 helper：thunk
+`(void* env, args...)`、可选的环境 struct（捕获按名字排序）和一个工厂（分配并
+填充环境）。无捕获闭包不分配。统一的 `struct ax_closure { void (*fn)(void);
+void* env; }` 只在程序确实使用闭包时发射，所以不用闭包的程序 C 逐字节不变；
+helper 编号/名字与进程无关，可复现。stage-2 按名拒绝 `lambda` 和 `closure(...)`
+。测试：`tests/closures.rs` 六条（值捕获/dict 共享、一等值与泛型参数、收窄/ref/
+数组副本捕获、raise 传播、具名错误、C 只在使用时发射且稳定）+
+`tests/selfhost_cli.rs` 两条 stage-2 拒绝。
+
+**仍然没做的**　装饰器（`@decorator` 语法）、lambda 的语句体/局部变量、按引用
+捕获（late binding）。这些都不影响 C2 作为「能携带上下文的回调值」闭合。
+
+**原缺口记录（历史）**　函数指针是一个**裸地址**：无捕获环境。
 `cb = handler` 只能指顶层函数。
 
 **挡住了什么**
@@ -491,7 +610,7 @@ per function」；长度是类型的一部分、泛型按 (类型, 长度) 各�
   `ui_emit(c, signal, kind, a, b)`），让 app 自己 switch 分发——
   **这个设计是被 C2 逼出来的，不是选择**
 
-**要动哪里**　全新的闭包转换（词法作用域捕获 → 环境记录）、
+**当时要动哪里**　全新的闭包转换（词法作用域捕获 → 环境记录）、
 codegen 的环境布局、自举镜像。闭包会引入**共享可变状态**，而 Aoxn
 的引用（A1，unreleased）是**不可逃逸**的：一个闭包环境必须把捕获到的
 引用**存下来**，存到比捕获它的那次调用更久——那正是 A1 的 `ref` 被禁止
@@ -499,7 +618,64 @@ codegen 的环境布局、自举镜像。闭包会引入**共享可变状态**�
 
 **代价　大。**
 
-### C3 没有 `yield` / 生成器
+### C3 没有 `yield` / 生成器 —— **unreleased 已落地（惰性、可恢复）**
+
+**unreleased 的实现**　新增 `generator[T]` 类型、`yield <expr>` 语句与
+`next(g)`；**真正的惰性**：调用生成器函数只分配句柄并保存参数，第一次
+`for` / `next` 才开始执行；每次 `yield` 挂起，局部变量、循环计数器与
+`with`/`try` 状态都保存在堆帧里，下一次恢复从 `yield` 之后继续。
+
+```Aoxn
+def count(n: int) -> generator[int]:
+    i = 0
+    while i < n:
+        yield i
+        i = i + 1
+
+def main() -> int:
+    for x in count(3):                 # lazy: body runs on each pull
+        print(x)                       # 0 1 2
+    g = count(2)
+    a = next(g)                        # int | None
+    if a is not None:
+        print(a)                       # 0
+    if next(g) is not None:
+        pass
+    if next(g) is None:
+        print("done")                  # exhausted; stays done
+    return 0
+```
+
+- 语法：`generator[T]`（标识符引导，像 `dict`/`set`；可写 `generator[T] | None`）；
+  `yield expr` 是**语句**（表达式位置具名 parse 错误）；`next(g)` 是上下文内建：
+  实参静态类型为 `generator[T]` 时返回 `T | None`，否则仍按普通调用解析，用户
+  定义的 `def next(x:int)` 可与内建共存。`for x in g:` 迭代生成器，循环变量
+  类型为 `T`。
+- 生成器判定：返回类型是 `generator[T]` **且函数体含 `yield`**。声明
+  `-> generator[T]` 但无 `yield` 的是普通工厂函数（返回一个已有句柄）。落到函数
+  末尾或裸 `return` 正常结束（永久 done）；`return <value>` 是错误；生成器不要求
+  所有路径 return，但仍检查不可达语句。
+- 每个 `yield` 必须可赋给 `T`（`int` 可 widen 到 `int | None`）；`yield` 出现在
+  非生成器函数、`ref` 参数、`generator[ref T]`/`generator[void]`、生成器上
+  `==`/`len`/索引、生成器上的推导式等都有具名诊断。
+- 句柄是共享堆对象（`g2 = g` 共同推进），可作参数/返回值/struct 字段/数组/dict
+  值/函数指针/可空；泛型生成器单态化（`def repeat[T](x:T,n:int)->generator[T]`），
+  struct 方法、默认参数、`where` 约束都可用。
+- `with` 在生成器里按步骤清理（正常、`break`/`continue`、裸 `return`、raise）；
+  **边界**：丢弃句柄不触发清理（没有 GC/finalizer），resume 退出 `with` 时才释放。
+  生成器里的 raise 在**消费点**（`for`/`next`）可被 `try` 捕获，未捕获是普通
+  报告 + exit 1；raise 后句柄 done。`try`/`except` 可在生成器体内工作。
+- 降级：每个生成器函数一个堆帧 `ax_gen_frame_<c>`（参数 + 全部局部 + 循环/with
+  状态），步骤函数 `ax_gen_step_<c>` 用 `switch(state)` → `goto resume_k` 恢复；
+  入口点保持原 C 名/签名并返回 `ax_gen*` 工厂。运行时只在存在生成器时发射，
+  非生成器程序 C 逐字节不变；`selfhost/parser.ax` 按名拒绝 `generator[` 与
+  `yield`。测试 `tests/generators.rs` 11 条（惰性/恢复、next 耗尽、break 后
+  继续、with/try/early return、元素类型与迭代源、句柄/泛型/方法、与闭包组合、
+  raise 传播、错误诊断、非生成器 C、stage-2 拒绝）。
+
+**不在范围**　`send()` 双向生成器、`yield from`、生成器表达式、对生成器的推导式、
+显式 `close()`；句柄/帧不释放（无 GC）；`while` 条件不做 nullable 收窄（手工
+`next` 循环用 `for` 或 `if`/guard-return 写法）。详见 `docs/generators-notes.md`。
 
 **缺什么**　roadmap 第 9 条。
 
@@ -512,7 +688,7 @@ codegen 的环境布局、自举镜像。闭包会引入**共享可变状态**�
 
 **代价　大**（需要改调用约定、栈帧结构、codegen 全面）。
 
-### C4 没有类 / 方法 / 接口（trait）—— **unreleased 已落地方法（struct 方法）**
+### C4 没有类 / 方法 / 接口（trait）—— **unreleased 已落地 struct 方法 + trait/接口**
 
 **unreleased 的实现**　`def Type.name(self: Type, ...)` 是顶层函数，名字带
 到点号（`Point.norm`）；`p.norm(args)` 按 receiver 的静态类型解析到该函数，
@@ -523,9 +699,37 @@ receiver 作为第 0 个参数照常传值（值语义不变；要改调用方�
 进 call_map，codegen 发射普通调用，无运行时；不用方法的程序 C 逐字节不变。
 stage-2 按名拒绝 `def Type.name` 和 `p.m(...)`（`tests/selfhost_cli.rs`）。
 
-**仍然没有的**（不属于已实现的方法）　`trait` / 接口（同一族类型各自实现
-一个行为的静态多态）、继承、默认方法。现在只用「指针 struct + 函数指针」
-手工搭。
+**unreleased 的 trait / 接口**　`trait Shape:` 声明方法签名（只有签名，无函数体、
+无默认值/泛型/`ref` 参数，receiver 必须是 `self: Shape`）；`impl Shape for
+Circle:` 写该 struct 的实现，方法降级为普通的 `Circle.area` 函数，所以具体
+调用仍走原来的 C4 方法路径。
+
+- **静态多态**：`def describe[T](s: T) -> string where T: Shape` 在每个实例化
+  点检查 `T` 的具体类型是否 `impl Shape`（trait 值自身也满足），然后按具体
+  struct 直接调用；零装箱、零间接调用。`where` 的未知能力名若指向已声明 trait
+  就按 trait 约束处理（否则仍是 B5 能力名）。`T := Shape` 的同一个泛型实例
+  里方法调用变成动态分派。
+- **动态多态**：trait 类型的值是 heap box `{vtable*, value}`；`s: Shape = c`
+  在注解 let/赋值/实参/返回值/字段/dict 插入/注解数组字面量处隐式加 box
+  （值复制语义保留），`s.area()` 发射 `ax_call_Shape_area(s)` → vtable →
+  shim → 具体 `Circle.area`。一个 box 每次 widening 分配一次；拷贝共享
+  handle，方法照常按值接收 `self`；box 不释放（和 enum/dict 一样）。
+- trait 值可以放进 struct 字段、数组、`dict[Shape]`、`Shape | None`、tuple；
+  接口方法可以接收/返回 trait 值；trait 值是不透明的（只能调用声明的方法，
+  没有字段访问/构造/downcast/`==`/`with`/运算符分派）。模块导入（`import *`
+  和 `lib.Shape`）都可用。
+- 所有错误是具名 `type` 诊断：重复 trait/impl、缺失/多余/签名不符的方法、
+  错误 receiver、未知 trait/目标、`where` 不满足、对 trait 值做字段/构造/
+  downcast/`with` 等。C 的 vtable/box/shim/`ax_call_*` 只在程序确实声明 trait/
+  impl 时发射；不用 trait 的程序 C 逐字节不变。`trait`/`impl` 是 Rust 关键字，
+  `selfhost/parser.ax` 按名拒绝（`where` 仍由既有的 `where` 拒绝覆盖）；
+  `tests/classes_traits.rs` 13 条（含真实 stage-2 拒绝 pin）。
+
+**仍然没有的**（不属于已实现的方法/接口）　**类、继承、默认方法**、downcast/
+运行时类型测试、trait 子类型/泛型 trait 方法/关联类型、enum/标量实现 trait、
+trait 方法里的 `ref`、trait 左操作数的运算符分派。详见
+`docs/classes-traits-notes.md` §11。接口（同一族类型各自实现一个行为的静态与
+动态多态）已闭合 C4 的主体；「类/继承」作为另一个语言设计保留未做。
 
 **原缺口记录（历史）**　只有 `struct` 和自由函数；`TableModel`/`TreeModel`
 是指针 struct + get/set 函数的对冲形状。
@@ -863,14 +1067,16 @@ docs/spec.md  tests/pipeline.rs
 | — | ~~**显式引用 `ref T`（A1）**~~ —— **unreleased 已落地**（Rust 编译器；stage-2 点名拒绝） | ~~中~~ | 「同一对象多处可见」的非句柄形态；push 后递归的 `Vec` 助手；`swap` / out 参数。值语义仍是默认 |
 | ~~**8**~~ | ~~**`enum` / 可标记联合**（B1）~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | ~~大~~ | pandas、ORM —— 唯一出路 |
 | ~~**9**~~ | ~~运算符重载（C5）~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | ~~中~~ | numpy 语法、BigInt |
-| **10** | 闭包（C2）/ 生成器（C3）/ 类（C4）—— C4 的**方法**部分已落地（`def T.name(self: T, ...)` + `p.name(...)`）；类/继承/trait 未做 | 大 | 回调生态、fixture、多态 |
+| ~~**10**~~ | ~~闭包（C2）~~ **unreleased 已落地**（`closure(...) -> ...` + `lambda`，按值环境；`fn` 仍是裸 C 指针）；~~生成器（C3）~~ **unreleased 已落地**（`generator[T]` + `yield`，惰性可恢复帧）；~~trait 接口（C4）~~ **unreleased 已落地**（`trait` + `impl`，静态 `where` 与动态 vtable 分派）；类/继承/默认方法仍未做 | ~~大~~ | 回调、高阶函数、惰性迭代器、接口多态；装饰器与类/继承仍另算 |
 
 **第 1–7 项都已落地**：前六项是「小到中」的功能改动且互相独立，第 7 项是
 字典查找性能；A1 的显式 `ref` 随后落地（它不在这张表里，因为本节当初的建议
 是「保持现状」——落地的是其中的显式形式，不是默认引用语义）。随后 C4 的
 struct 方法、C5 的运算符重载、C6 的 `with`、B5 的多长度参数 + `where` 约束
 也都落地（见上文各节）；第 8 项（enum / 可标记联合 + `Any`）也已落地。
-剩余大项是第 10 项里的闭包 / 生成器 / 类 / trait 接口部分。
+第 10 项里的闭包（C2）、生成器（C3）、trait 接口（C4 主体）也已落地；
+剩余大项是类/继承/默认方法、装饰器，以及 A3 的自动 GC（目前只有 opt-in
+arena）与 A4 反射的若干边界（见上文）。
 
 ---
 

@@ -33,6 +33,22 @@ pub enum Type {
     /// `fn(int, string) -> int` in diagnostics — the surface grammar has no
     /// `fn` type annotation yet, so the type is inferred, never spelled.
     FnPtr { ret: Box<Type>, params: Vec<Type> },
+    /// `generator[T]` (unreleased, language-gaps C3) — a LAZY generator
+    /// handle whose element type is `T`. A function declares it as its return
+    /// type and writes `yield e` in its body; calling the function does NOT
+    /// run the body — it returns a handle whose state machine is resumed one
+    /// value at a time by `for x in g:` or `next(g)`. The C representation
+    /// is the uniform heap handle `ax_gen*`, so a generator can be stored in
+    /// a variable, passed to a function and returned like any handle type.
+    Generator(Box<Type>),
+    /// `closure(A, ...) -> R` (unreleased, language-gaps C2) — a callable
+    /// VALUE that carries an environment. It is deliberately a different type
+    /// from `fn(...) -> ...`: `fn` is a raw C function pointer (one word, no
+    /// capture, directly usable as a C callback), while a closure is a
+    /// two-word value `{ code, env }`. A named function coerces implicitly to
+    /// a closure when one is expected; a non-capturing lambda also coerces to
+    /// `fn` because it needs no environment.
+    Closure { ret: Box<Type>, params: Vec<Type> },
     /// `ref T` (unreleased, language-gaps A1) — a NON-ESCAPING reference to
     /// one live `T`. It may only be a parameter type or a local binding, so
     /// every reference points into the frame that holds it or into an outer
@@ -49,6 +65,20 @@ pub enum Type {
     /// enum table so the two share the type-name space without a new type
     /// node.
     Any,
+    /// `TypeInfo` (unreleased, language-gaps A4) — an opaque RUNTIME type
+    /// descriptor: a pointer into the static metadata table the compiler
+    /// emits for every type a reflection call touches. Produced by
+    /// `type_of(value)` and queried with `type_name` / `type_kind` /
+    /// `field_count` / `field_name` / `field_kind` / `field_type` / ... .
+    /// It is a plain handle value: bindable, passable, comparable with
+    /// `==`/`!=`, and storable in arrays/dicts/struct fields.
+    TypeInfo,
+    /// `ReflectValue` (unreleased, language-gaps A4) — a heap box holding a
+    /// COPY of any Aoxn value together with its `TypeInfo`; built with
+    /// `reflect(x)` and traversed dynamically with `reflect_field` /
+    /// `reflect_elem` / `reflect_variant_field` and the `reflect_*`
+    /// accessors. A handle, so copies share the boxed value.
+    ReflectValue,
 }
 
 impl std::fmt::Display for Type {
@@ -95,8 +125,21 @@ impl std::fmt::Display for Type {
                 }
                 write!(f, ") -> {ret}")
             }
+            Type::Closure { ret, params } => {
+                write!(f, "closure(")?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ") -> {ret}")
+            }
             Type::Ref(inner) => write!(f, "ref {inner}"),
+            Type::Generator(inner) => write!(f, "generator[{inner}]"),
             Type::Any => write!(f, "Any"),
+            Type::TypeInfo => write!(f, "TypeInfo"),
+            Type::ReflectValue => write!(f, "ReflectValue"),
         }
     }
 }
@@ -108,8 +151,47 @@ impl Type {
     }
 
     pub fn is_compound(&self) -> bool {
-        matches!(self, Type::Array { .. } | Type::Struct(_) | Type::Tuple(_) | Type::Any)
+        matches!(
+            self,
+            Type::Array { .. }
+                | Type::Struct(_)
+                | Type::Tuple(_)
+                | Type::Any
+                | Type::Generator(_)
+                | Type::ReflectValue
+                | Type::Closure { .. }
+        )
     }
+}
+
+/// One parameter of a `lambda` expression (unreleased, language-gaps C2).
+/// `ty` is `None` for the Python-style `lambda x, y: ...` spelling, where the
+/// parameter types come from the expected `closure(...) -> ...` type; the
+/// parenthesised spelling `lambda (x: int, y: int) -> int: ...` can spell
+/// them itself and therefore stands alone.
+#[derive(Debug, Clone)]
+pub struct LambdaParam {
+    pub name: String,
+    pub ty: Option<Type>,
+    pub pos: Pos,
+}
+
+/// What the checker learned about one lambda expression, keyed by the
+/// expression's AST address. The emitter reads this instead of re-deriving
+/// parameter/capture types from scratch (and it carries the expected return
+/// widening and the raw-`fn` choice, which are context-dependent).
+#[derive(Debug, Clone)]
+pub struct ClosureInfo {
+    /// the expression's static type: `Type::Closure` normally, or
+    /// `Type::FnPtr` for a non-capturing lambda in a `fn(...)` context
+    pub ty: Type,
+    pub params: Vec<Type>,
+    pub ret: Type,
+    /// captured locals in name order, with the VALUE type each carries into
+    /// the environment (a `ref` variable captures the object it names)
+    pub captures: Vec<(String, Type)>,
+    /// true when this lambda is emitted as a plain C function pointer
+    pub raw: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +208,13 @@ pub struct Program {
     pub structs: Vec<StructDecl>,
     /// `enum` declarations (unreleased, language-gaps B1): tagged unions.
     pub enums: Vec<EnumDecl>,
+    /// `trait Name:` interface declarations (unreleased, C4 residual): a list
+    /// of method signatures a concrete struct may implement with `impl`.
+    pub traits: Vec<TraitDecl>,
+    /// `impl Trait for Type:` blocks (unreleased, C4 residual): the contract
+    /// link between a trait and a concrete struct. The methods themselves are
+    /// ordinary top-level `def Type.name(...)` declarations in `funcs`.
+    pub impls: Vec<ImplDecl>,
     pub funcs: Vec<FnDecl>,
     /// CSS assets reached through `import`, bundled at load time and injected
     /// into `funcs` as the `styles()` accessors (see `crate::assets`).
@@ -154,6 +243,49 @@ pub struct EnumDecl {
 pub struct EnumVariant {
     pub name: String,
     pub fields: Vec<Param>,
+    pub pos: Pos,
+}
+
+/// `trait Shape:` — an interface declaration (unreleased, C4 residual).
+///
+/// Each indented line is a method SIGNATURE with no body:
+///
+/// ```Aoxn
+/// trait Shape:
+///     def area(self: Shape) -> float
+///     def name(self: Shape) -> string
+/// ```
+///
+/// The first parameter is the receiver and its type must name the trait
+/// itself; the remaining parameters and the return type are the contract an
+/// `impl Shape for T:` must match exactly. Methods are ordered: the order is
+/// the runtime vtable slot order. A trait with no methods is rejected (there
+/// would be nothing to dispatch on).
+#[derive(Debug)]
+pub struct TraitDecl {
+    pub name: String,
+    /// the signatures, in declaration order (a `FnDecl` with an empty body,
+    /// no type parameters and no constraints)
+    pub methods: Vec<FnDecl>,
+    pub pos: Pos,
+}
+
+/// `impl Shape for Circle:` — one concrete struct's implementation of a trait
+/// (unreleased, C4 residual).
+///
+/// The parser lowers each method in the block to an ordinary top-level
+/// `def Circle.area(self: Circle, ...)` in `Program.funcs`, so calling a
+/// method on a concrete value is the same C4 resolution it always was. This
+/// node records the contract: which trait, which type, which method names.
+/// The checker validates it (every trait method with a matching signature,
+/// no duplicates, no extras) and codegen reads it to emit the vtable and the
+/// boxing constructor used by dynamic dispatch on a trait-typed value.
+#[derive(Debug)]
+pub struct ImplDecl {
+    pub trait_name: String,
+    pub type_name: String,
+    /// the bare method names the block declares, in source order
+    pub methods: Vec<(String, Pos)>,
     pub pos: Pos,
 }
 
@@ -398,6 +530,16 @@ pub enum Stmt {
         body: Block,
         pos: Pos,
     },
+    /// `yield <expr>` (unreleased, language-gaps C3) — emit one value from a
+    /// GENERATOR function and suspend until the consumer asks for the next
+    /// one. Only legal in a function whose return type is `generator[T]` and
+    /// whose body contains at least one `yield`; there the expression must be
+    /// assignable to `T` (the checker names both types on a mismatch) and
+    /// reaching the end of the body (or a bare `return`) ends the iteration.
+    Yield {
+        expr: Expr,
+        pos: Pos,
+    },
     /// `match <scrutinee>:` with `case Variant(binding, ...):` arms
     /// (unreleased, language-gaps B1). The scrutinee must have an `enum`
     /// type; each arm must name one of its variants with exactly as many
@@ -577,6 +719,17 @@ pub enum Expr {
     /// stored in a field or an array, put in a dict or handed to a function
     /// pointer, so it never outlives the object it names.
     RefOf { expr: Box<Expr>, pos: Pos },
+    /// `lambda x, y: expr` or `lambda (x: int, y: int) -> int: expr`
+    /// (unreleased, language-gaps C2) — an anonymous function value that
+    /// captures the free locals it reads BY VALUE. It is an expression, so
+    /// its body is one expression (use a named `def` for multi-statement
+    /// bodies).
+    Lambda {
+        params: Vec<LambdaParam>,
+        ret: Option<Type>,
+        body: Box<Expr>,
+        pos: Pos,
+    },
 }
 
 impl Expr {
@@ -602,7 +755,8 @@ impl Expr {
             | Expr::SizeOf { pos, .. }
             | Expr::TupleLit { pos, .. }
             | Expr::Comp { pos, .. }
-            | Expr::RefOf { pos, .. } => *pos,
+            | Expr::RefOf { pos, .. }
+            | Expr::Lambda { pos, .. } => *pos,
         }
     }
 
@@ -611,4 +765,37 @@ impl Expr {
         matches!(self, Expr::Var { .. } | Expr::Index { .. } | Expr::Field { .. })
     }
 }
+/// First `yield` in a block (depth-first, source order). This is what makes a
+/// function a GENERATOR: a function returning `generator[T]` *with* a `yield`
+/// anywhere in its body is lowered to a resumable state machine, while one
+/// without a `yield` is an ordinary function that returns a generator handle
+/// (`return other_generator()` — a factory). Shared by the checker and the
+/// emitter so the two can never disagree about which functions are generators.
+pub fn block_first_yield(block: &Block) -> Option<Pos> {
+    for stmt in &block.stmts {
+        let hit = match stmt {
+            Stmt::Yield { pos, .. } => Some(*pos),
+            Stmt::If { then_block, else_block, .. } => {
+                block_first_yield(then_block).or_else(|| else_block.as_ref().and_then(block_first_yield))
+            }
+            Stmt::While { body, .. } => block_first_yield(body),
+            Stmt::For { body, .. } => block_first_yield(body),
+            Stmt::Try { body, handler, .. } => block_first_yield(body).or_else(|| block_first_yield(handler)),
+            Stmt::With { body, .. } => block_first_yield(body),
+            Stmt::Match { arms, .. } => arms.iter().find_map(|a| block_first_yield(&a.body)),
+            _ => None,
+        };
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
+}
 
+/// Is `f` a GENERATOR function? Its declared return type is `generator[T]`
+/// AND its body contains a `yield`. A function returning `generator[T]` with
+/// no `yield` is an ordinary function (a factory: `def wrap(...) ->
+/// generator[int]: return count(...)`).
+pub fn fn_is_generator(f: &FnDecl) -> bool {
+    matches!(f.ret, Type::Generator(_)) && block_first_yield(&f.body).is_some()
+}

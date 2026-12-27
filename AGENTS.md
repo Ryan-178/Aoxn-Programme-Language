@@ -355,6 +355,7 @@ def main() -> int:            # FIXED shape: no parameters, -> int or -> void
 | `dict[V]` | string-keyed map of one value type; heap handle |
 | `T \| None` | nullable T; the ONLY union form |
 | `fn(A, ...) -> R` | function pointer |
+| `closure(A, ...) -> R` (unreleased) | callable value carrying a by-value captured environment; distinct from raw `fn` |
 | `ref T` (unreleased) | non-escaping reference to one live `T`; ONLY a parameter type or a local binding; reads as `T` |
 | `Vec` (stdlib) | growable array of 8-byte slots (int/bool/string-ptr, f64 via views); heap handle |
 
@@ -518,6 +519,113 @@ prototype uses the parenthesised `c_decl` declarator and a call passes the
 function's address, so `qsort` / `CreateThread` callbacks need no `to_int`
 cast (`to_int(f)` still works).
 
+### Closures / lambdas (unreleased, language-gaps C2)
+
+```Aoxn
+def apply(f: closure(int) -> int, x: int) -> int:
+    return f(x)
+
+def make_adder(n: int) -> closure(int) -> int:
+    return lambda x: x + n            # parameter type comes from the return type
+
+def main() -> int:
+    k = 10
+    f: closure(int) -> int = lambda x: x + k
+    k = 100                           # capture was BY VALUE: f still sees 10
+    print(f(5))                       # 15
+    g: closure(int) -> int = twice    # named function -> closure (same signature)
+    raw: fn(int) -> int = lambda x: x + 1   # non-capturing lambda -> raw fn
+    p = lambda (x: int, y: int) -> int: x * y   # explicit, stands alone
+    print(p(6, 7))                    # 42
+    print(apply(lambda x: x + 1, 41)) # 42
+    return 0
+```
+
+- Types: `closure(A, ...) -> R` is a two-word value `{code, env}` and a
+  DIFFERENT type from `fn(...) -> ...` (raw C function pointer). Both work as
+  values in arrays/structs/dicts/tuples; call a closure through a local or
+  parameter name (`f(args)`).
+- Syntax: `lambda x, y: expr` (untyped, gets parameter/return types from the
+  expected `closure(...) -> ...` or `fn(...) -> ...`: binding annotation,
+  parameter, return type, struct field, dict value, array element), or
+  `lambda (x: int, y: int) -> int: expr` (explicit; annotations optional,
+  but a standalone lambda with unannotated params is a named error). Zero
+  params: `lambda: expr` / `lambda () -> R: expr`. Body is ONE expression.
+- Capture: free outer locals are copied into a heap environment at creation
+  (not late-bound). Reassigning the outer variable later does not affect the
+  closure. Heap handles (dict/set/Vec/TVec) still share their storage. A
+  narrowed nullable captures the payload; a `ref` variable captures the
+  object's value. Lambda params may shadow outer locals.
+- `ref` is refused inside a lambda body: captures are copies, so a reference
+  would name the thunk's private copy. Put refs outside or use a heap handle.
+- A lambda body that calls a raiser / divides / indexes can propagate the
+  pending error through a closure call; `try` around the call catches it.
+- `fn` <-> closure coercions: a named function coerces implicitly to a
+  `closure` of the exact same signature; a NON-capturing lambda in an
+  expected `fn(...)` context compiles as a raw static function; a capturing
+  lambda in a `fn` context is a named error. Closure -> `fn` is not allowed.
+- Generic calls: non-lambda args are inferred first, then an unannotated
+  lambda arg gets the concrete expected type (`apply(lambda x: x + 1, 41)`
+  with `def apply[T](f: closure(T) -> T, x: T)`). Annotate a lambda that must
+  infer T only from itself.
+- C emission: per-site static thunk `(void* env, args...)`, optional env
+  struct (captures sorted by name), and factory; uniform `struct ax_closure`
+  emitted only when closures are used, so closure-free C is byte-identical.
+  Rust-compiler-only: stage-2 parser refuses `lambda` and `closure(...)` BY
+  NAME (`tests/selfhost_cli.rs`). Tests: `tests/closures.rs`.
+- Still missing: decorators (`@`), statement bodies/local vars in lambdas,
+  capture-by-reference/late binding.
+
+### Generators (unreleased, language-gaps C3) -- lazy `yield`, `generator[T]`
+
+```Aoxn
+def count(n: int) -> generator[int]:
+    i = 0
+    while i < n:
+        yield i
+        i = i + 1
+
+def main() -> int:
+    for x in count(3):            # pulls 0, 1, 2 lazily
+        print(x)
+    g = count(2)
+    a = next(g)                   # int | None; None = exhausted forever
+    if a is not None:
+        print(a)
+    return 0
+```
+
+- `generator[T]` is identifier-led like `dict`/`set` (`generator[T] | None`
+  works); `yield expr` is a STATEMENT (expression position is a named parse
+  error); `for x in g:` iterates (`x: T`); `next(g)` is contextual — a
+  generator argument returns `T | None`, otherwise a user `def next(...)` is
+  called as usual.
+- A function is a generator iff it is declared `-> generator[T]` AND its body
+  contains a `yield` anywhere. No yield = ordinary factory returning a handle.
+  Falling off the end or bare `return` ends it permanently; `return <value>` is
+  an error; all-paths-return is waived, unreachable statements still rejected.
+  Every yield must be assignable to `T`; `yield` outside a generator,
+  `generator[void]`/`generator[ref T]`, `ref` parameters, generator `==`/`len`/
+  indexing/comprehension are named errors.
+- Truly lazy/resumable: calling only allocates the heap frame and stores
+  arguments; each pull resumes after the last `yield`. Locals/params/loop
+  counters/`match`/`except`/`with` state survive. Handles are shared heap
+  objects (`g2 = g` advances both), may live in fields/arrays/dicts/tuples/
+  nullable/function pointers; generic generators, struct-method generators,
+  defaults and `where` work. Errors propagate at the consuming `for`/`next`
+  (catchable, generator then done); a consumer `break` leaves the handle
+  resumable. `with` closes on resume across the exit/raise; dropping a handle
+  mid-iteration skips cleanup (no GC).
+- C lowering: `ax_gen_frame_<c>` heap frame (params + all locals + loop state),
+  `ax_gen_step_<c>` with `switch(state)`/`goto resume_k`, entry name/signature
+  kept as the factory returning `ax_gen*`; runtime emitted only when generators
+  are used, so non-generator C is byte-identical and deterministic. Rust-only:
+  stage 2 refuses `generator[` and `yield` BY NAME (`generator`/`next` as
+  ordinary names still work); tests `tests/generators.rs` (11, incl. stage-2
+  pins). Boundaries: no `send()`, `yield from`, generator expressions,
+  comprehensions over generators, explicit `close`, frame freeing; `while`
+  conditions do not narrow nullables. See `docs/generators-notes.md`.
+
 ### References (unreleased, language-gaps A1) -- explicit, non-escaping
 
 ```Aoxn
@@ -638,6 +746,35 @@ for x in s:                    # insertion order
 - Rust-compiler-only: `selfhost/parser.ax` refuses `set[` and `{a, b}` BY NAME;
   a program that never uses a set emits byte-identical C.
 
+### Arena (unreleased, language-gaps A3 partial) -- bounded memory for long-running work
+
+```Aoxn
+import * from "stdlib/arena"
+
+def render(n: int) -> string:
+    with arena_new() as a:            # Arena.close runs on EVERY exit (C6)
+        id = arena_from_int(a, n)
+        s = arena_concat3(a, "item-", id, ":ok")
+        return arena_keep(s)          # copy out before the region dies
+```
+
+- `Arena` is an opt-in chunked bump allocator; `arena_reset(a)` rewinds all
+  chunks and returns the bytes reclaimed (chunks stay as the high-water mark).
+  `arena_alloc/zalloc/copy`, `arena_str/str_n/sub/concat/concat3/join[N]/
+  from_int/from_float/from_bool`, and the `ABuf` builder (`ab_new/len/reserve/
+  byte/str/int/float/text`) all allocate from the arena. Stats: `arena_cap/
+  used/served/allocs/resets/chunks`.
+- Only arena-built blocks/strings/ABuf buffers are reclaimed. Ordinary `+`,
+  f-strings, `str(n)`, `s[i]`, `s[a:b]`, `str_sub`, `dict`/`set`/enum/`Any`/
+  `Vec`/`TVec`/`StrBuf` remain malloc'd and are NOT freed; `arena_keep` copies
+  out to ordinary heap too. There is no tracing GC and **A3 is only partially
+  addressed** (`docs/gc-notes.md`).
+- Lifetime is a discipline: pointers die at `arena_reset`/`arena_close`; don't
+  store arena strings in a dict/struct/Vec across a reset; a `raise` payload
+  must be `arena_keep`d; one arena is single-threaded. No new syntax, so no
+  stage-2 refusal: a program that imports arena uses existing `with`/methods,
+  which stage 2 already refuses.
+
 ### Methods, operator overloading, `with` (unreleased, language-gaps C4/C5/C6)
 
 ```Aoxn
@@ -671,8 +808,9 @@ def main() -> int:
   resolves through `p`'s static struct type. The receiver is an ordinary
   VALUE parameter; a `self: ref Type` method is a named error; generic methods
   are named errors; a receiver may be any expression (`p.scaled(10).norm2()`).
-  `m.f(args)` on a module still resolves as a module-qualified call. There
-  are NO classes / inheritance / traits.
+  `m.f(args)` on a module still resolves as a module-qualified call. Methods
+  themselves dispatch statically; trait-typed values add dynamic dispatch
+  (next block). There are NO classes / inheritance.
 - **Operator overloading (C5)**: the LEFT operand's struct type declares a
   protocol method — binary `op_add op_sub op_mul op_div op_mod op_pow op_shl
   op_shr op_and op_or op_xor`, comparisons `op_eq op_ne op_lt op_le op_gt op_ge`
@@ -690,6 +828,59 @@ def main() -> int:
   body or the release. The acquired value is captured in a hidden slot, so
   re-assigning `name` in the body does not change what is closed.
 - **Enums + `match` + `Any` (B1)**: see the next block.
+
+### Traits / interfaces (unreleased, language-gaps C4 residual)
+
+```Aoxn
+trait Shape:
+    def area(self: Shape) -> float
+
+struct Circle:
+    r: float
+
+impl Shape for Circle:
+    def area(self: Circle) -> float:
+        return 3.0 * self.r * self.r
+
+def describe(s: Shape) -> string:        # dynamic dispatch: box + vtable
+    return str(s.area())
+
+def measure[T](s: T) -> float where T: Shape:   # static dispatch (monomorphized)
+    return s.area()
+
+def main() -> int:
+    c = Circle(r=2.0)
+    s: Shape = c                         # widening copies into a heap box
+    print(describe(s), measure(c))
+    return 0
+```
+
+- `trait Name:` declares method signatures only (`def m(self: Name, ...) -> R`:
+  no body, generics, defaults or `ref`; receiver must be `self: Name`).
+  `impl Trait for Struct:` supplies every method with the exact signature
+  (`self: Struct`). Methods lower to ordinary `Struct.method` functions, so
+  concrete calls are unchanged.
+- Static polymorphism: `where T: Trait` checks the concrete type's impl (or a
+  trait value satisfying its own trait) at instantiation and calls directly.
+  Dynamic polymorphism: a trait-typed value is a heap box `{vtable*, value}`;
+  widening happens implicitly at annotated let/assign/call arg/return/field/
+  dict insert/annotated array literal, and calls dispatch through
+  `ax_call_<Trait>_<method>`. `T := Shape` in a generic dispatches dynamically.
+- Trait values nest in fields/arrays/dicts/tuples/`Shape | None`; trait
+  methods may take/return trait values; they are opaque (no field access,
+  construction, downcast, `match`, `with`, `==`, `print`, `in`, `len` or
+  operator dispatch). Copies share the box; boxes are never freed. Methods
+  take `self` by value.
+- All errors are named diagnostics (duplicate/missing/extra/wrong-signature
+  method/impl, bad receiver, unknown trait/target, unsatisfied `where`, trait
+  misuse). C vtable/box/shim helpers are emitted only when traits/impls are
+  used, so trait-free C is byte-identical. Rust-only: stage 2 refuses `trait`
+  and `impl` BY NAME (`where T: <trait>` hits the existing `where` refusal);
+  tests `tests/classes_traits.rs` (13, incl. stage-2 bootstrapping).
+- Still missing: classes, inheritance, default method bodies, downcasts/runtime
+  type tests, trait subtyping, generic trait methods/associated types, traits
+  for enums/scalars, `ref` in trait methods. See
+  `docs/classes-traits-notes.md` §11.
 
 ### Enums (tagged unions) and `Any` (unreleased, language-gaps B1)
 
@@ -740,6 +931,55 @@ print(any_tag(a), any_int(a))       # int 42
   (`tests/selfhost_cli.rs` pins the refusals and that Rust accepts the same
   sources). A program using none of them emits byte-identical C.
 
+### Reflection (unreleased, language-gaps A4) -- runtime type metadata + `ReflectValue`
+
+```Aoxn
+struct Point:
+    x: int
+    y: int
+
+def main() -> int:
+    p = Point(x=1, y=2)
+    t = type_of(p)                       # TypeInfo (opaque runtime descriptor)
+    print(type_name(t), type_kind(t))    # Point struct
+    print(field_count(t), field_name(t, 0), get_field_int(p, "x"))
+    set_field_int(p, "x", 10)            # lvalue only; writes the caller's struct
+    rv = reflect(p)                      # ReflectValue box (copy) for dynamic walks
+    print(reflect_kind(rv), reflect_field(rv, "y"))
+    return 0
+```
+
+- Two identifier-led builtin types (no import): `TypeInfo` (opaque runtime
+  descriptor, `==`/`!=` only) and `ReflectValue` (heap box of a value + its
+  descriptor; compound handle, no `==`/`print`/`str`). `type_of(v)` and
+  `reflect(v)` evaluate `v` once; `void`/`None` are refused.
+- `TypeInfo` queries: `type_name/kind/size`, `field_count/name/kind/type/index`,
+  `variant_count/name/arity/field_name/field_kind/field_type/index`, `elem_type`,
+  `array_len`, `tuple_len/tuple_type`, `fn_param_count/fn_param_type/fn_ret_type`.
+  They read runtime metadata tables (not folded constants), work through
+  variables/parameters/generics and on `closure(...)`/`fn(...)` signatures.
+- Runtime field access: `has_field`, `get_field_{int,float,bool,str}` (any plain
+  struct expression), `set_field_{int,float,bool,str}` (struct lvalue only;
+  narrowed-nullable root refused). Wrong static types are named compile errors;
+  missing field / wrong runtime kind / out-of-range are catchable runtime
+  raises via the ordinary error slot.
+- Dynamic walk: `reflect(v)` + `ReflectValue` builtins `reflect_type/kind`,
+  `reflect_int/float/bool/str`, `reflect_len`, `reflect_field` (struct or active
+  enum variant), `reflect_elem`, `reflect_variant_index/name/field`,
+  `reflect_has_field`, `reflect_is_none`, `reflect_unwrap`, `reflect_set_field`.
+  One generic serializer can walk nested structs, arrays, tuples, nullables and
+  enum payloads. Struct/array/tuple boxes are copies; enum/dict/set/`Any` keep
+  shared handles; dict/set/`Any` are opaque (no traversal).
+- Boundaries: `get_field_*`/`set_field_*` cover plain struct scalar fields only;
+  no dynamic construction (`new_instance`), no global type list, no
+  locals/param-name/default/capture reflection, no field-offset builtin, no
+  downcast. See `docs/reflection-notes.md` and `docs/spec.md` §Reflection.
+- C emission: metadata tables / `ax_ti_*` / `ax_reflect*` / error slot are
+  emitted only when reflection is used, so reflection-free C is byte-identical
+  and deterministic. Rust-compiler-only: stage 2 refuses `TypeInfo`,
+  `ReflectValue` and every reflection builtin **by name**; tests:
+  `tests/reflection.rs` (10, incl. a stage-2 bootstrap refusal pin).
+
 ### Errors: two channels
 
 - `raise` / `try` / `except` for a flow the program cannot continue
@@ -788,6 +1028,7 @@ print(any_tag(a), any_int(a))       # int 42
 | `"stdlib/bisect"` / `"stdlib/heapq"` | `bisect_left/right`, `insort_left/right` (handles come back), `bisect_find`; `heap_push/_pop/_peek` (pop's value lands in `.res`) |
 | `"stdlib/csv"` | RFC 4180 parse/serialize: `csv_parse`/`csv_read_file` -> `CsvTable`, `csv_rows/cols/get/max_cols`, `csv_dumps` (CRLF) / `csv_dumps_lf`, `csv_row_text`, `csv_free`; errors are values (`err`/`msg`/`line`/`col`, no exceptions) |
 | `"stdlib/tvec"` | `TVec`: a growable array of ANY one type (structs, tuples, nested) -- `tvec_new`, `tvec_push`/`get`/`read`/`set`/`pop`/`insert`/`remove`, `tvec_from_array`, stable `tvec_sort` / `tvec_sort_keyed`; mutators take `ref`, answering fns take a seed; Rust-compiler-only |
+| `"stdlib/arena"` | opt-in **arena / region memory** for long-running loops (unreleased, A3 partial): `with arena_new() as a:` (C6 close on every exit), `arena_reset`, `arena_alloc/zalloc/copy`, `arena_str/sub/concat/concat3/join/from_int/from_float/from_bool`, `ABuf` builder (`ab_*`), `arena_keep` copy-out; only arena-built values are reclaimed; ordinary `+`/dict still leak; no auto GC |
 | `"stdlib/random"` | deterministic non-crypto MINSTD: `random_seed/next/below/range`, `random_float`, `random_float_next/range` (result in `.fval`); rejection sampling, error leaves state unchanged; no CSPRNG API |
 | `"stdlib/socket"` | minimal blocking IPv4 TCP: `socket_init`, `socket_connect`, `socket_listen`, `socket_accept`, `socket_send_bytes/str`, `socket_recv`, `socket_recv_all/line`, `socket_close`; `Sock{fd,err,msg}` values; Windows `-l ws2_32`, POSIX no extra lib; no DNS/UDP/IPv6/TLS/timeouts, no SO_REUSEADDR |
 | `"stdlib/re"` | backtracking Python-`re` subset: `re_compile/exec/search/match/fullmatch/group/start/end/groups/findall/sub/split`; `* + ? \| () (?:) [] {m,n} .`, classes, lazy, anchors, `\b\d\w\s`; byte-wise; backrefs/lookaround/flags/`\xHH` are clean compile errors; no externs, selfhost-compilable |
@@ -841,14 +1082,17 @@ if target_os() == "windows":
 
 ### Does NOT exist (do not try it, do not probe for it)
 
-Closures/lambdas; classes/inheritance/traits (struct METHODS landed in the
-unreleased gaps batch — see Methods above; there is no class system);
+(closures/lambdas landed in the unreleased gaps batch — see Closures above;
+decorators and lambda statement bodies still do not exist.)
+classes/inheritance/default methods (struct METHODS and `trait`/`impl`
+interfaces landed in the unreleased gaps batch — see above; there is no class
+system; traits have no default bodies/downcasts);
 storable or returnable references (`ref` is
 only ever a parameter type or a local binding) and `ref` on `extern def`;
 tuple PACKING/star-args (`f(*(a, b))`,
 `a, *rest = t`), nested destructuring (`(a, b), c = t`), tuple equality;
 set literals (`set[T]` landed in the unreleased gaps batch — see Sets);
-generators/`yield`; `with` (`with` landed in the unreleased gaps batch — see
+`with` (`with` landed in the unreleased gaps batch — see
 Methods, operator overloading, `with`);
 decorators; a `char` type; implicit numeric conversions; truthiness
 (conditions must be `bool`); `??`; augmented
@@ -862,6 +1106,15 @@ Landed in the unreleased gaps batch (NOT in the missing list): `enum`
 tagged unions + `match` (exhaustive; no `is Variant` narrowing, no `default`
 arm, no enum indexing/`==`/`print`), and `Any` (a runtime-tagged SCALAR box —
 arrays/dicts/structs cannot be wrapped). See the Enums/`Any` block above.
+Also landed: closures/lambdas (`closure(...) -> ...` + `lambda`, C2) — see
+the Closures block above; runtime reflection (`TypeInfo`, `ReflectValue`, 49
+builtins, A4) — see the Reflection block above; and opt-in scoped arena memory
+(`stdlib/arena.ax`, A3 partial) — see the Arena block above; and `trait`/`impl`
+interfaces with static + dynamic dispatch (C4 residual) — see the Traits block
+above; and lazy generators (`generator[T]` + `yield` + `for`/`next`, C3) —
+see the Generators block above. A3 is not fully closed (no automatic GC), and
+classes/inheritance, default trait method bodies, decorators, lambda statement
+bodies and capture-by-reference still do not exist.
 
 ## Environment facts (non-obvious, verified)
 
