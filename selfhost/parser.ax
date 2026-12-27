@@ -795,6 +795,42 @@ def REF_UNSUPPORTED() -> string:
 def NONFINITE_UNSUPPORTED() -> string:
     return "non-finite float literals (`inf` / `nan`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
 
+# runtime reflection (unreleased, language-gaps A4): `type_of` / `reflect`
+# and the metadata surface around `TypeInfo` / `ReflectValue` are
+# Rust-compiler-only. Two shapes must be refused BY NAME before the generic
+# grammar can read them as something else:
+#   * the two type names might parse as struct types and be reported as
+#     unknown types (a worse message and a different pass);
+#   * a call to a reflection builtin would parse as an unknown function call.
+#     All 49 names are listed so the boundary is exactly the same sentence
+#     every other Rust-only feature gives, and a caller that defines its own
+#     function with one of these names gets the named refusal too (the Rust
+#     compiler treats the names as reserved builtins at the call anyway).
+def REFLECT_UNSUPPORTED() -> string:
+    return "runtime reflection (`type_of` / `reflect` / `TypeInfo` / `ReflectValue`) is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
+
+def reflection_builtin_names() -> [string; 49]:
+    return ["type_of", "type_name", "type_kind", "type_size", "field_count",
+            "field_name", "field_kind", "field_type", "field_index",
+            "variant_count", "variant_name", "variant_arity",
+            "variant_field_name", "variant_field_kind", "variant_field_type",
+            "variant_index", "elem_type", "array_len", "tuple_len", "tuple_type",
+            "fn_param_count", "fn_param_type", "fn_ret_type", "has_field",
+            "get_field_int", "get_field_float", "get_field_bool", "get_field_str",
+            "set_field_int", "set_field_float", "set_field_bool", "set_field_str",
+            "reflect", "reflect_type", "reflect_kind", "reflect_int",
+            "reflect_float", "reflect_bool", "reflect_str", "reflect_len",
+            "reflect_field", "reflect_elem", "reflect_variant_index",
+            "reflect_variant_name", "reflect_variant_field", "reflect_has_field",
+            "reflect_is_none", "reflect_unwrap", "reflect_set_field"]
+
+def is_reflection_builtin(name: string) -> int:
+    names: [string; 49] = reflection_builtin_names()
+    for n in names:
+        if name == n:
+            return 1
+    return 0
+
 # the sval of the token after the current one, clamped like pk2
 def pk2_sval(p: PState) -> string:
     n = p.idx + 1
@@ -915,6 +951,8 @@ def parse_ty(p: PState) -> PState:
         # stage-2 type checker has no runtime-tagged box. Refuse BY NAME.
         if name == "Any":
             return perr(p, "the `Any` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        if name == "TypeInfo" or name == "ReflectValue":
+            return perr(p, REFLECT_UNSUPPORTED())
         p = pbump(p)
         p = new_node(p, N_TYSTRUCT(), name, 0)
         base = p.res_node
@@ -1654,6 +1692,8 @@ def parse_postfix(p: PState) -> PState:
                 if node_tag(p, e) == N_FIELDACCESS():
                     return perr(p, "method calls (`x.name(...)`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
                 return perr(p, "only named functions can be called")
+            if is_reflection_builtin(name) == 1:
+                return perr(p, REFLECT_UNSUPPORTED())
             source_line = vec_get(p.n_line, e)
             p = pbump(p)
             p = parse_call_args(p)
