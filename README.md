@@ -10,7 +10,7 @@
 
 Aoxn is an AI-native compiled language. It keeps Python-like indentation, `def`, `elif`, `#` comments and f-strings, adds strict static typing, and compiles through ISO C with external **clang**. The Rust compiler library has **zero external Rust crate dependencies and no LLVM dependency**; package-manager dependencies are locked separately.
 
-Snapshot 6 gathered `enum` tagged unions with exhaustive `match`, `Any`, `set[T]`, struct methods, operator overloading, `with` cleanup, multiple array-length parameters and `where` constraints, explicit non-escaping references (`ref`), `TVec`, integer division/remainder checks with wrap-around overflow, `inf`/`nan` literals, f-string format specifiers, tuples and multiple assignment, comprehensions, a hashed `dict`, and the `aoxn test` runner. **Unreleased work on top of snapshot 6** adds closures/lambdas (`closure(...) -> ...` and `lambda`, C2), lazy generators (`generator[T]`, `yield`, `for` and `next`, C3), traits/interfaces (`trait`/`impl` with static `where` and dynamic vtable dispatch, C4 residual), runtime reflection (`TypeInfo`, `ReflectValue` and dynamic field access, A4), and an opt-in scoped arena (`stdlib/arena`, A3 partial: deterministic reclamation for arena-built strings; ordinary strings/dicts still leak and there is no automatic GC). See the [CHANGELOG](CHANGELOG.md) for details and remaining boundaries.
+Snapshot 6 gathered `enum` tagged unions with exhaustive `match`, `Any`, `set[T]`, struct methods, operator overloading, `with` cleanup, multiple array-length parameters and `where` constraints, explicit non-escaping references (`ref`), `TVec`, integer division/remainder checks with wrap-around overflow, `inf`/`nan` literals, f-string format specifiers, tuples and multiple assignment, comprehensions, a hashed `dict`, and the `aoxn test` runner. **Unreleased work on top of snapshot 6** adds closures/lambdas (`closure(...) -> ...` and `lambda`, C2), lazy generators (`generator[T]`, `yield`, `for` and `next`, C3), traits/interfaces (`trait`/`impl` with static `where` and dynamic vtable dispatch, C4 residual), runtime reflection (`TypeInfo`, `ReflectValue` and dynamic field access, A4), **automatic garbage collection** (A3: a header-only conservative mark-sweep runtime, `runtime/aoxn_gc.h`, injected into clang for `aoxn run`/`build`/`test`; unreachable strings, containers and cycles are reclaimed by default for ordinary single-threaded programs, within the conservative/FFI/thread/selfhost boundaries documented below), and an opt-in scoped arena (`stdlib/arena`: deterministic reclamation for known-boundary memory, still useful alongside the GC). See the [CHANGELOG](CHANGELOG.md) for details and remaining boundaries.
 
 ### Quick start
 
@@ -64,7 +64,7 @@ def main() -> int:
     return 0
 ```
 
-More examples: [`examples/closures_demo.ax`](examples/closures_demo.ax); design notes for [generators](docs/generators-notes.md), [traits](docs/classes-traits-notes.md), [reflection](docs/reflection-notes.md) and [arena](docs/gc-notes.md).
+More examples: [`examples/closures_demo.ax`](examples/closures_demo.ax); design notes for [generators](docs/generators-notes.md), [traits](docs/classes-traits-notes.md), [reflection](docs/reflection-notes.md), and [automatic GC + arena](docs/gc-notes.md).
 
 ### Language at a glance
 
@@ -72,7 +72,7 @@ More examples: [`examples/closures_demo.ax`](examples/closures_demo.ax); design 
 - **Functions and generics:** annotated parameters, optional return annotation, trailing defaults, mutual recursion; monomorphized generics with type parameters, one or more array-length parameters, and `where` capability constraints (`Eq`, `Ord`, arithmetic, `Mod`, `Print`); `trait`/`impl` interfaces with `where T: Trait` static dispatch and trait-typed dynamic dispatch; struct methods `def Type.name(...)` and `op_*` operator overloading; `lambda`/`lambda (x: int) -> int: ...` closures and resumable `yield` generators.
 - **Syntax:** Python-style blocks and comments; `if`/`elif`/`else`, `while`, `for`, `break`/`continue`, `match`; `yield`; `trait`/`impl` blocks; list, dict and set comprehensions; tuples and multiple assignment; conditional expressions; f-strings with format specifiers; `with` blocks.
 - **Strictness and errors:** no implicit `int`/`float` conversion or truthiness; bindings keep their type and cannot be shadowed; every non-void path must return (generator bodies excepted); unreachable statements are rejected; `match` must be exhaustive; trait impls are checked complete and exact. Errors use `raise`/`try`/`except`, `assert`, `exit`, and `Err` result values.
-- **Systems and interop:** `sizeof(T)`, `addr_of(x)`, explicit `ref` aliases; `extern def` C FFI with function-pointer callback parameters; `.rs` imports compiled with rustc; a TypeScript `.ts`/`.tsx` subset front end; `.css` asset pipeline; runtime reflection (`type_of`, `reflect`, runtime field access); and the opt-in `stdlib/arena` region allocator for bounded-memory loops.
+- **Systems and interop:** `sizeof(T)`, `addr_of(x)`, explicit `ref` aliases; `extern def` C FFI with function-pointer callback parameters; `.rs` imports compiled with rustc; a TypeScript `.ts`/`.tsx` subset front end; `.css` asset pipeline; runtime reflection (`type_of`, `reflect`, runtime field access); automatic GC for ordinary single-threaded Rust-built programs (header-only conservative mark-sweep, injected at compile time); and the opt-in `stdlib/arena` region allocator for deterministic memory.
 
 ### Install and platforms
 
@@ -107,7 +107,7 @@ More examples: [`examples/closures_demo.ax`](examples/closures_demo.ax); design 
 
 Use `--O0` through `--O3` for clang optimization (default `O3`), `-l`/`-L` for link inputs, and `--json` for machine-readable diagnostics (for example, `aoxn run bad.ax --json`). `check`, `c`, and `symbols` do not invoke clang or rustc. `build` and `run` need clang, plus rustc for `.rs`; `test` discovers tests without clang, then builds and runs them like `build`.
 
-Tool overrides are `AOXN_CLANG` and `AOXN_RUSTC`; `AOXN_HOME` and `AOXN_STDLIB` select paths; `AOXN_NO_CACHE=1` disables the build/run cache, and `AOXN_CACHE_DIR` relocates it.
+Tool overrides are `AOXN_CLANG` and `AOXN_RUSTC`; `AOXN_HOME` and `AOXN_STDLIB` select paths; `AOXN_NO_CACHE=1` disables the build/run cache, and `AOXN_CACHE_DIR` relocates it. The automatic GC runtime is controlled by `AOXN_NO_GC=1` (opt out) and `AOXN_GC_RUNTIME=<path>` (alternate header, development); both are cache-key inputs.
 
 ### Standard library, packages and IDE
 
@@ -137,10 +137,11 @@ This needs rustc, libcurl development/link files, and CA certificates. rustc pro
 ### Safety and scope
 
 - **Not a sandbox.** Compiling and running Aoxn code uses your user permissions. Imports read files, the asset pipeline writes files, `.rs` imports compile a whole Rust file, and FFI, network and threads are not isolated. Run untrusted projects inside OS or container isolation.
-- **Memory model.** There is **no automatic GC**: ordinary string concatenation/f-strings/formatting and `dict`/`set`/`enum`/`Any`/`Vec`/`TVec` allocations live until process exit. **`stdlib/arena`** offers an opt-in deterministic region for memory with a known boundary (`with arena_new() as a:` or `arena_reset`); only arena-built blocks/strings/ABuf buffers are reclaimed, and using a pointer after reset/close is undefined, so it is a discipline, not a general GC. Closures capture free locals **by value** into a heap environment at creation (outer reassignment is not seen; heap handles still share; `ref` is refused inside a lambda; environments are never freed). Generator frames live on the heap and are never freed; a consumer `break` leaves a handle resumable, and dropping a handle mid-iteration skips pending `with` cleanup. Trait-typed values are heap boxes (`vtable* + copied value`); copies share the box, widening copies the struct, methods take `self` by value and boxes are never freed. Reflection metadata tables are emitted only when reflection is used; runtime metadata lookups bounds-check names/indices and raise catchably; `ReflectValue` boxes never free (struct/array/tuple are copies; enum/dict/set/`Any` share handles; dict/set/`Any` are opaque; no dynamic construction or downcast). Strings are NUL-terminated bytes; out-of-range indexing returns an empty string and slices clamp to bounds. Arrays and raw memory are unchecked. `addr_of` performs no lifetime checks; `TVec` element addresses expire on growth. `dict`, `set` and `enum` values are shared heap handles (`set` elements are int/float/bool/string; `Any` boxes scalars only). `ref` guarantees only non-escape and definite initialization: there is no borrow checker, and indexing through a reference is unchecked.
+- **Memory model (unreleased, A3).** `aoxn run`, `aoxn build` and `aoxn test` inject a header-only conservative mark-sweep GC runtime (`runtime/aoxn_gc.h`, embedded in the Rust compiler) into clang with `-include`; the emitted C text is unchanged. It intercepts generated-code and stdlib `malloc`/`realloc`/`free`/`calloc`, so unreachable strings (`+`, f-strings, `str()`, `s[i]`, slices), `dict`/`set`/`enum`/`Any` handles and growth arrays, closure environments, generator frames, trait and reflection boxes, `Vec`/`TVec`/`StrBuf` buffers and the other stdlib allocations become collectable; cycles are collected. Collection is automatic at `max(2 × live, 1 MiB)` and explicit through `ax_gc_collect()`; `AOXN_NO_GC=1` opts out and `AOXN_GC_RUNTIME=<path>` overrides the header (both are cache-key inputs). The collector is **conservative and non-moving**: stale pointer-sized values can delay reclamation and there is no compaction. It scans only the owner thread's native stack, callee-saved registers, the error slot, explicit roots and pinned blocks: pointers hidden in unscanned/foreign memory or encoded/bit-packed, and raw `as_ptr`/`store_i64` addresses with no scanned holder, are not roots — pin (`ax_gc_pin_ll`) or add a root. Foreign code must not `libc-free` Aoxn allocation pointers, and a foreign owner keeping an Aoxn pointer across collections must pin/root it. Threads: wrapped `CreateThread`/`pthread_create` calls set a sticky latch that disables automatic GC for the rest of the run; only the owner thread may collect, and only with workers joined (or counted out with `ax_gc_threads_enter/leave`); worker allocations are still tracked and can be reclaimed by an explicit owner collect after join. There are no finalizers or weak references: `with`/`Arena.close` still run explicitly, a dropped generator frame is reclaimed without running pending cleanup, and use-after-free/double-free remain undefined behaviour. `aoxn c` + manual clang, the selfhost CLI/driver and `AOXN_NO_GC=1` builds are GC-free; Rust-bridge libc allocations (for example macOS HTTP `leak_bytes`) stay uncollected; ASan fake stacks and fibers/stack switching are unsupported; Linux pre-2.34 weak pthread may decline to collect. See [GC notes](docs/gc-notes.md).
+- **Heap values and lifetimes.** `stdlib/arena` remains an opt-in deterministic region allocator (`with arena_new() as a:` or `arena_reset`) for known-boundary memory and GC-free builds; using a pointer after reset/close is undefined. Closures capture free locals **by value** into a heap environment at creation (outer reassignment is not seen; heap handles still share; `ref` is refused inside a lambda); environments are GC-managed in GC-enabled builds and never freed in GC-free builds. Generator frames live on the heap and are GC-managed the same way; a consumer `break` leaves a handle resumable, and dropping a handle mid-iteration skips pending `with` cleanup (no finalizer). Trait-typed values are heap boxes (`vtable* + copied value`); copies share the box, widening copies the struct, and methods take `self` by value. Reflection metadata tables are emitted only when reflection is used; runtime metadata lookups bounds-check names/indices and raise catchably; `ReflectValue` boxes are GC-managed too (struct/array/tuple are copies; enum/dict/set/`Any` share handles; dict/set/`Any` are opaque; no dynamic construction or downcast). Strings are NUL-terminated bytes; out-of-range indexing returns an empty string and slices clamp to bounds. Arrays and raw memory are unchecked. `addr_of` performs no lifetime checks; `TVec` element addresses expire on growth. `dict`, `set` and `enum` values are shared heap handles (`set` elements are int/float/bool/string; `Any` boxes scalars only). `ref` guarantees only non-escape and definite initialization: there is no borrow checker, and indexing through a reference is unchecked.
 - **Untrusted input and tooling.** Malformed source is expected to produce diagnostics, never a compiler panic; fixed-seed fuzz suites pin this for the lexer, resolver, checker and C emitter. Regex has no step budget. Writable caches and tool paths are trusted configuration.
 - **Self-hosting is a subset.** The Rust CLI remains the production entry point. Selfhost parity and fixed-point checks cover subsets, not full equivalence. Namespace/selective imports, defaults, `sizeof`/`addr_of`, tuples, comprehensions, `ref`, `set`, methods, operator overloading, `with`, multiple array-length parameters, `where`, `enum`/`match`, `Any`, `TVec`, `closure`/`lambda`, `generator`/`yield`, `trait`/`impl`, reflection (`TypeInfo`/`ReflectValue` and its builtins), `.rs`/CSS imports, and `test`/package commands are outside the selfhost surface and are clearly refused by name. See [selfhost notes](docs/selfhost.md).
-- **Boundaries.** Automatic GC remains open; `stdlib/arena` is an opt-in partial mitigation (A3 not fully closed). Classes, inheritance, default trait method bodies, downcasts/runtime type tests, trait subtyping, decorators, lambda statement bodies, capture-by-reference, full reflection (dynamic construction, global type listing, locals/parameter names, closure captures, field offsets) and trait/enum/scalar trait impls are not implemented; see [language gaps](docs/language-gaps.md). Array bounds remain unchecked by design. The TypeScript front end is a subset, not a JavaScript runtime.
+- **Boundaries.** A3 is closed for ordinary single-threaded Rust-built programs through the conservative GC, within the boundaries above (threads latch automatic GC off; `aoxn c`/manual clang/selfhost are GC-free; conservative retention; FFI/root rules; no finalizers); it is not "all memory fully managed". Classes, inheritance, default trait method bodies, downcasts/runtime type tests, trait subtyping, decorators, lambda statement bodies, capture-by-reference, full reflection (dynamic construction, global type listing, locals/parameter names, closure captures, field offsets) and trait/enum/scalar trait impls are not implemented; see [language gaps](docs/language-gaps.md). Array bounds remain unchecked by design. The TypeScript front end is a subset, not a JavaScript runtime.
 
 ### Development and verification
 
@@ -157,7 +158,7 @@ pnpm --dir ide typecheck
 cargo test --manifest-path ide/src-tauri/Cargo.toml
 ```
 
-Unreleased-batch validation (2026-12-27, Windows x86_64, clang 23.1.2): **536 compiler tests passed, 0 failed** (including 264 in `tests/pipeline.rs`; the 46 new tests are `closures` 7, `generators` 11, `classes_traits` 13, `reflection` 10 and `gc` 5) and **116 package-manager tests passed, 0 failed**. The doc-test code block in `emit_gen_next` was fixed after the full run, and `cargo test --doc` then reported 0 failing. This is one machine's test record, not a security audit. See the [CHANGELOG](CHANGELOG.md) for CI coverage.
+Unreleased-batch validation (2026-12-27, Windows x86_64, clang 23.1.2): **544 compiler tests passed, 0 failed, 0 ignored** (including 264 in `tests/pipeline.rs`; the 54 new tests are `closures` 7, `generators` 11, `classes_traits` 13, `reflection` 10, arena `gc` 5 and automatic-GC `gc_auto` 8) and **116 package-manager tests passed, 0 failed**. `cargo test --doc` reported 0 runnable tests and 0 failures. This is one machine's test record, not a security audit. See the [CHANGELOG](CHANGELOG.md) for CI coverage.
 
 ### License
 
@@ -168,7 +169,7 @@ Aoxn's original code and documentation are source-available under the [MIT + No 
 | Topic | Documents |
 |---|---|
 | Language | [Language specification](docs/spec.md) · [Language gaps and roadmap](docs/language-gaps.md) |
-| Libraries and tools | [Standard library](docs/stdlib.md) · [Package manager](docs/pkg-manager.md) · [IDE](docs/ide.md) |
+| Libraries and tools | [Standard library](docs/stdlib.md) · [GC and arena](docs/gc-notes.md) · [Package manager](docs/pkg-manager.md) · [IDE](docs/ide.md) |
 | Platforms and interop | [Installation](docs/install.md) · [Platform support](docs/platform-support.md) · [Rust interop](docs/rust-interop.md) · [C compatibility](docs/c-compatibility.md) · [Selfhost](docs/selfhost.md) |
 | Project | [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [License (MITNC-1.1)](LICENSE) |
 
@@ -182,7 +183,7 @@ Aoxn's original code and documentation are source-available under the [MIT + No 
 
 Aoxn 是一门 AI 原生编译语言。它保留 Python 风格的缩进、`def`、`elif`、`#` 注释与 f-string，同时采用严格的静态类型；编译器由 Rust 编写，先生成 ISO C，再调用外部 **clang** 编译并链接。编译器库**不依赖任何外部 Rust crate，也不依赖 LLVM**；包管理器的依赖单独锁定。
 
-snapshot 6 汇总了 `enum` 可标记联合与穷尽 `match`、`Any`、`set[T]`、结构体方法、运算符重载、`with` 自动清理、多数组长度参数与 `where` 约束、显式非逃逸引用（`ref`）、`TVec`、整数除法/取余检查与回绕溢出、`inf`/`nan` 字面量、f-string 格式说明符、元组与多重赋值、推导式、哈希 `dict`，以及 `aoxn test` 测试运行器。**在 snapshot 6 之上的未发布工作**新增：闭包/lambda（`closure(...) -> ...` 与 `lambda`，C2）、惰性生成器（`generator[T]`、`yield`、`for` 与 `next`，C3）、trait/接口（`trait`/`impl`，静态 `where` 与动态 vtable 分派，C4 剩余部分）、运行期反射（`TypeInfo`、`ReflectValue` 与动态字段访问，A4），以及可选的区域分配器（`stdlib/arena`，A3 部分解决：确定性回收 arena 内构造的字符串；普通字符串/dict 仍会泄漏，尚无自动 GC）。完整边界见[变更日志](CHANGELOG.md)。
+snapshot 6 汇总了 `enum` 可标记联合与穷尽 `match`、`Any`、`set[T]`、结构体方法、运算符重载、`with` 自动清理、多数组长度参数与 `where` 约束、显式非逃逸引用（`ref`）、`TVec`、整数除法/取余检查与回绕溢出、`inf`/`nan` 字面量、f-string 格式说明符、元组与多重赋值、推导式、哈希 `dict`，以及 `aoxn test` 测试运行器。**在 snapshot 6 之上的未发布工作**新增：闭包/lambda（`closure(...) -> ...` 与 `lambda`，C2）、惰性生成器（`generator[T]`、`yield`、`for` 与 `next`，C3）、trait/接口（`trait`/`impl`，静态 `where` 与动态 vtable 分派，C4 剩余部分）、运行期反射（`TypeInfo`、`ReflectValue` 与动态字段访问，A4）、**自动垃圾回收**（A3：header-only 保守 mark-sweep 运行时 `runtime/aoxn_gc.h`，由 `aoxn run`/`build`/`test` 注入 clang `-include`；普通单线程程序里不可达的字符串、容器与环默认自动回收，保守/FFI/线程/自举边界见下文），以及可选的区域分配器（`stdlib/arena`：面向已知边界内存的确定性回收，与 GC 并存）。完整边界见[变更日志](CHANGELOG.md)。
 
 ### 快速开始
 
@@ -236,7 +237,7 @@ def main() -> int:
     return 0
 ```
 
-更多示例：[`examples/closures_demo.ax`](examples/closures_demo.ax)；设计记录见[生成器](docs/generators-notes.md)、[trait](docs/classes-traits-notes.md)、[反射](docs/reflection-notes.md)与[arena](docs/gc-notes.md)。
+更多示例：[`examples/closures_demo.ax`](examples/closures_demo.ax)；设计记录见[生成器](docs/generators-notes.md)、[trait](docs/classes-traits-notes.md)、[反射](docs/reflection-notes.md)与[自动 GC + arena](docs/gc-notes.md)。
 
 ### 语言速览
 
@@ -244,7 +245,7 @@ def main() -> int:
 - **函数与泛型：** 参数必须标注类型，返回类型可省略，支持尾随默认参数与相互递归；泛型单态化，支持类型参数、一个或多个数组长度参数与 `where` 能力约束（`Eq`、`Ord`、算术、`Mod`、`Print`）；`trait`/`impl` 接口支持 `where T: Trait` 静态分派与 trait 类型动态分派；结构体方法 `def Type.name(...)` 与 `op_*` 运算符重载；`lambda` / `lambda (x: int) -> int: ...` 闭包与可恢复的 `yield` 生成器。
 - **语法：** Python 风格的块与注释；`if`/`elif`/`else`、`while`、`for`、`break`/`continue`、`match`；`yield`；`trait`/`impl` 块；列表、字典与集合推导式；元组与多重赋值；条件表达式；带格式说明符的 f-string；`with` 块。
 - **严格性与错误：** 不做 `int`/`float` 隐式转换，条件必须是 `bool`，没有隐式真值判断；绑定类型固定且不可遮蔽；所有非 void 路径必须返回（生成器函数体除外）；拒绝不可达语句；`match` 必须穷尽；trait 实现必须完整且签名精确。错误处理使用 `raise`/`try`/`except`、`assert`、`exit` 与 `Err` 结果值。
-- **系统与互操作：** `sizeof(T)`、`addr_of(x)`、显式 `ref` 别名；`extern def` C FFI（支持函数指针回调参数）；`.rs` 导入（由 rustc 编译）；TypeScript `.ts`/`.tsx` 子集前端；`.css` 资源管道；运行期反射（`type_of`、`reflect`、运行期字段读写）；以及用于有界内存循环的可选区域分配器 `stdlib/arena`。
+- **系统与互操作：** `sizeof(T)`、`addr_of(x)`、显式 `ref` 别名；`extern def` C FFI（支持函数指针回调参数）；`.rs` 导入（由 rustc 编译）；TypeScript `.ts`/`.tsx` 子集前端；`.css` 资源管道；运行期反射（`type_of`、`reflect`、运行期字段读写）；面向普通单线程 Rust 构建的自动 GC（编译期注入的 header-only 保守 mark-sweep）；以及用于确定性内存的可选区域分配器 `stdlib/arena`。
 
 ### 安装与平台
 
@@ -279,7 +280,7 @@ def main() -> int:
 
 `--O0` 到 `--O3` 选择 clang 优化级别（默认 `O3`），`-l`/`-L` 传递链接参数，`--json` 输出机器可读诊断（如 `aoxn run bad.ax --json`）。`check`、`c`、`symbols` 不调用 clang/rustc；`build`、`run` 需要 clang，`.rs` 另需 rustc；`test` 的发现阶段不需要 clang，随后像 `build` 一样编译并运行。
 
-`AOXN_CLANG`/`AOXN_RUSTC` 指定工具，`AOXN_HOME`/`AOXN_STDLIB` 指定路径，`AOXN_NO_CACHE=1` 禁用构建/运行缓存，`AOXN_CACHE_DIR` 迁移缓存目录。
+`AOXN_CLANG`/`AOXN_RUSTC` 指定工具，`AOXN_HOME`/`AOXN_STDLIB` 指定路径，`AOXN_NO_CACHE=1` 禁用构建/运行缓存，`AOXN_CACHE_DIR` 迁移缓存目录。自动 GC 运行时由 `AOXN_NO_GC=1`（关闭）和 `AOXN_GC_RUNTIME=<path>`（换 header，开发用）控制；两者都是缓存键输入。
 
 ### 标准库、包管理与 IDE
 
@@ -309,10 +310,11 @@ def main() -> int:
 ### 安全与边界
 
 - **不是沙箱。** 编译与运行 Aoxn 代码均使用当前用户权限。导入会读取文件，资源管道会写文件，`.rs` 导入会编译整个 Rust 文件，FFI、网络与线程同样不受隔离。运行不可信项目请使用操作系统沙箱或容器。
-- **内存模型。** 没有**自动 GC**：普通字符串拼接/f-string/格式化与 `dict`/`set`/`enum`/`Any`/`Vec`/`TVec` 的分配活到进程结束。**`stdlib/arena`** 提供可选、确定性的区域内存（`with arena_new() as a:` 或 `arena_reset`），只回收在 arena 内构造的块/字符串/ABuf 缓冲；reset/close 之后再用旧指针是未定义行为，所以它是纪律而非通用 GC。闭包在创建时把自由局部**按值**复制进堆环境（之后改外层变量不影响闭包；heap 句柄仍共享；lambda 体内禁止 `ref`；环境不释放）。生成器帧在堆上且不释放；消费者 `break` 后句柄仍可恢复，丢弃句柄会跳过未完成的 `with` 清理。trait 类型的值是堆 box（`vtable* + 拷贝的值`）；副本共享 box，widen 拷贝 struct，方法按值接收 `self`，box 不释放。反射元数据表只在程序用反射时发射；运行期元数据/字段查询检查名字/下标/kind 并以可捕获错误上报；`ReflectValue` 盒不释放（struct/array/tuple 是拷贝，enum/dict/set/`Any` 共享句柄；dict/set/`Any` 不透明；没有动态构造/downcast）。字符串是以 NUL 结尾的字节串，越界索引返回空串，切片边界会夹取；数组与裸内存不检查下标。`addr_of` 不做生命周期检查；`TVec` 元素地址在下次扩容后失效；`dict`、`set` 与 `enum` 是共享堆句柄（`set` 元素限 int/float/bool/string，`Any` 只装箱标量）。`ref` 只保证不可逃逸与必定已初始化：没有借用检查器，经引用做下标同样不检查。
+- **内存模型（未发布，A3）。** `aoxn run`、`aoxn build` 与 `aoxn test` 会在 clang 编译时通过 `-include` 注入 header-only 的保守 mark-sweep GC 运行时（`runtime/aoxn_gc.h`，内嵌于 Rust 编译器）；生成的 C 文本不变。它拦截生成代码与 stdlib 的 `malloc`/`realloc`/`free`/`calloc`：不可达的字符串（`+`、f-string、`str()`、`s[i]`、切片）、`dict`/`set`/`enum`/`Any` 句柄与增长数组、闭包环境、生成器帧、trait 与反射盒、`Vec`/`TVec`/`StrBuf` 缓冲以及其他 stdlib 分配都可被回收，**环也能回收**。自动收集阈值是 `max(2 × live, 1 MiB)`，也可用 `ax_gc_collect()` 显式触发；`AOXN_NO_GC=1` 关闭，`AOXN_GC_RUNTIME=<path>` 换 header（开发用），两者都计入缓存键。收集器是**保守、非移动**的：栈/寄存器里残留的指针大小的值可能延迟回收，且没有压缩。它只扫描 owner 线程原生栈、callee-saved 寄存器、错误槽、显式 root 与 pinned 块：藏在未扫描/外部内存或编码/位打包形式里的指针，以及没有扫描持有者的 `as_ptr`/`store_i64` 裸地址，都不是根——需要 `ax_gc_pin_ll` 或显式 root。外部代码不得 `libc-free` Aoxn 分配指针，外部代码若跨收集持有 Aoxn 指针必须 pin/root。线程：被包装的 `CreateThread`/`pthread_create` 会设置 sticky latch，此后整次运行自动 GC 关闭；只有 owner 线程能手动收集，且只在 worker 已 join（或用 `ax_gc_threads_enter/leave` 计数退出）时才能成功；worker 的分配仍被追踪，join 后可由 owner 显式收集。没有 finalizer/弱引用：`with`/`Arena.close` 仍显式执行，丢弃的生成器帧会被回收但不跑未完成的清理；use-after-free/double-free 仍是未定义行为。`aoxn c` + 手动 clang、自举 CLI/driver 构建以及 `AOXN_NO_GC=1` 构建都是 GC-free；Rust 桥的 libc 分配（例如 macOS HTTP 的 `leak_bytes`）不回收；不支持 ASan fake stack 与 fibers/栈切换；Linux pre-2.34 的弱 pthread 可能退回不收集。见 [GC 说明](docs/gc-notes.md)。
+- **堆值与生命周期。** `stdlib/arena` 仍是可选的确定性区域分配器（`with arena_new() as a:` 或 `arena_reset`），用于已知边界内存与 GC-free 构建；reset/close 之后再用指针是未定义行为。闭包在创建时把自由局部**按值**复制进堆环境（之后改外层变量不影响闭包；heap 句柄仍共享；lambda 体内禁止 `ref`）；环境在 GC 构建里由 GC 管理，在 GC-free 构建里永不释放。生成器帧同样在堆上并由 GC 管理；消费者 `break` 后句柄仍可恢复，丢弃句柄会跳过未完成的 `with` 清理（没有 finalizer）。trait 类型的值是堆 box（`vtable* + 拷贝的值`）；副本共享 box，widen 拷贝 struct，方法按值接收 `self`。反射元数据表只在程序用反射时发射；运行期元数据/字段查询检查名字/下标/kind 并以可捕获错误上报；`ReflectValue` 盒也由 GC 管理（struct/array/tuple 是拷贝，enum/dict/set/`Any` 共享句柄；dict/set/`Any` 不透明；没有动态构造/downcast）。字符串是以 NUL 结尾的字节串，越界索引返回空串，切片边界会夹取；数组与裸内存不检查下标。`addr_of` 不做生命周期检查；`TVec` 元素地址在下次扩容后失效；`dict`、`set` 与 `enum` 是共享堆句柄（`set` 元素限 int/float/bool/string，`Any` 只装箱标量）。`ref` 只保证不可逃逸与必定已初始化：没有借用检查器，经引用做下标同样不检查。
 - **不可信输入与工具链。** 畸形源码应作为诊断上报，不能令编译器 panic；固定种子的模糊测试套件已覆盖词法器、解析器、类型检查器与 C 生成器。正则没有步数预算。可写缓存与工具路径属于受信配置。
-- **自举只覆盖子集。** 生产入口仍是 Rust CLI；自举实现与固定点、直接 C 比较只覆盖部分功能，并非全功能等价。命名空间/选择性导入、默认参数、`sizeof`/`addr_of`、元组、推导式、`ref`、`set`、方法、运算符重载、`with`、多数组长度参数、`where`、`enum`/`match`、`Any`、`TVec`、`closure`/`lambda`、`generator`/`yield`、`trait`/`impl`、反射（`TypeInfo`/`ReflectValue` 及内建）、`.rs`/CSS 导入，以及 `test` 与包管理命令都在自举范围之外，会被按名明确拒绝。见[自举文档](docs/selfhost.md)。
-- **边界。** 自动 GC 仍未落地，`stdlib/arena` 是可选的部分缓解（A3 未完全闭合）。类/继承、trait 默认方法体、downcast/运行时类型测试、trait 子类型、装饰器、lambda 语句体、按引用捕获、完整反射（动态构造、全局类型列举、局部变量/参数名、闭包捕获、字段偏移）以及 enum/标量实现 trait 均未实现；见[语言缺口与路线图](docs/language-gaps.md)。数组边界按设计仍不检查。TypeScript 前端只是子集，不是 JavaScript 运行时。
+- **自举只覆盖子集。** 生产入口仍是 Rust CLI；自举实现与固定点、直接 C 比较只覆盖部分功能，并非全功能等价。命名空间/选择性导入、默认参数、`sizeof`/`addr_of`、元组、推导式、`ref`、`set`、方法、运算符重载、`with`、多数组长度参数、`where`、`enum`/`match`、`Any`、`TVec`、`closure`/`lambda`、`generator`/`yield`、`trait`/`impl`、反射（`TypeInfo`/`ReflectValue` 及内建）、`.rs`/CSS 导入，以及 `test` 与包管理命令都在自举范围之外，会被按名明确拒绝。自动 GC 运行时 header 也不由自举 CLI/driver 注入（自举构建保持 GC-free）。见[自举文档](docs/selfhost.md)。
+- **边界。** A3 在普通单线程 Rust 构建上通过保守 GC 闭合，适用上面的边界（线程程序关闭自动 GC；`aoxn c`/手动 clang/自举 GC-free；保守保留；FFI/root 规则；无 finalizer）；它不是「所有内存都已完全托管」。类/继承、trait 默认方法体、downcast/运行时类型测试、trait 子类型、装饰器、lambda 语句体、按引用捕获、完整反射（动态构造、全局类型列举、局部变量/参数名、闭包捕获、字段偏移）以及 enum/标量实现 trait 均未实现；见[语言缺口与路线图](docs/language-gaps.md)。数组边界按设计仍不检查。TypeScript 前端只是子集，不是 JavaScript 运行时。
 
 ### 开发与验证
 
@@ -329,7 +331,7 @@ pnpm --dir ide typecheck
 cargo test --manifest-path ide/src-tauri/Cargo.toml
 ```
 
-未发布批次验证记录（2026-12-27，Windows x86_64，clang 23.1.2）：**编译器 536 项通过、0 失败**（其中 `tests/pipeline.rs` 264 项；新增 46 项为 `closures` 7、`generators` 11、`classes_traits` 13、`reflection` 10、`gc` 5），**包管理器 116 项通过、0 失败**。完整跑完后修复了 `emit_gen_next` 的 doc-test 代码块，随后 `cargo test --doc` 报告 0 失败。这是单机测试记录，不是安全审计；CI 覆盖情况见[变更日志](CHANGELOG.md)。
+未发布批次验证记录（2026-12-27，Windows x86_64，clang 23.1.2）：**编译器 544 项通过、0 失败、0 忽略**（其中 `tests/pipeline.rs` 264 项；新增 54 项为 `closures` 7、`generators` 11、`classes_traits` 13、`reflection` 10、arena `gc` 5、自动 GC `gc_auto` 8），**包管理器 116 项通过、0 失败**。`cargo test --doc` 报告 0 个可运行测试、0 失败。这是单机测试记录，不是安全审计；CI 覆盖情况见[变更日志](CHANGELOG.md)。
 
 ### 许可证
 
@@ -340,7 +342,7 @@ Aoxn 原创代码与文档采用 [MIT + No Capture 许可证（MITNC-1.1）](LIC
 | 主题 | 文档 |
 |---|---|
 | 语言 | [语言规范](docs/spec.md) · [语言缺口与路线图](docs/language-gaps.md) |
-| 库与工具 | [标准库](docs/stdlib.md) · [包管理器](docs/pkg-manager.md) · [IDE](docs/ide.md) |
+| 库与工具 | [标准库](docs/stdlib.md) · [GC 与 arena](docs/gc-notes.md) · [包管理器](docs/pkg-manager.md) · [IDE](docs/ide.md) |
 | 平台与互操作 | [安装](docs/install.md) · [平台支持](docs/platform-support.md) · [Rust 互操作](docs/rust-interop.md) · [C 兼容性](docs/c-compatibility.md) · [自举](docs/selfhost.md) |
 | 项目 | [安全政策](SECURITY.md) · [变更日志](CHANGELOG.md) · [许可证（MITNC-1.1）](LICENSE) |
 

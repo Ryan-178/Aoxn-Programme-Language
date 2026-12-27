@@ -70,6 +70,33 @@
 > an arm that leaves by `raise` narrows the same variable in both stages. The [wiki](../wiki/Self-Hosting.md) is frozen
 > historical material, not the authority for current status.
 
+## GC runtime boundary (unreleased, A3)
+
+Automatic GC belongs to the **Rust compiler's compile path only**. `aoxn run`,
+`aoxn build` and `aoxn test` inject `runtime/aoxn_gc.h` into their clang compile
+with `-include` (`src/codegen_c.rs::generate_to_object`). The selfhost CLI/driver
+(`selfhost/cli.ax`, `selfhost/driver.ax`) emits the same C and invokes clang
+itself without that flag, so:
+
+- a binary built by the selfhost CLI/driver is **GC-free** and keeps the old
+  never-freed allocator behaviour (ordinary strings, dicts, containers and
+  closure/generator/trait/reflection boxes are not reclaimed);
+- emitted C is unchanged, so `selfhost_driver_self_compiles` (fixed-point C and
+  object comparison) and `c_emitter_parity` remain byte-exact; the objects the
+  fixed point compares are produced through the selfhost emitter's own clang
+  invocation (for both the Rust-built and Aoxn-built driver), which does not
+  inject the header;
+- a Rust-built binary that runs the selfhost emitter (for example the stage-1
+  driver in `selfhost_driver_self_compiles`) still has GC for its own
+  allocations, but the C/objects it emits are unchanged;
+- `aoxn c` output compiled by hand is likewise GC-free. `AOXN_NO_GC=1` turns
+  injection off for Rust-built binaries; `AOXN_GC_RUNTIME` is a Rust-CLI
+  developer override and is not read by the selfhost CLI.
+
+There is no new syntax, so GC adds no stage-2 refusal: the runtime is injected
+outside the C text, not parsed. See `docs/gc-notes.md` and
+`docs/c-compatibility.md` for the boundaries.
+
 ## Current implementation status (2026-11-07)
 
 **Language features.** `selfhost/lexer.ax`, `parser.ax`, `typecheck.ax` and

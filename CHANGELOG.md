@@ -5,6 +5,86 @@ minor bumps while pre-1.0: each minor version is a language milestone.
 
 ## [Unreleased]
 
+### Automatic GC: header-only conservative mark-sweep runtime (language-gaps A3)
+
+A3 is closed for ordinary single-threaded programs built by the Rust compiler.
+`aoxn run`, `aoxn build` and `aoxn test` now compile the (byte-unchanged)
+generated C with `runtime/aoxn_gc.h` injected through clang `-include`, so
+unreachable strings, containers, closure/generator/trait/reflection objects and
+cycles are reclaimed automatically. `AOXN_NO_GC=1` opts out; `aoxn c` + manual
+clang, selfhost-built binaries and multi-threaded automatic collection are
+outside this guarantee (boundaries below).
+
+- **Injection, without touching emitted C.** The runtime is a header-only C
+  file (`runtime/aoxn_gc.h`) embedded in the compiler binary
+  (`src/gc_runtime.rs`, `include_str!`), materialised to a content-addressed
+  file under the OS temp dir, and passed to clang as `-include <path>` in
+  `src/codegen_c.rs::generate_to_object`. `aoxn c`, `c_emitter_parity` and the
+  selfhost fixed point stay byte-exact. `AOXN_GC_RUNTIME=<path>` selects an
+  alternate header (development); `AOXN_NO_GC=1` disables injection. Both env
+  values are hashed into the executable cache key (`src/main.rs`).
+- **All allocations are redirected.** The header's macro block rewrites
+  `malloc`/`realloc`/`free`/`calloc` (the stdlib externs) and
+  `__builtin_malloc`/`__builtin_realloc`/`__builtin_free`/`__builtin_calloc`,
+  covering codegen helpers (`+`, f-strings, `str()`, `s[i]`, slices,
+  `dict`/`set`/enum/`Any`/trait boxes, closure environments, generator frames,
+  reflection boxes/error strings) and all 283 stdlib malloc/realloc/free sites
+  (`Vec`, `TVec`, `StrBuf`, JSON, UI state, arena chunks, ...). `ax_err_msg`
+  becomes a scanned root; `CreateThread`/`pthread_create` become latch wrappers.
+- **Conservative mark-sweep, non-moving.** 32-byte block header before a
+  16-byte-aligned payload; metadata table with free-list reuse. Roots: the
+  owner thread's native stack (OS stack top via TEB `NT_TIB.StackBase` /
+  `__libc_stack_end` / weak `pthread_getattr_np` / `pthread_get_stackaddr_np`),
+  `_setjmp` callee-saved registers, `ax_err_msg`, explicit roots and pinned
+  blocks. Stack/register/heap payloads are scanned at byte stride, so unaligned
+  pointer copies and interior pointers (arena/JSON/FFI strings) are found.
+  Marking is iterative; cycles are reclaimed; there is no compaction.
+- **Trigger and API.** Auto collection runs at the top of `ax_gc_malloc` when
+  bytes allocated since the last sweep reach the threshold, then
+  `max(2 * live_bytes, 1 MiB)`. `realloc` never triggers a collection itself.
+  `ax_gc_collect()` is the explicit safe-point call; `free` releases an exact
+  payload immediately and passes unknown pointers to libc; `realloc` keeps its
+  semantics. `ax_gc_*` long-long helpers expose stats, pin/root,
+  enable/disable and thread-count hooks (full list: `runtime/README.md`).
+- **Threads: sticky latch.** Wrapped `CreateThread`/`pthread_create` set
+  `ax_gc_threads_ever = 1` before calling the OS, so automatic GC stays off for
+  the rest of the run; `ax_gc_threads_enter/leave` and
+  `ax_gc_set_thread_count(n > 1)` also latch/count. `ax_gc_collect()` refuses
+  on a non-owner thread or while the cooperative count is > 1. Worker
+  allocations are still tracked and can be collected explicitly by the owner
+  after join; worker stacks are never scanned. Fibers/user stack switching are
+  unsupported.
+- **Boundaries (documented in `docs/gc-notes.md` §3).** Conservative retention
+  (stale pointer-sized stack/register values can keep blocks alive longer); no
+  compaction. Only scanned memory is a root: pointers hidden in
+  Rust/OS/foreign memory, other threads, non-scanned statics or encoded /
+  bit-packed form need pin/root; `as_ptr`/`store_i64`/`addr_of` do not pin
+  (unaligned pointers in scanned memory are found by byte-stride scanning).
+  FFI ownership: foreign code must not libc-`free`/`realloc` Aoxn malloc
+  pointers, and must pin/root Aoxn pointers it stores across collections.
+  Rust-bridge libc allocations (macOS HTTP `leak_bytes`) stay uncollected. No
+  finalizers/weak references: `with`/`Arena.close`/`vec_free` still run; a
+  dropped generator frame is reclaimed without running pending `with` cleanup.
+  UAF/double-free/interior-`free` remain UB; ASan fake stacks are not supported;
+  Linux pre-2.34 weak pthread may decline to collect. `aoxn c` + manual clang,
+  selfhost CLI/driver builds and `AOXN_NO_GC=1` builds are GC-free. A3 is
+  closed for ordinary single-threaded Rust-built programs **with these
+  boundaries**, not "all memory fully managed". `stdlib/arena` remains an
+  opt-in deterministic region allocator (entry below).
+- **Tests:** `tests/gc_auto.rs` (new; automatic-GC evidence, **8 passed**,
+  15.38 s in the full suite) and `tests/gc.rs` (arena, 5 tests, unchanged;
+  **5 passed**, 6.09 s). Final run on 2026-12-27, Windows x86_64, clang
+  23.1.2: `cargo test -p aoxn --locked --no-fail-fast` **544 passed, 0 failed,
+  0 ignored** across 52 result groups (`tests/pipeline.rs` 264/264; doc-tests
+  0 runnable, 0 failed); `bash run_pkg_tests.sh --locked` **116 passed,
+  0 failed**. Runtime standalone tests: `runtime/gc_selftest.c` (14 groups /
+  2,872 checks, 0 failures at O0/O2/O3) and `runtime/gc_codegen_smoke.c`
+  (42 checks), results in `runtime/README.md`.
+  Docs: this entry; `docs/gc-notes.md` (rewritten); `docs/language-gaps.md` A3;
+  `docs/spec.md` §Memory management; `docs/stdlib.md` §arena;
+  `docs/selfhost.md`; `docs/c-compatibility.md`; `AGENTS.md`; `README.md` and
+  `SECURITY.md` (English + Chinese).
+
 ### Closures and lambdas (language-gaps C2)
 
 A new callable VALUE type `closure(A, ...) -> R` and `lambda` expressions close
@@ -82,7 +162,9 @@ parameters, loop counters and `with`/`try` state preserved in the frame.
 - Errors propagate at the consuming `for`/`next` (catchable by `try`; the
   generator is then done). A consumer `break` leaves the handle resumable;
   `with` closes on resume across its exit or on raise. Dropping a handle
-  mid-iteration skips pending `with` releases (no GC/finalizers).
+  mid-iteration skips pending `with` releases (no finalizers; the unreachable
+  frame is reclaimable by the A3 GC in GC-enabled builds, never in GC-free
+  builds).
 - Lowering keeps the original C function name/signature as a factory returning
   `ax_gen*`: a heap frame holds params + all locals + persistent loop state; a
   step function resumes with a `switch(state)`/`goto resume_k`. Runtime helpers
@@ -91,7 +173,8 @@ parameters, loop counters and `with`/`try` state preserved in the frame.
   `generator[` and `yield` **by name** (`generator`/`next` as ordinary names
   still work; `tests/generators.rs` pins stage-2 refusals and C parity).
 - Boundaries: no `send()`, `yield from`, generator expressions, comprehensions
-  over generators, explicit `close` or frame reclamation; `while` conditions
+  over generators or explicit `close` (unreachable frames are reclaimable by
+  the A3 GC in GC-enabled builds, not in GC-free builds); `while` conditions
   do not narrow nullables. Tests: `tests/generators.rs` (11). Docs:
   `docs/spec.md` §Generators, `docs/generators-notes.md`,
   `docs/language-gaps.md` C3.
@@ -112,7 +195,8 @@ classes/inheritance/default-method half stays out of scope.
   struct field/dict insert/annotated array literal (and an unannotated `[s, c]`
   joins at the trait). Calls go through `ax_call_<Trait>_<method>` → vtable →
   shim → concrete impl; widening boxes a copy, copies share the handle, methods
-  take `self` by value and boxes are never freed. Trait values nest in fields,
+  take `self` by value; boxes are GC-managed when the A3 GC is enabled and
+  never freed in GC-free builds. Trait values nest in fields,
   arrays, dicts, tuples and `Shape | None`; trait methods may take/return trait
   values; imports (`import *` / `lib.Shape`) work.
 - Trait values are opaque: field access, construction, `match`, `with`, `==`/
@@ -174,14 +258,14 @@ closure has — and walk any value generically.
   Docs: `docs/spec.md` §Reflection, `docs/reflection-notes.md`,
   `docs/language-gaps.md` A4.
 
-### `stdlib/arena`: opt-in scoped memory (language-gaps A3, partial)
+### `stdlib/arena`: opt-in scoped memory (language-gaps A3)
 
-A3 is **partially addressed, not closed**. A new standalone standard-library
-module `stdlib/arena.ax` provides a chunked, 16-byte-aligned bump/region
-allocator for work with a known lifetime boundary: `with arena_new() as a:`
-runs `Arena.close` on every exit through the existing C6 protocol (normal end,
-`return`, `raise`, `break`/`continue`, nested `with`), and a long-lived arena
-can reuse its high-water memory with `arena_reset(a)`.
+`stdlib/arena.ax` remains the opt-in deterministic region allocator alongside
+the automatic GC above: a chunked, 16-byte-aligned bump/region allocator for
+work with a known lifetime boundary. `with arena_new() as a:` runs `Arena.close`
+on every exit through the existing C6 protocol (normal end, `return`, `raise`,
+`break`/`continue`, nested `with`), and a long-lived arena can reuse its
+high-water memory with `arena_reset(a)`.
 
 - API: `arena_new/new_cap`, `arena_alloc/zalloc/copy`, arena strings
   (`arena_str/str_n/sub/concat/concat3/join[N]/from_int/from_float/from_bool`),
@@ -190,23 +274,26 @@ can reuse its high-water memory with `arena_reset(a)`.
   `Arena.close` methods. `arena_keep` / `arena_keep_n` copy a value out to
   ordinary heap before the region dies. OOM/negative/oversized requests raise
   catchable errors.
-- Only blocks built in the arena are reclaimed. Ordinary `+`, f-strings,
-  `str(n)`, `s[i]`, `s[a:b]`, `str_sub`, and `dict`/`set`/enum/`Any`/`Vec`/
-  `TVec`/`StrBuf` allocations still leak; there is no tracing GC, refcounting,
-  escape analysis or finalizer. A conservative collector was evaluated and
-  rejected as unsound without changing value representations, allocation sites
-  and the stdlib (two allocators, raw `char*`/interior pointers, no stack maps
-  or thread registration, byte-identity); see `docs/gc-notes.md` §1.
+- The arena reclaims only blocks built in it, at reset/close. Under the default
+  GC (Rust-built single-threaded programs) ordinary `+`, f-strings, `str(n)`,
+  `s[i]`, `s[a:b]`, `str_sub`, `dict`/`set`/enum/`Any`/`Vec`/`TVec`/`StrBuf`
+  allocations, `arena_keep` copies and arena chunks are tracked and reclaimed
+  once unreachable; in GC-free builds (`aoxn c` + manual clang, selfhost,
+  `AOXN_NO_GC=1`) the old never-freed behaviour remains. Arena chunks and kept
+  copies are still freed deterministically and immediately by
+  `arena_reset`/`Arena.close`; GC never makes a pointer used after reset/close
+  valid. The arena module adds no compiler analysis, finalizer or escape
+  analysis; see `docs/gc-notes.md` §3–§4.
 - Arena lifetime is a discipline: pointers die at reset/close; don't store them
   in a dict/Vec/struct across a reset; a raise payload built in the arena must
   be `arena_keep`d; one arena per thread.
-- No compiler source or syntax changed: programs that don't import the module
-  emit byte-identical C. Tests (`tests/gc.rs`, 5): 3,000 reset rounds serve
-  9.6 MB through a 16 KiB / 4-chunk high-water mark; 400 MiB of churn under
-  `with`/explicit close peaks at ~6 MiB RSS (vs ~405 MiB unclosed); all
-  primitives, alignment, embedded NUL, copy-out, raise payload, and all `with`
-  exit paths. Docs: `docs/stdlib.md` §arena, `docs/gc-notes.md`,
-  `docs/language-gaps.md` A3.
+- No syntax changed: programs that don't import the module emit byte-identical
+  C, and the arena module itself adds no compiler code. Tests (`tests/gc.rs`,
+  5): 3,000 reset rounds serve 9.6 MB through a 16 KiB / 4-chunk high-water
+  mark; 400 MiB of churn under `with`/explicit close peaks at ~6 MiB RSS (vs
+  ~405 MiB unclosed); all primitives, alignment, embedded NUL, copy-out, raise
+  payload, and all `with` exit paths. Docs: `docs/stdlib.md` §arena,
+  `docs/gc-notes.md`, `docs/language-gaps.md` A3.
 
 ### License: MITNC-1.1
 

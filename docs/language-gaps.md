@@ -18,7 +18,7 @@
 |---|---|---|
 | **A1** ~~没有引用类型~~ —— **unreleased 已落地**（显式、不可逃逸的 `ref` 参数/绑定；值语义仍是默认） | 全值语义，没有 `&T` | 一切「共享可变对象」的**非句柄**形态、push 后递归的 `Vec` 助手、swap/out 参数 |
 | **A2** ~~没有 `sizeof`、不能取结构体地址~~ —— **unreleased 已落地**（`sizeof(T)` + `addr_of(x)` + `stdlib/tvec` 的 `TVec`） | 容器只能装 8 字节槽 | 所有非槽位类型的容器（结构体 / 元组 / 嵌套列表） |
-| **A3** ~~没有 GC，拼接与 dict 泄漏~~ —— **unreleased 部分解决**：`stdlib/arena.ax` 提供 `with` 自动释放 / `arena_reset` 的 opt-in 区域分配；普通 `+`、f-string、`dict` 等仍泄漏，**无自动 GC** | 只增不减 | 长驻进程（web 框架）可通过 per-request arena 限定峰值；语言级自动回收仍缺 |
+| **A3** ~~没有 GC，拼接与 dict 泄漏~~ —— **unreleased 已闭合（Rust 构建的普通单线程程序）**：`aoxn run/build/test` 默认注入 header-only 保守 mark-sweep GC（`runtime/aoxn_gc.h`）；普通 `+`/f-string/`dict`/`Vec` 等不可达即回收（含环）；`aoxn c`/手动 clang/自举/`AOXN_NO_GC=1` 仍无 GC，线程程序关闭自动 GC，边界见 §A3 | 自动回收（有文档化边界） | 长驻进程与通用 web 框架不再默认泄漏；保守非移动、扫描根、FFI/pin 与线程 latch 仍需遵守（`docs/gc-notes.md`） |
 | **A4** ~~没有反射~~ —— **unreleased 已落地**（`TypeInfo` / `ReflectValue` 运行时描述符 + 49 个内建，字段/变体/函数签名查询、运行期字段读写、通用序列化） | 无法在运行期问「这是什么」 | pickle、ORM、fixture 注入；通用 JSON 序列化/对象映射 |
 | **B1** ~~没有 `enum` / 可标记联合 / `Any`~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
 | **B2** ~~`dict[V]` 单值类型 + **O(n) 查找**~~ —— **unreleased 已落地**（每类型开放寻址索引；单值类型不变） | 「一个设置表，不是一个数据库」 | 大规模映射（会话、路由表、词表） |
@@ -245,12 +245,57 @@ only).」
 **代价　小 → 中。解锁　大** —— 原语很小；容器与它的测试、文档是中等工作量。
 这是 numpy / Pillow / 通用容器的共同前置。
 
-### A3 没有 GC，字符串拼接与 dict 值永不释放 —— **unreleased 部分解决（opt-in arena）**
+### A3 没有 GC，字符串拼接与 dict 值永不释放 —— **unreleased 已闭合（普通单线程 Rust 构建；保守 mark-sweep 自动 GC）**
 
-**unreleased 的缓解**　`stdlib/arena.ax` 增加了**分块、确定性的区域分配器**，是本节
-所说「arena 只在已知边界处整块释放」的那条路。`with arena_new() as a:` 通过
-已有的 C6 `Arena.close` 在每条出口释放（正常、return、raise、break/continue、
-嵌套 with）；长驻循环可以用 `arena_reset(a)` 复用整块高水位内存。
+**unreleased 的实现**　`runtime/aoxn_gc.h` 是 header-only 的保守 mark-sweep GC
+运行时：由 Rust 编译器在 `src/gc_runtime.rs` 里 `include_str!` 进二进制，写到
+系统临时目录的 content-addressed 文件，再在
+`src/codegen_c.rs::generate_to_object` 给 clang 加 `-include <header>`。
+**生成的 C 文本不变**，所以 `aoxn c`、`c_emitter_parity` 与自举固定点的 C/对象
+比较保持逐字节一致。`aoxn run/build/test` 因此默认启用 GC；`AOXN_NO_GC=1`
+退回旧分配器，`AOXN_GC_RUNTIME=<path>` 可换 header（开发用）；两者都进可执行
+文件缓存键。
+
+- **重定向所有分配点**：header 末尾的宏块把生成 C 里的 `malloc`/`realloc`/
+  `free`/`calloc` 与 `__builtin_malloc`/`__builtin_realloc`/`__builtin_free`
+  重定向到收集器。覆盖 codegen helper（`+`、f-string、`str()`、`s[i]`、切片、
+  dict/set/enum/Any/trait 盒、闭包环境、生成器帧、反射盒/错误串）以及 stdlib
+  全部 283 个 `malloc`/`realloc`/`free` 站点（`Vec`、`TVec`、`StrBuf`、JSON、
+  UI 状态、arena chunks 等）。`ax_err_msg` 改名为被扫描的全局根；
+  `CreateThread`/`pthread_create` 包一层 sticky latch（见下）。
+- **运行时**：32 字节块头 + 16 字节对齐 payload；根 = 当前线程原生栈（Windows
+  x64 TEB `NT_TIB.StackBase`；Linux `__libc_stack_end` / 弱
+  `pthread_getattr_np`；macOS `pthread_get_stackaddr_np`）、`_setjmp` 保存的
+  callee-saved 寄存器、`ax_err_msg`、显式 root 数组、pinned 块；栈/寄存器/堆
+  payload 按**字节步长**扫描（`store_i64` 可写入任意偏移），内部指针解析到块
+  基址（arena/JSON/FFI 的 interior string 需要）；迭代标记、非移动（无压缩），
+  标记-清除可回收环。自动收集在 `ax_gc_malloc` 顶部当
+  `bytes_since_gc >= threshold` 时触发，阈值为 `max(2 × live, 1 MiB)`；
+  `ax_gc_collect()` 可在安全点显式回收；`free` 对精确 payload 立即释放，
+  `realloc` 保持 libc 语义；`ax_gc_*` 提供 pin/root/stats/线程计数等接口
+  （Aoxn 可用 `extern def` 声明 `long long` 签名，完整列表见
+  `runtime/README.md`）。
+- **线程边界（sticky latch）**：`CreateThread`/`pthread_create` 的包装在调用
+  真实 OS API 前设置 `ax_gc_threads_ever=1`，此后整次运行自动 GC 永久关闭；
+  `ax_gc_threads_enter/leave` 和 `ax_gc_set_thread_count(n > 1)` 也设置 latch
+  并维护协作计数。只有 owner 线程能手动 `ax_gc_collect()`，非 owner 或计数 > 1
+  时拒绝（返回 0、累计 skipped）。worker 的分配仍被追踪，join 后 owner 可在
+  静止点手动 collect；worker 的栈/寄存器从不扫描。绕过包装的 foreign/Rust
+  线程不计数。
+- **明确边界**：保守非移动（栈/寄存器里的陈旧指针值可造成 false retention，
+  无 compaction）；只扫描被扫描内存中的根（藏在 Rust/OS/非扫描内存或其他线程
+  栈里的指针，以及 `as_ptr`/`store_i64` 后没有扫描持有者的裸地址，都需 pin/root；
+  未对齐存放的指针能被字节扫描找到，编码/位打包的找不到）；FFI 所有权（外部
+  代码不得 `libc-free` Aoxn malloc 的指针，也不能跨收集缓存未 pin 的 Aoxn
+  指针）；Rust 桥的 libc 分配（macOS HTTP `leak_bytes`）不回收；无 finalizer
+  （`with`/arena 显式清理照常；丢弃的生成器帧会被回收但不跑清理）；
+  double-free/UAF 仍是 UB；无 ASan fake-stack，fibers/栈切换不支持；Linux
+  pre-2.34 弱 pthread 可能降级为不收集；`aoxn c` + 手动 clang、selfhost
+  CLI/driver 构建的二进制仍是 GC-free（旧行为），`AOXN_NO_GC=1` 也一样。
+- **arena 仍是 opt-in**：`stdlib/arena.ax` 不变，`with arena_new() as a:` /
+  `arena_reset` 仍提供确定性区域回收（以及 GC-free 构建里的有界内存）；GC 构建
+  里 arena chunks 与 `arena_keep` 拷贝也会被追踪回收，但 reset/close 仍即时
+  确定释放，reset 后用旧指针仍是 UB。
 
 ```Aoxn
 import * from "stdlib/arena"
@@ -261,40 +306,39 @@ def render(n: int) -> string:
         return arena_keep(arena_concat3(a, "item-", id, ":ok"))
 ```
 
-- API：`arena_new/new_cap/alloc/zalloc/copy/str/str_n/sub/concat/concat3/join/
-  from_int/from_float/from_bool`、`arena_keep/keep_n`（拷出到普通堆）、
-  `ABuf` 构建器（`ab_*`）、统计（`cap/used/served/allocs/resets/chunks`），
-  以及 `Arena.reset` / `Arena.close`。
-- 它只回收**在本 arena 里构造**的块与字符串（以及 `ABuf` 缓冲）；普通 `+`、
-  f-string、`str(n)`、`s[i]`、`s[a:b]`、`str_sub`、dict/set/enum/Any/Vec/
-  TVec/StrBuf 仍然 `malloc` 且不释放。`arena_keep` 拷出的字符串也不会自动释放。
-- 生命周期是显式的：`arena_reset` / `arena_close` 之后旧指针失效；arena 字符串
-  不能跨 reset 存进 dict/struct/Vec；`raise` 的 payload 若来自 arena，需先
-  `arena_keep`。单线程使用。
-- **这不是完整 GC。** 为什么没有做保守式 mark-sweep：两套分配器（codegen 的
-  `__builtin_malloc` 与 stdlib 的外部 `malloc`）、字符串的 `char*`/内部指针、
-  无栈图（stack map）、线程栈、以及字节级不变性都会让「只跟踪自己的块」的
-  收集器不安全；完整方案需改值表示、分配点与 stdlib 全部。证据与边界见
-  `docs/gc-notes.md`，测试 `tests/gc.rs`（5 条：3000 轮 reset 峰值 16 KiB /
-  服务 9.6 MB、400 MiB 关闭后 RSS 峰值 6 MiB、with 各出口、所有 primitive、
-  copy-out/raise 生命周期）。
+**结论**　A3 对**普通、单线程、由 Rust 编译器构建的程序**（`aoxn run`/`build`/
+`test`）已闭合：普通 `+`、f-string、`str()`、切片、dict/set/enum/Any、Vec/TVec、
+闭包/生成器/trait/反射等不可达分配（含环）自动回收，不再需要 arena 才能控制
+内存。这不是「所有内存都已完全托管」：边界如上（保守/非移动、扫描根、线程
+latch、`aoxn c`/手动 clang/自举 GC-free、FFI、无 finalizer、UB 依旧）。
+测试：`tests/gc_auto.rs`（自动 GC 证据；**8 条通过、0 失败**，完整套件中
+15.38 s）与 `tests/gc.rs`（arena 5 条不变，完整套件中 5 通过、0 失败、6.09 s；
+历史证据与本次边界见 `docs/gc-notes.md` §5）。2026-12-27 Windows x86_64 /
+clang 23.1.2 的完整 `cargo test -p aoxn --locked --no-fail-fast` 为
+**544 通过、0 失败、0 忽略**（`tests/pipeline.rs` 264 项）；包管理器
+`run_pkg_tests.sh --locked` 116 通过、0 失败；doc-test 0 可运行、0 失败。
+运行时自测（`runtime/gc_selftest.c` 14 组 / 2,872 检查，O0/O2/O3 均通过；
+`runtime/gc_codegen_smoke.c` 42 检查）记录在 `runtime/README.md`。
 
-**结论**　长驻服务**可以**按请求/单位工作套 arena 把临时内存峰值压到高水位，
-但语言级的自动回收（尤其普通 `+` 与 dict）仍未落地，A3 **部分关闭**。
+**缺什么**　~~无自动 GC；拼接结果与 dict 值永不释放~~ —— 已由上面的自动 GC
+取代（`docs/spec.md` §Memory management / §Strings 已同步）；剩余边界见上，
+不再是「缺少自动回收」这一项。
 
-**缺什么**　`docs/spec.md:96`：拼接结果堆分配且**故意不释放**；
-`docs/spec.md:757`：dict 值也活到程序结束。
+**挡住了什么**　曾**挡住长驻进程**：flask 每处理一个请求就拼若干临时字符串，
+RSS 单调增长到进程结束。现在单线程 Rust 构建的通用 web 框架不再默认撞上这一条；
+多线程服务仍会 latch 掉自动 GC，需要显式收集（join 后由 owner）或 arena/缓冲区
+纪律。`web/http_buf.ax` 的预分配字节缓冲区仍是好实践，但不再是唯一出路。
 
-**挡住了什么**　**长驻进程**。flask 每处理一个请求就拼若干临时字符串，
-RSS 单调增长到进程结束。现有 web 服务器是靠预分配的字节缓冲区
-（`web/http_buf.ax`）绕过去的，那是**为服务器专门写的纪律，不是语言给的能力**。
-任何通用 web 框架都会撞上。
+**要动哪里**　实际落点：`runtime/aoxn_gc.h`（新运行时）、`src/gc_runtime.rs`
+（嵌入/落盘/开关）、`src/codegen_c.rs::generate_to_object`（`-include` 注入）、
+`src/main.rs`（缓存键）、`src/lib.rs`（模块）。不改值表示、不改 stdlib 分配点、
+不改生成的 C 文本。早先设想的「保守式 mark-sweep 需改值表示 / shadow stack /
+线程注册 / 字节级不变性」由 header 注入 + 栈/寄存器/字节扫描 + 单 owner 线程
+latch 绕开。
 
-**要动哪里**　需要 codegen 知道谁持有谁 → 逃逸分析或保守的「永不释放 +
-arena」策略（arena 只在已知边界处整块释放，比逐个 free 容易得多）。
-
-**代价　大。** 但注意：**这是一个「已知会疼但可以晚疼」的问题**——
-只有在写长驻服务时才疼。
+**代价**　已付：新运行时（header-only C）+ 编译器注入/缓存键 + 测试；持续代价
+是**保守与边界**（非移动/可能延迟回收、单 owner、FFI/pin 纪律），不是零成本
+的精确 GC。
 
 ### A4 没有反射 —— **unreleased 已落地（运行时元数据 + `ReflectValue`）**
 
@@ -662,7 +706,8 @@ def main() -> int:
   值/函数指针/可空；泛型生成器单态化（`def repeat[T](x:T,n:int)->generator[T]`），
   struct 方法、默认参数、`where` 约束都可用。
 - `with` 在生成器里按步骤清理（正常、`break`/`continue`、裸 `return`、raise）；
-  **边界**：丢弃句柄不触发清理（没有 GC/finalizer），resume 退出 `with` 时才释放。
+  **边界**：丢弃句柄仍不触发清理（GC 会回收不可达帧，但没有 finalizer），
+  resume 退出 `with` 时才释放。
   生成器里的 raise 在**消费点**（`for`/`next`）可被 `try` 捕获，未捕获是普通
   报告 + exit 1；raise 后句柄 done。`try`/`except` 可在生成器体内工作。
 - 降级：每个生成器函数一个堆帧 `ax_gen_frame_<c>`（参数 + 全部局部 + 循环/with
@@ -674,8 +719,9 @@ def main() -> int:
   raise 传播、错误诊断、非生成器 C、stage-2 拒绝）。
 
 **不在范围**　`send()` 双向生成器、`yield from`、生成器表达式、对生成器的推导式、
-显式 `close()`；句柄/帧不释放（无 GC）；`while` 条件不做 nullable 收窄（手工
-`next` 循环用 `for` 或 `if`/guard-return 写法）。详见 `docs/generators-notes.md`。
+显式 `close()`；无 finalizer（不可达帧由 GC 回收，但丢弃句柄不跑清理）；`while`
+条件不做 nullable 收窄（手工 `next` 循环用 `for` 或 `if`/guard-return 写法）。
+详见 `docs/generators-notes.md`。
 
 **缺什么**　roadmap 第 9 条。
 
@@ -713,7 +759,8 @@ Circle:` 写该 struct 的实现，方法降级为普通的 `Circle.area` 函数
   在注解 let/赋值/实参/返回值/字段/dict 插入/注解数组字面量处隐式加 box
   （值复制语义保留），`s.area()` 发射 `ax_call_Shape_area(s)` → vtable →
   shim → 具体 `Circle.area`。一个 box 每次 widening 分配一次；拷贝共享
-  handle，方法照常按值接收 `self`；box 不释放（和 enum/dict 一样）。
+  handle，方法照常按值接收 `self`；不可达后由自动 GC 回收（GC-free 构建里
+  不释放；和 enum/dict 一样）。
 - trait 值可以放进 struct 字段、数组、`dict[Shape]`、`Shape | None`、tuple；
   接口方法可以接收/返回 trait 值；trait 值是不透明的（只能调用声明的方法，
   没有字段访问/构造/downcast/`==`/`with`/运算符分派）。模块导入（`import *`
@@ -1075,8 +1122,9 @@ docs/spec.md  tests/pipeline.rs
 struct 方法、C5 的运算符重载、C6 的 `with`、B5 的多长度参数 + `where` 约束
 也都落地（见上文各节）；第 8 项（enum / 可标记联合 + `Any`）也已落地。
 第 10 项里的闭包（C2）、生成器（C3）、trait 接口（C4 主体）也已落地；
-剩余大项是类/继承/默认方法、装饰器，以及 A3 的自动 GC（目前只有 opt-in
-arena）与 A4 反射的若干边界（见上文）。
+剩余大项是类/继承/默认方法、装饰器，以及 A4 反射的若干边界（见上文）。
+A3 的自动 GC 已在普通单线程 Rust 构建落地（边界见 §A3），`stdlib/arena`
+保留为 opt-in 的确定性区域分配器。
 
 ---
 

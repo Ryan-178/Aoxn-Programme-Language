@@ -6,6 +6,7 @@ pub mod assets;
 pub mod codegen_c;
 pub mod files;
 pub mod fmt_spec;
+pub mod gc_runtime;
 pub mod hashing;
 pub mod lexer;
 pub mod parser;
@@ -1274,4 +1275,3 @@ fn link_inner(obj_path: &Path, exe_path: &Path, libs: &[String], lib_paths: &[St
     }
     Ok(())
 }
-
