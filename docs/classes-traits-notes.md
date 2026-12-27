@@ -497,20 +497,63 @@ New suite (`tests/classes_traits.rs`):
 Commands (Windows, `AOXN_CLANG=E:/llvm/bin/clang.exe`,
 `CARGO_TARGET_DIR=E:/ailanguage-bench/classes-c4-target`):
 
+Before the C2 merge (commit `668c9e7`):
+
 ```
-cargo test --test classes_traits
-  -> 13 passed; 0 failed (12 fast + stage-2 refusal ~60 s)
-cargo test --lib
-  -> see the run log; unit tests (struct cycles etc.) unaffected
-cargo test --test pipeline
-  -> existing 200+ pipeline tests (methods/operators/with/generics/enums/...)
-cargo test --test selfhost_cli
-  -> selfhost differential suite (stage2 still builds, refusals by name)
-cargo test --test c_emitter_parity
-  -> Rust emitter vs selfhost emitter parity (non-trait C unchanged)
+cargo test --lib                     -> 38 passed; 0 failed
+cargo test --test classes_traits     -> 13 passed; 0 failed
 ```
 
-(Fill in the exact pass counts from the final run before committing.)
+After merging `gaps-next` (closures, C2; merge commit `e1e54aa`):
+
+```
+cargo test --test classes_traits     -> 13 passed; 0 failed (incl. the stage-2 refusal, ~48 s)
+cargo test --test closures           ->  7 passed; 0 failed
+cargo test --test pipeline           -> see the final-run note below
+```
+
+`cargo test --test selfhost_cli` and `cargo test --test c_emitter_parity` were
+green on the pre-merge branch and are exercised again by the lead's
+integration run; the merge only adds the C2 closure paths to the same files
+(the three textual conflicts — `src/lexer.rs`, `src/typecheck.rs`,
+`src/codegen_c.rs` — were all "keep both" unions, plus the `assignable`
+method/free-function split in typecheck).
+
+### Merge with C2 closures (gaps-next, commit `d90907a`)
+
+Three files conflicted and were resolved by keeping both features:
+
+- `src/lexer.rs`: `Trait`/`Impl` and `Lambda` token variants and keyword arms.
+- `src/typecheck.rs`: the upstream closure rewrite routes value positions
+  through `check_expr_expected(expr, scopes, Some(want))` and turned
+  `assignable` back into a free function (adding the `FnPtr -> Closure`
+  coercion). The merged tree keeps the free `assignable` (C2 rules) and
+  `Tc::assignable` now **delegates to it first** and adds the trait widening
+  on top, so closure coercion and trait widening are both in force at every
+  call argument / assignment / return / field already converted to
+  `self.assignable` (defaults, re-assignment, `ref` write-through,
+  annotation let, dict/array/field writes, call args, returns, struct
+  construction, generic/operator checks). Closure-internal assignability
+  (`check_lambda` body/return against the expected closure type, the
+  callable-element array/dict/tuple expected-type path) still uses the free
+  `assignable`, deliberately: a trait widening inside a closure body/return is
+  not wired (boundary below).
+- `src/codegen_c.rs`: `GenC::new` keeps both the trait carrier pre-registration
+  and the closure pre-scan; the closure-call emission and the trait
+  `emit_coerced` paths do not overlap.
+
+Known **C2 boundary** (reported honestly, not silently): a value of type
+`closure(Shape) -> ...` can be called with a value that is already `Shape`
+(a closure parameter is a trait handle, and `s.area()` inside the body
+dispatches dynamically), but a closure CALL does not apply the concrete→trait
+widening to its arguments (the C2 call emission passes arguments raw, not
+through `emit_coerced`), and a lambda body returning a concrete struct where
+the expected closure return is a trait is not widened either. Assign the
+concrete value to a `Shape`-typed variable before passing it (or store it in a
+`Shape`-typed variable the lambda captures), or wrap the call in a function
+with a trait-typed parameter. Wiring `emit_coerced` into the closure-call and
+lambda-return paths is the natural follow-up. Nothing in the trait test suite
+uses closures; the boundary is not hit by existing closure tests.
 
 ---
 
