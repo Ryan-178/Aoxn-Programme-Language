@@ -53,6 +53,41 @@ impl EnumInfo {
 
 pub type EnumTable = HashMap<String, EnumInfo, FastBuild>;
 
+/// one method of a `trait` declaration (unreleased, C4 residual): the
+/// signature after the receiver. The receiver is always the trait itself, so
+/// it is not repeated here — `params` are the explicit arguments in order.
+#[derive(Debug, Clone)]
+pub struct TraitMethod {
+    pub name: String,
+    /// explicit parameters after the receiver: (name, type)
+    pub params: Vec<(String, Type)>,
+    pub ret: Type,
+    pub pos: Pos,
+}
+
+/// one `trait` declaration's resolved contract (unreleased, C4 residual).
+#[derive(Debug, Clone)]
+pub struct TraitInfo {
+    pub methods: Vec<TraitMethod>,
+}
+
+pub type TraitTable = HashMap<String, TraitInfo, FastBuild>;
+
+/// validated `(trait, struct)` implementation pairs (unreleased, C4
+/// residual). A trait is implemented at most once per struct; this set is
+/// what `assignable` and the `where T: Trait` constraint consult.
+pub type ImplSet = HashSet<(String, String), FastBuild>;
+
+/// is a trait type a structural (compound) value for `==`? A trait value is
+/// an opaque handle; comparing handles is not equality of what they hold, so
+/// like a struct it refuses `==` without an operator protocol.
+fn is_trait_type(t: &Type, traits: &TraitTable) -> Option<String> {
+    match t {
+        Type::Struct(n) if traits.contains_key(n) => Some(n.clone()),
+        _ => None,
+    }
+}
+
 /// internal maps keyed by short identifiers use the fast hasher
 /// (see hashing.rs); their iteration order is never observable
 type SigMap = HashMap<String, FnSig, FastBuild>;
@@ -76,6 +111,14 @@ pub struct Tc<'a> {
     /// `enum` declarations (unreleased, language-gaps B1): name -> variants.
     /// An enum's type is `Type::Struct(name)`; this table distinguishes it.
     pub enums: &'a EnumTable,
+    /// `trait` declarations (unreleased, C4 residual): a trait shares the
+    /// type-name space, so a trait-typed value is `Type::Struct(trait)` too.
+    /// This table is what tells the checker that name is an interface (so a
+    /// method call on it dispatches dynamically) rather than a struct.
+    pub traits: &'a TraitTable,
+    /// validated `(trait, struct)` implementations: the widening table for
+    /// `concrete -> trait` and the `where T: Trait` constraint check.
+    pub impls: &'a ImplSet,
     pub generics: &'a GenMap,
     /// file whose function body is currently being checked
     pub cur_file: u32,
@@ -124,8 +167,18 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     // a fresh compile owns the warning channel (warnings cannot ride the
     // `Result`, so they are collected thread-locally and drained by the caller)
     crate::clear_warnings();
-    let structs = collect_structs_with_enums(&program.structs, &program.enums)?;
+    // Trait names are validated first (duplicate / reserved capability), then
+    // reserved in the struct table by `collect_structs_with_enums` BEFORE the
+    // field pass — a struct field, an enum variant field and every signature
+    // may then name a trait like any other type (unreleased, C4 residual).
+    check_trait_names(&program.traits)?;
+    let structs = collect_structs_with_enums(&program.structs, &program.enums, &program.traits)?;
+    let traits = collect_traits(&program.traits, &structs)?;
     let enums = collect_enums(&program.enums, &structs)?;
+    // structural impl errors first: a duplicate impl must read as a duplicate
+    // IMPL, not as a duplicate `<Type>.<method>` function from pass 1, and an
+    // unknown impl target must name the target rather than its first use
+    check_impl_targets(&program.impls, &traits, &structs, &enums)?;
     let mut sigs: SigMap = HashMap::default();
     let mut generics: GenMap = HashMap::default();
 
@@ -174,6 +227,9 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         }
         if sigs.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("function '{}' is defined more than once", f.name)));
+        }
+        if traits.contains_key(&f.name) {
+            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a trait", f.name)));
         }
         if structs.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a struct", f.name)));
@@ -322,11 +378,41 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         if sigs.contains_key(&f.name) || generics.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("function '{}' is defined more than once", f.name)));
         }
+        if traits.contains_key(&f.name) {
+            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a trait", f.name)));
+        }
         if structs.contains_key(&f.name) {
             return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a struct", f.name)));
         }
+        // `where T: X` (unreleased; C4 residual extended it): X is either one
+        // of the builtin operator capabilities or a declared `trait`. The
+        // parser accepts any identifier so a trait from another module can be
+        // named; the name is validated HERE, at the declaration, whether or
+        // not the generic is ever instantiated.
+        for (tp, cap) in &f.constraints {
+            if !is_capability(cap) && !traits.contains_key(cap) {
+                return Err(Diag::at(
+                    "type",
+                    f.pos.file,
+                    f.pos.line,
+                    f.pos.col,
+                    format!(
+                        "unknown constraint '{cap}' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print, or a declared trait), for type parameter '{tp}'"
+                    ),
+                ));
+            }
+        }
         generics.insert(f.name.clone(), f.clone());
     }
+
+    // pass 3: validate every `impl Trait for Type:` against the trait's
+    // contract and the signatures pass 1 collected (unreleased, C4 residual).
+    // The impl's methods are ordinary `<Type>.<name>` functions in `sigs`, so
+    // a validated impl is exactly a table entry + a signature match.
+    let impls = collect_impls(&program.impls, &traits, &structs, &enums, &sigs)?;
+    // a trait declaration used only through a generic constraint or a typed
+    // binding must still have an `impl` for each concrete type at the point
+    // of use — validated by `assignable` / `instantiate_call` below.
 
     if !sigs.contains_key("main") {
         return Err(Diag::at("type", 0, 1, 1, "program has no 'main' function"));
@@ -336,6 +422,8 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         sigs,
         structs: &structs,
         enums: &enums,
+        traits: &traits,
+        impls: &impls,
         generics: &generics,
         cur_file: 0,
         call_map: HashMap::new(),
@@ -384,6 +472,82 @@ impl<'a> Tc<'a> {
         Diag::at("type", self.cur_file, line, col, message)
     }
 
+    /// may a value of type `actual` be stored where `declared` is expected?
+    ///
+    /// v0.40.0 added exactly one widening: a `T` (or `None`) goes into a
+    /// `T | None` slot. The unreleased C4 residual adds the second: a concrete
+    /// struct widens into a `trait` it implements (`impl Shape for Circle:`),
+    /// which is where the runtime boxes it and attaches the vtable. Nothing
+    /// else is implicit — an `int` never becomes a `float`, a trait value
+    /// never becomes a concrete struct (there is no downcast), and a trait
+    /// never becomes another trait.
+    fn assignable(&self, declared: &Type, actual: &Type) -> bool {
+        if declared == actual {
+            return true;
+        }
+        match declared {
+            Type::Opt(inner) => matches!(actual, Type::None) || self.assignable(inner, actual),
+            Type::Struct(t) if self.traits.contains_key(t) => match actual {
+                Type::Struct(s) => self.impls.contains(&(t.clone(), s.clone())),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The common type of two array-literal element types: identical types
+    /// stay themselves; a concrete struct and a trait it implements join at
+    /// the trait (unreleased, C4 residual), so `[c, s]` with `c: Circle` and
+    /// `s: Shape` is a `[Shape; 2]` and the `Circle` element is boxed. Anything
+    /// else has no join.
+    fn join_types(&self, a: &Type, b: &Type) -> Option<Type> {
+        if a == b {
+            return Some(a.clone());
+        }
+        if let Type::Struct(t) = a {
+            if self.traits.contains_key(t) && self.assignable(a, b) {
+                return Some(a.clone());
+            }
+        }
+        if let Type::Struct(t) = b {
+            if self.traits.contains_key(t) && self.assignable(b, a) {
+                return Some(b.clone());
+            }
+        }
+        None
+    }
+
+    /// When an assignment/argument/return fails and a TRAIT is involved, a
+    /// sentence that says which way: a concrete struct that lacks
+    /// `impl Trait for Struct:`, a different trait, or a trait value handed
+    /// where a concrete struct is expected (there is no downcast). `None` for
+    /// every other mismatch, so unrelated diagnostics are unchanged.
+    fn trait_mismatch_note(&self, declared: &Type, actual: &Type) -> Option<String> {
+        let target_trait = match declared {
+            Type::Opt(inner) => is_trait_type(inner, self.traits),
+            _ => is_trait_type(declared, self.traits),
+        };
+        if let Some(tname) = target_trait {
+            if let Type::Struct(s) = actual {
+                if self.traits.contains_key(s) {
+                    return Some(format!(
+                        "; '{s}' is a different trait, and a trait value only satisfies its own trait ('{tname}')"
+                    ));
+                }
+                return Some(format!(
+                    "; type {s} does not implement trait '{tname}' (add `impl {tname} for {s}:`)"
+                ));
+            }
+            return None;
+        }
+        if let Some(tname) = is_trait_type(actual, self.traits) {
+            return Some(format!(
+                "; a trait value of type {tname} cannot become {declared}: there is no downcast — only the trait's own methods can be called on it"
+            ));
+        }
+        None
+    }
+
     fn check_fn_body(&mut self, f: &FnDecl) -> Result<(), Diag> {
         if self.trace {
             eprintln!("[tc] {}", f.name);
@@ -420,7 +584,7 @@ impl<'a> Tc<'a> {
             }
             let mut outer: Scopes = Scopes::default();
             let t = self.check_expr(d, &mut outer)?;
-            if !assignable(&p.ty, &t) {
+            if !self.assignable(&p.ty, &t) {
                 return Err(Diag::at(
                     "type",
                     d.pos().file,
@@ -544,6 +708,27 @@ impl<'a> Tc<'a> {
                         resolve_set_elem(v).map_err(|m| self.err(pos.line, pos.col, m))?;
                         Type::Set(v.clone())
                     }
+                    // an array literal under an array annotation is checked
+                    // ELEMENT-WISE against the annotation (unreleased, C4
+                    // residual): `xs: [Shape; 2] = [Circle(...), Rect(...)]`
+                    // accepts both concrete types because each widens to the
+                    // trait, and each element may also widen into `T | None`.
+                    // Without the annotation there is nothing to infer the
+                    // trait from, so the literal join is unchanged.
+                    (Expr::ArrayLit { elems, .. }, Some(Type::Array { elem, len })) if elems.len() == *len => {
+                        for (i, e) in elems.iter().enumerate() {
+                            let et = self.check_expr(e, scopes)?;
+                            if !self.assignable(elem, &et) {
+                                let note = self.trait_mismatch_note(elem, &et).unwrap_or_default();
+                                return Err(self.err(e.pos().line, e.pos().col, format!(
+                                    "array literal element {} of `{}` must be {elem}, found {et}{note}",
+                                    i + 1,
+                                    ty.as_ref().unwrap()
+                                )));
+                            }
+                        }
+                        ty.clone().unwrap()
+                    }
                     _ => self.check_expr(expr, scopes)?,
                 };
                 if t == Type::Void {
@@ -572,7 +757,7 @@ impl<'a> Tc<'a> {
                             )));
                         }
                     }
-                    if !assignable(&inner, &t) {
+                    if !self.assignable(&inner, &t) {
                         return Err(self.err(pos.line, pos.col, format!(
                             "cannot assign a value of type {t} through '{name}: ref {inner}'"
                         )));
@@ -598,8 +783,9 @@ impl<'a> Tc<'a> {
                                     )));
                             }
                         }
-                        if !assignable(real, &t) {
-                            return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to '{name}: {real}'")));
+                        if !self.assignable(real, &t) {
+                            let note = self.trait_mismatch_note(real, &t).unwrap_or_default();
+                            return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to '{name}: {real}'{note}")));
                         }
                         // re-narrow the view (v0.40.0): `x = e` on a narrowed
                         // variable is a Let, and the branch now sees `t`
@@ -632,9 +818,10 @@ impl<'a> Tc<'a> {
                                     "a reference binding is initialized with an object to name, not with a value: write '{name} = ref <variable>'"
                                 )));
                             }
-                            if !assignable(ann, &t) {
+                            if !self.assignable(ann, &t) {
+                                let note = self.trait_mismatch_note(ann, &t).unwrap_or_default();
                                 return Err(self.err(pos.line, pos.col, format!(
-                                        "cannot initialize '{name}: {ann}' with an expression of type {t}"
+                                        "cannot initialize '{name}: {ann}' with an expression of type {t}{note}"
                                     )));
                             }
                             scopes.insert(name.clone(), ann.clone());
@@ -700,8 +887,9 @@ impl<'a> Tc<'a> {
                     _ => self.lvalue_type(target, scopes)?,
                 };
                 let t = self.check_expr(expr, scopes)?;
-                if !assignable(&dt, &t) {
-                    return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to a target of type {dt}")));
+                if !self.assignable(&dt, &t) {
+                    let note = self.trait_mismatch_note(&dt, &t).unwrap_or_default();
+                    return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to a target of type {dt}{note}")));
                 }
                 // re-narrow the view (v0.40.0): the variable now provably
                 // holds a value of type t, so the branch sees exactly that
@@ -867,8 +1055,9 @@ impl<'a> Tc<'a> {
                     (Some(_), Type::Void) => Err(self.err(pos.line, pos.col, "void function cannot return a value")),
                     (Some(e), ret) => {
                         let t = self.check_expr(e, scopes)?;
-                        if !assignable(ret, &t) {
-                            return Err(self.err(pos.line, pos.col, format!("'return' type mismatch: expected {ret}, found {t}")));
+                        if !self.assignable(ret, &t) {
+                            let note = self.trait_mismatch_note(ret, &t).unwrap_or_default();
+                            return Err(self.err(pos.line, pos.col, format!("'return' type mismatch: expected {ret}, found {t}{note}")));
                         }
                         Ok(())
                     }
@@ -913,6 +1102,11 @@ impl<'a> Tc<'a> {
                         "a `with` resource must be a struct type with a `close` method, found {t}"
                     )));
                 };
+                if is_trait_type(&t, self.traits).is_some() {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "a `with` resource cannot be a trait value ({t}): the release calls a concrete `close` method, and a trait value is opaque — use a concrete resource or a function taking the trait value"
+                    )));
+                }
                 let mname = format!("{s}.close");
                 let sig = match self.sigs.get(&mname).cloned() {
                     Some(sig) => sig,
@@ -1164,6 +1358,11 @@ impl<'a> Tc<'a> {
             }
             Expr::Field { obj, name, pos } => {
                 let ot = self.check_expr(obj, scopes)?;
+                if let Some(tname) = is_trait_type(&ot, self.traits) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "cannot access field '{name}' on trait value {tname}: a trait value is opaque — call a method declared by trait '{tname}' instead"
+                    )));
+                }
                 match field_type(&ot, name, self.structs) {
                     Some(fty) => Ok(fty.clone()),
                     None => Err(self.err(pos.line, pos.col, format!("type {ot} has no field '{name}'"))),
@@ -1260,6 +1459,15 @@ impl<'a> Tc<'a> {
                     self.local_reads.insert(name.clone());
                     Ok(t)
                 }
+                // a bare TRAIT name is a type, not a value (unreleased, C4
+                // residual): say what to write instead of "unknown variable"
+                None if self.traits.contains_key(name) => Err(self.err(
+                    pos.line,
+                    pos.col,
+                    format!(
+                        "'{name}' is a trait, not a value: bind a concrete struct to a trait-typed variable (`s: {name} = ...`), pass one to a generic `where T: {name}`, or call a method on a trait-typed value"
+                    ),
+                )),
                 // a bare function name in value position is its address
                 // (v0.40.0): `cb = handler` yields a function pointer typed by
                 // the declaration. Locals shadow globals because `scopes` is
@@ -1360,6 +1568,11 @@ impl<'a> Tc<'a> {
             }
             Expr::Field { obj, name, pos } => {
                 let ot = self.check_expr(obj, scopes)?;
+                if let Some(tname) = is_trait_type(&ot, self.traits) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "cannot access field '{name}' on trait value {tname}: a trait value is opaque — call a method declared by trait '{tname}' instead"
+                    )));
+                }
                 match field_type(&ot, name, self.structs) {
                     Some(fty) => Ok(fty.clone()),
                     None => Err(self.err(pos.line, pos.col, format!("type {ot} has no field '{name}'"))),
@@ -1373,7 +1586,11 @@ impl<'a> Tc<'a> {
                 let mut elem = first.clone();
                 // v0.40.0: `[1, None, 3]` infers `[int | None; 3]` — the one
                 // nullable join the language makes implicitly, because a
-                // literal is where absence shows up in practice
+                // literal is where absence shows up in practice. The
+                // unreleased C4 residual adds a second join: a concrete
+                // struct and a trait it implements join at the trait, so
+                // `[s, c]` (s: Shape, c: Circle) is a `[Shape; 2]` and the
+                // concrete element is boxed.
                 if elems.len() > 1 {
                     let mut saw_none = first == Type::None;
                     let mut inner: Option<Type> = if first == Type::None { None } else { Some(first) };
@@ -1383,7 +1600,11 @@ impl<'a> Tc<'a> {
                             saw_none = true;
                         } else if let Some(prev) = &inner {
                             if *prev != t {
-                                return Err(self.err(e.pos().line, e.pos().col, format!("array literal elements must share one type: found {prev} and {t}")));
+                                if let Some(w) = self.join_types(prev, &t) {
+                                    inner = Some(w);
+                                } else {
+                                    return Err(self.err(e.pos().line, e.pos().col, format!("array literal elements must share one type: found {prev} and {t}")));
+                                }
                             }
                         } else {
                             inner = Some(t);
@@ -1552,6 +1773,11 @@ impl<'a> Tc<'a> {
                 Ok(Type::Set(Box::new(first)))
             }
             Expr::StructLit { name, fields, pos, .. } => {
+                if self.traits.contains_key(name) {
+                    return Err(self.err(pos.line, pos.col, format!(
+                        "cannot construct trait '{name}': a trait value comes from a concrete struct that implements it (`impl {name} for SomeStruct:`), e.g. `s: {name} = SomeStruct(...)`"
+                    )));
+                }
                 let layout = self.structs.get(name).ok_or_else(|| self.err(pos.line, pos.col, format!("unknown struct '{name}'")))?;
                 // every field exactly once (any order), types must match
                 for (fname, fexpr) in fields {
@@ -1559,9 +1785,10 @@ impl<'a> Tc<'a> {
                         .field_type(fname)
                         .ok_or_else(|| self.err(fexpr.pos().line, fexpr.pos().col, format!("struct '{name}' has no field '{fname}'")))?;
                     let t = self.check_expr(fexpr, scopes)?;
-                    if !assignable(fty, &t) {
+                    if !self.assignable(fty, &t) {
+                        let note = self.trait_mismatch_note(fty, &t).unwrap_or_default();
                         return Err(self.err(fexpr.pos().line, fexpr.pos().col, format!(
-                                "field '{fname}' of '{name}' must be {fty}, found {t}"
+                                "field '{fname}' of '{name}' must be {fty}, found {t}{note}"
                             )));
                     }
                 }
@@ -1635,6 +1862,38 @@ impl<'a> Tc<'a> {
                     }
                 }
                 let rt = self.check_expr(recv, scopes)?;
+                // `s.m(args)` where `s: SomeTrait` (unreleased, C4 residual):
+                // a TRAIT-typed value is opaque — the call is resolved against
+                // the trait's declared methods and dispatched at runtime
+                // through the box's vtable. The call_map entry carries the
+                // `@trait:<Trait>:<method>` marker so codegen emits the
+                // dispatch helper instead of a direct call.
+                if let Some(tname) = is_trait_type(&rt, self.traits) {
+                    let tinfo = self.traits.get(&tname).cloned().expect("trait in table");
+                    let Some(tm) = tinfo.methods.iter().find(|m| m.name == *name).cloned() else {
+                        let declared: Vec<String> = tinfo.methods.iter().map(|m| format!("'{}'", m.name)).collect();
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "trait '{tname}' has no method '{name}' (declared methods: {}); a trait value is opaque — only the trait's own methods can be called on it",
+                            declared.join(", ")
+                        )));
+                    };
+                    if args.iter().any(|a| a.name.is_some()) {
+                        return Err(self.err(pos.line, pos.col, format!("method '{name}' takes positional arguments only")));
+                    }
+                    if args.len() != tm.params.len() {
+                        return Err(self.err(pos.line, pos.col, format!(
+                            "method '{name}' of trait '{tname}' expects {} argument(s), found {}",
+                            tm.params.len(),
+                            args.len()
+                        )));
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        let want = tm.params[i].1.clone();
+                        self.check_arg_against(&a.value, &want, i, &format!("{tname}.{name}"), scopes)?;
+                    }
+                    self.call_map.insert(expr as *const Expr as usize, format!("@trait:{tname}:{name}"));
+                    return Ok(tm.ret);
+                }
                 let mname = match &rt {
                     Type::Struct(s) => format!("{s}.{name}"),
                     other => {
@@ -2126,7 +2385,7 @@ impl<'a> Tc<'a> {
                         }
                         for (i, a) in args.iter().enumerate() {
                             let t = self.check_expr(&a.value, scopes)?;
-                            if !assignable(&params[i], &t) {
+                            if !self.assignable(&params[i], &t) {
                                 return Err(self.err(a.value.pos().line, a.value.pos().col, format!(
                                         "argument {} of '{}' must be {}, found {}",
                                         i + 1,
@@ -2238,7 +2497,7 @@ impl<'a> Tc<'a> {
                                     sig.params[0]
                                 )));
                             }
-                            if !assignable(&sig.params[1], &rt) {
+                            if !self.assignable(&sig.params[1], &rt) {
                                 return Err(self.err(pos.line, pos.col, format!(
                                     "'{}' on {lt} calls '{mname}', which expects a {} as its right operand, found {rt}",
                                     op_str(*op), sig.params[1]
@@ -2435,11 +2694,12 @@ impl<'a> Tc<'a> {
             }
             _ => {
                 let t = self.check_expr(value, scopes)?;
-                if !assignable(want, &t) {
+                if !self.assignable(want, &t) {
+                    let note = self.trait_mismatch_note(want, &t).unwrap_or_default();
                     return Err(self.err(
                         value.pos().line,
                         value.pos().col,
-                        format!("argument {} of '{}' must be {want}, found {t}", i + 1, callee),
+                        format!("argument {} of '{}' must be {want}, found {t}{note}", i + 1, callee),
                     ));
                 }
             }
@@ -2685,12 +2945,21 @@ impl<'a> Tc<'a> {
         self.call_map.insert(call_expr as *const Expr as usize, key.clone());
         if !self.done.contains(&key) {
             // `where` constraints (unreleased, language-gaps B5): check the
-            // concrete type bound to each constrained parameter
+            // concrete type bound to each constrained parameter. A capability
+            // (`Eq` `Ord` ...) is checked against the type's operators/protocol
+            // methods; any other name is a `trait` (unreleased, C4 residual)
+            // and the concrete type must have a validated `impl` for it (a
+            // trait value itself satisfies its own trait).
             for (tp, cap) in &self.generics[name].constraints {
                 if let Some(actual) = subst_t.get(tp) {
-                    check_constraint(actual, cap, &self.sigs, self.structs).map_err(|m| self.err(pos.line, pos.col, format!(
-                        "constraint `{tp}: {cap}` of '{name}' is not satisfied by {actual}: {m}"
-                    )))?;
+                    let checked = if self.traits.contains_key(cap) {
+                        check_trait_constraint(actual, cap, self.traits, self.impls)
+                    } else {
+                        check_constraint(actual, cap, &self.sigs, self.structs)
+                    };
+                    checked.map_err(|m| {
+                        self.err(pos.line, pos.col, format!("constraint `{tp}: {cap}` of '{name}' is not satisfied by {actual}: {m}"))
+                    })?;
                 }
             }
             self.done.insert(key.clone());
@@ -2725,6 +2994,14 @@ impl<'a> Tc<'a> {
         pos: Pos,
         scopes: &mut Scopes,
     ) -> Result<Type, Diag> {
+        // a trait name lives in the struct table as an empty entry (so it
+        // resolves as a type); it is not constructible — a trait value comes
+        // from a concrete struct widened into it (unreleased, C4 residual)
+        if self.traits.contains_key(name) {
+            return Err(self.err(pos.line, pos.col, format!(
+                "cannot construct trait '{name}': a trait value comes from a concrete struct that implements it (`impl {name} for SomeStruct:`), e.g. `s: {name} = SomeStruct(...)`"
+            )));
+        }
         // all arguments must be named
         for a in args {
             if a.name.is_none() {
@@ -2737,8 +3014,9 @@ impl<'a> Tc<'a> {
                 .field_type(fname)
                 .ok_or_else(|| self.err(a.value.pos().line, a.value.pos().col, format!("struct '{name}' has no field '{fname}'")))?;
             let t = self.check_expr(&a.value, scopes)?;
-            if !assignable(fty, &t) {
-                return Err(self.err(a.value.pos().line, a.value.pos().col, format!("field '{fname}' of '{name}' must be {fty}, found {t}")));
+            if !self.assignable(fty, &t) {
+                let note = self.trait_mismatch_note(fty, &t).unwrap_or_default();
+                return Err(self.err(a.value.pos().line, a.value.pos().col, format!("field '{fname}' of '{name}' must be {fty}, found {t}{note}")));
             }
         }
         // duplicates (error points at the duplicate argument itself)
@@ -2930,19 +3208,28 @@ fn check_constraint(
     Err(format!("{t} does not satisfy `{cap}`"))
 }
 
-/// may a value of type `actual` be stored where `declared` is expected?
-///
-/// v0.40.0 added exactly one widening: a `T` (or `None`) goes into a
-/// `T | None` slot. Nothing else is implicit — in particular an `int` never
-/// becomes a `float`, and a `T | None` never becomes a bare `T` (narrow it
-/// with `is None` first).
-fn assignable(declared: &Type, actual: &Type) -> bool {
-    if declared == actual {
-        return true;
-    }
-    match declared {
-        Type::Opt(inner) => matches!(actual, Type::None) || **inner == *actual,
-        _ => false,
+/// Check a `where T: Trait` constraint (unreleased, C4 residual) against the
+/// concrete type bound to T at an instantiation. A concrete struct satisfies
+/// it exactly when a validated `impl Trait for Struct:` exists; a trait value
+/// satisfies its own trait (so a generic function can be called with a
+/// dynamically dispatched value and its body then dispatches on that value).
+fn check_trait_constraint(actual: &Type, trait_name: &str, traits: &TraitTable, impls: &ImplSet) -> Result<(), String> {
+    match actual {
+        Type::Struct(s) if s == trait_name => Ok(()),
+        Type::Struct(s) => {
+            if impls.contains(&(trait_name.to_string(), s.clone())) {
+                Ok(())
+            } else if traits.contains_key(s) {
+                Err(format!(
+                    "trait '{s}' does not implement trait '{trait_name}' (a trait value only satisfies its own trait)"
+                ))
+            } else if traits.contains_key(trait_name) {
+                Err(format!("type {s} does not implement trait '{trait_name}' (add `impl {trait_name} for {s}:`)"))
+            } else {
+                Err(format!("unknown trait '{trait_name}'"))
+            }
+        }
+        other => Err(format!("{other} cannot implement trait '{trait_name}': only a struct can implement a trait")),
     }
 }
 
@@ -3301,6 +3588,330 @@ fn type_slug(t: &Type) -> String {
 
 // ---- struct table construction ----
 
+/// the eight builtin `where` capabilities (unreleased, B5). Any other name in
+/// a `where` clause must be a declared `trait` (unreleased, C4 residual).
+fn is_capability(name: &str) -> bool {
+    matches!(name, "Eq" | "Ord" | "Add" | "Sub" | "Mul" | "Div" | "Mod" | "Neg" | "Print")
+}
+
+/// Collect `trait Name:` declarations into a `TraitTable` (unreleased, C4
+/// residual). Traits share the type-name space with structs and enums: every
+/// trait name is FIRST reserved as an empty `StructTable` entry, so a
+/// trait-typed value is an ordinary `Type::Struct(trait)` handle that can sit
+/// in a field, array, nullable or generic, and signatures that mention the
+/// trait (including each method's `self: <Trait>`) resolve through the same
+/// `resolve_ty` every other annotation uses.
+///
+/// The contract is validated here, at the declaration:
+///   * the name is not a builtin capability and not already a struct/enum;
+///   * at least one method (an empty trait has no vtable to dispatch through);
+///   * method names are unique in the trait;
+///   * the first parameter is the receiver `self: <Trait>`;
+///   * no default values, no `ref` parameters or return, no void parameter;
+///   * every parameter/return type resolves.
+/// The method ORDER is the runtime vtable slot order.
+/// Names of the `trait` declarations, validated before anything else: a
+/// duplicate trait name and a name reserved for a builtin `where` capability
+/// are rejected here. The names themselves are reserved in the struct table by
+/// `collect_structs_with_enums` (so a struct FIELD may have a trait type — the
+/// field pass then resolves it like any other type name).
+fn check_trait_names(decls: &[TraitDecl]) -> Result<(), Diag> {
+    let mut seen: Vec<&str> = Vec::new();
+    for t in decls {
+        if seen.contains(&t.name.as_str()) {
+            return Err(Diag::at("type", t.pos.file, t.pos.line, t.pos.col, format!("trait '{}' is defined more than once", t.name)));
+        }
+        if is_capability(&t.name) {
+            return Err(Diag::at(
+                "type",
+                t.pos.file,
+                t.pos.line,
+                t.pos.col,
+                format!("trait name '{}' is reserved for a builtin `where` capability; choose another name", t.name),
+            ));
+        }
+        seen.push(&t.name);
+    }
+    Ok(())
+}
+
+/// Collect `trait Name:` declarations into a `TraitTable` (unreleased, C4
+/// residual). Traits share the type-name space with structs and enums: the
+/// trait names were already reserved as EMPTY `StructTable` entries by
+/// `collect_structs_with_enums`, so a trait-typed value is an ordinary
+/// `Type::Struct(trait)` handle that can sit in a field, array, nullable or
+/// generic, and signatures that mention the trait (including each method's
+/// `self: <Trait>`) resolve through the same `resolve_ty` every other
+/// annotation uses.
+///
+/// The contract is validated here, at the declaration:
+///   * at least one method (an empty trait has no vtable to dispatch through);
+///   * method names are unique in the trait;
+///   * the first parameter is the receiver `self: <Trait>`;
+///   * no default values, no `ref` parameters or return, no void parameter;
+///   * every parameter/return type resolves.
+/// The method ORDER is the runtime vtable slot order.
+fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTable, Diag> {
+    let mut table: TraitTable = HashMap::default();
+    for t in decls {
+        table.insert(t.name.clone(), TraitInfo { methods: Vec::new() });
+    }
+    for t in decls {
+        let mut methods: Vec<TraitMethod> = Vec::new();
+        for m in &t.methods {
+            if methods.iter().any(|x| x.name == m.name) {
+                return Err(Diag::at("type", m.pos.file, m.pos.line, m.pos.col, format!("trait '{}' declares method '{}' more than once", t.name, m.name)));
+            }
+            let Some(first) = m.params.first() else {
+                return Err(Diag::at(
+                    "type",
+                    m.pos.file,
+                    m.pos.line,
+                    m.pos.col,
+                    format!("trait method '{}.{}' needs a receiver parameter: write `def {}(self: {}, ...) -> ...`", t.name, m.name, m.name, t.name),
+                ));
+            };
+            if first.ty != Type::Struct(t.name.clone()) {
+                return Err(Diag::at(
+                    "type",
+                    first.pos.file,
+                    first.pos.line,
+                    first.pos.col,
+                    format!(
+                        "trait method '{}.{}' must take the trait itself as its receiver (`self: {}`), found `{}: {}`",
+                        t.name, m.name, t.name, first.name, first.ty
+                    ),
+                ));
+            }
+            for (i, p) in m.params.iter().enumerate() {
+                if m.params[..i].iter().any(|q| q.name == p.name) {
+                    return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("duplicate parameter '{}' in trait method '{}.{}'", p.name, t.name, m.name)));
+                }
+                if p.default.is_some() {
+                    return Err(Diag::at(
+                        "type",
+                        p.pos.file,
+                        p.pos.line,
+                        p.pos.col,
+                        format!(
+                            "a trait method cannot have a default parameter value (found '{}' in '{}.{}'): every impl must match the declared arity",
+                            p.name, t.name, m.name
+                        ),
+                    ));
+                }
+                if p.ty == Type::Void {
+                    return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("parameter '{}' of trait method '{}.{}' cannot have type void", p.name, t.name, m.name)));
+                }
+                if contains_ref(&p.ty) {
+                    return Err(Diag::at(
+                        "type",
+                        p.pos.file,
+                        p.pos.line,
+                        p.pos.col,
+                        format!("a trait method cannot take a reference parameter ('{}'): a reference is non-escaping and cannot cross a dynamic dispatch call", p.name),
+                    ));
+                }
+                resolve_ty(&p.ty, structs).map_err(|msg| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, msg))?;
+            }
+            if contains_ref(&m.ret) {
+                return Err(Diag::at("type", m.pos.file, m.pos.line, m.pos.col, format!("trait method '{}.{}' cannot return a reference", t.name, m.name)));
+            }
+            resolve_ty(&m.ret, structs).map_err(|msg| Diag::at("type", m.pos.file, m.pos.line, m.pos.col, msg))?;
+            methods.push(TraitMethod {
+                name: m.name.clone(),
+                params: m.params[1..].iter().map(|p| (p.name.clone(), p.ty.clone())).collect(),
+                ret: m.ret.clone(),
+                pos: m.pos,
+            });
+        }
+        table.get_mut(&t.name).unwrap().methods = methods;
+    }
+    Ok(table)
+}
+
+/// Structural validation of every `impl Trait for Type:` block (unreleased,
+/// C4 residual): the trait is declared, the target is a concrete struct (not
+/// a trait, not an enum, not an unknown name), and a trait is implemented at
+/// most once per struct. Run BEFORE pass 1 so a duplicate impl is reported as
+/// a duplicate IMPL (not as a duplicate `<Type>.<method>` function), and an
+/// unknown target as an impl-target error.
+fn check_impl_targets(
+    decls: &[ImplDecl],
+    traits: &TraitTable,
+    structs: &StructTable,
+    enums: &EnumTable,
+) -> Result<(), Diag> {
+    let mut seen: ImplSet = HashSet::default();
+    for imp in decls {
+        let (tr, ty) = (&imp.trait_name, &imp.type_name);
+        let diag = |file: u32, line: usize, col: usize, msg: String| Diag::at("type", file, line, col, msg);
+        if !traits.contains_key(tr) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("impl of unknown trait '{tr}' for '{ty}': declare `trait {tr}:` (or import it) before implementing it"),
+            ));
+        }
+        if traits.contains_key(ty) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("a trait cannot implement another trait (`impl {tr} for {ty}`): implement {tr} for a struct instead"),
+            ));
+        }
+        if enums.contains_key(ty) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("only a struct can implement a trait: '{ty}' is an enum (an enum value is already a heap handle — `match` on it instead)"),
+            ));
+        }
+        if !structs.contains_key(ty) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("impl target '{ty}' is not a known struct type: `impl {tr} for {ty}:` needs a struct declared in this program or imported"),
+            ));
+        }
+        if !seen.insert((tr.clone(), ty.clone())) {
+            return Err(diag(
+                imp.pos.file,
+                imp.pos.line,
+                imp.pos.col,
+                format!("duplicate impl of trait '{tr}' for type '{ty}': a trait is implemented at most once per struct"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate every `impl Trait for Type:` block (unreleased, C4 residual)
+/// against the trait and the signatures pass 1 collected. The impl's methods
+/// are already ordinary `<Type>.<name>` functions in `sigs`; this pass proves
+/// the block is a COMPLETE, EXACT implementation:
+///
+///   * the trait is declared; the target is a concrete struct (not a trait,
+///     not an enum, not an unknown name);
+///   * a trait is implemented at most once per struct (duplicate impl);
+///   * every trait method is implemented, and nothing the trait does not
+///     declare is (a block may only contain the trait's methods — extra
+///     behavior is an ordinary `def Type.name` outside the block);
+///   * each method takes `self: <Type>` first, has no defaults, and matches
+///     the trait's explicit parameter types and return type exactly.
+fn collect_impls(
+    decls: &[ImplDecl],
+    traits: &TraitTable,
+    structs: &StructTable,
+    enums: &EnumTable,
+    sigs: &SigMap,
+) -> Result<ImplSet, Diag> {
+    check_impl_targets(decls, traits, structs, enums)?;
+    let mut set: ImplSet = HashSet::default();
+    for imp in decls {
+        let (tr, ty) = (&imp.trait_name, &imp.type_name);
+        let diag = |file: u32, line: usize, col: usize, msg: String| Diag::at("type", file, line, col, msg);
+        let tinfo = traits.get(tr).expect("validated by check_impl_targets");
+        set.insert((tr.clone(), ty.clone()));
+        // a method the trait does not declare is not part of the contract
+        for (mname, mpos) in &imp.methods {
+            if !tinfo.methods.iter().any(|m| &m.name == mname) {
+                let declared: Vec<String> = tinfo.methods.iter().map(|m| m.name.clone()).collect();
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!(
+                        "method '{mname}' in `impl {tr} for {ty}` is not declared by trait '{tr}' (trait methods: {}); put extra behavior in an ordinary `def {ty}.{mname}(...)` outside the impl block",
+                        declared.join(", ")
+                    ),
+                ));
+            }
+        }
+        // every trait method must be present with the exact signature
+        for tm in &tinfo.methods {
+            let Some((_, mpos)) = imp.methods.iter().find(|(n, _)| n == &tm.name) else {
+                return Err(diag(
+                    imp.pos.file,
+                    imp.pos.line,
+                    imp.pos.col,
+                    format!(
+                        "impl of trait '{tr}' for '{ty}' is missing method '{}': add `def {}(self: {ty}, ...) -> ...` to the impl block",
+                        tm.name, tm.name
+                    ),
+                ));
+            };
+            let fname = format!("{ty}.{}", tm.name);
+            let Some(sig) = sigs.get(&fname) else {
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!("internal error: impl method '{fname}' was not registered as a function signature"),
+                ));
+            };
+            // the expected and actual signatures, spelled the way the source does
+            let mut exp_parts: Vec<String> = vec![format!("self: {ty}")];
+            for (n, t) in &tm.params {
+                exp_parts.push(format!("{n}: {t}"));
+            }
+            let expected = format!("def {}({}) -> {}", tm.name, exp_parts.join(", "), tm.ret);
+            let mut got_parts: Vec<String> = Vec::new();
+            for (i, t) in sig.params.iter().enumerate() {
+                let pn = if i == 0 {
+                    "self".to_string()
+                } else {
+                    tm.params.get(i - 1).map(|(n, _)| n.clone()).unwrap_or_else(|| format!("arg{i}"))
+                };
+                got_parts.push(format!("{pn}: {t}"));
+            }
+            let found = format!("def {}({}) -> {}", tm.name, got_parts.join(", "), sig.ret);
+            if sig.params.first() != Some(&Type::Struct(ty.clone())) {
+                let got = sig
+                    .params
+                    .first()
+                    .map(|t| format!("{t}"))
+                    .unwrap_or_else(|| "no parameters".to_string());
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!(
+                        "method '{}' of `impl {tr} for {ty}` must take `self: {ty}` as its first parameter, found {got}",
+                        tm.name
+                    ),
+                ));
+            }
+            if sig.required != sig.params.len() {
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!(
+                        "method '{}' of `impl {tr} for {ty}` cannot have default parameter values: trait '{tr}' fixes the signature `{expected}`",
+                        tm.name
+                    ),
+                ));
+            }
+            let expected_params: Vec<Type> = std::iter::once(Type::Struct(ty.clone()))
+                .chain(tm.params.iter().map(|(_, t)| t.clone()))
+                .collect();
+            if sig.params != expected_params || sig.ret != tm.ret {
+                return Err(diag(
+                    mpos.file,
+                    mpos.line,
+                    mpos.col,
+                    format!("method '{}' of `impl {tr} for {ty}` does not match trait '{tr}': expected `{expected}`, found `{found}`", tm.name),
+                ));
+            }
+        }
+    }
+    Ok(set)
+}
+
 /// Collect the `enum` declarations into an `EnumTable` (unreleased,
 /// language-gaps B1). A variant's fields are positional; their declared
 /// names are kept for diagnostics. An enum may refer to itself or to sibling
@@ -3348,7 +3959,7 @@ std::thread_local! {
     static STRUCT_CYCLE_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl]) -> Result<StructTable, Diag> {
+fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl], trait_decls: &[TraitDecl]) -> Result<StructTable, Diag> {
     let mut table: StructTable = HashMap::default();
 
     // pass 1: reserve all names (allows forward references between structs).
@@ -3366,6 +3977,16 @@ fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl]) -> 
             return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("'{}' is already defined as a struct or enum", e.name)));
         }
         table.insert(e.name.clone(), StructInfo::new(Vec::new()));
+    }
+    // A trait name is a TYPE name and is reserved the same way — before the
+    // field pass below, so `struct Scene: main: Shape` resolves (unreleased,
+    // C4 residual). Its entry stays empty: a trait value is a box handle, not
+    // a by-value field, and the cycle pass leaves it alone.
+    for t in trait_decls {
+        if table.contains_key(&t.name) {
+            return Err(Diag::at("type", t.pos.file, t.pos.line, t.pos.col, format!("'{}' is already defined as a struct or enum", t.name)));
+        }
+        table.insert(t.name.clone(), StructInfo::new(Vec::new()));
     }
 
     // pass 2: resolve field types
@@ -3449,7 +4070,7 @@ mod struct_cycle_tests {
 
     /// the cycle tests predate `enum` declarations and only build structs
     fn collect_structs(decls: &[StructDecl]) -> Result<StructTable, Diag> {
-        collect_structs_with_enums(decls, &[])
+        collect_structs_with_enums(decls, &[], &[])
     }
 
     fn declarations(edges: &[Vec<usize>], order: &[usize]) -> Vec<StructDecl> {

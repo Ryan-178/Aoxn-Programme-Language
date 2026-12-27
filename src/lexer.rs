@@ -45,6 +45,10 @@ pub enum Tok {
     Match,
     /// `case Variant(a, b):` — one arm of a `match` (unreleased, B1)
     Case,
+    /// `trait Name:` — interface declaration (unreleased, C4 residual).
+    Trait,
+    /// `impl Trait for Type:` — implementation block (unreleased, C4 residual).
+    Impl,
     TyInt,
     TyFloat,
     TyBool,
@@ -413,6 +417,10 @@ impl<'c> Lexer<'c> {
             "enum" => Tok::Enum,
             "match" => Tok::Match,
             "case" => Tok::Case,
+            // traits / interfaces (unreleased, C4 residual). Real keywords:
+            // no source in the tree uses `trait` or `impl` as a name.
+            "trait" => Tok::Trait,
+            "impl" => Tok::Impl,
             "and" => Tok::AndAnd,
             "or" => Tok::OrOr,
             "not" => Tok::Bang,
