@@ -182,16 +182,14 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         let rust = Command::new(&rust_cli).arg("version").output().unwrap();
         assert_eq!(out.stdout, rust.stdout);
 
-        // --- usage errors ---
+        // --- usage errors the self-hosted CLI keeps as its own contract ---
         for args in [
             vec![],
             vec!["run"],
             vec!["build"],
             vec!["c", "--json"],
-            vec!["help", "x"],
             vec!["check", "broken.ax", "extra.ax"],
             vec!["build", "broken.ax", "-o"],
-            vec!["c", "broken.ax", "-o", "x"],
             vec!["build", "broken.ax", "-o", "x", "-o", "y"],
             vec!["build", "broken.ax", "--O0", "--O1"],
             vec!["build", "broken.ax", "--backend", "llvm"],
@@ -208,6 +206,13 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
                 );
             }
         }
+        // `help` ignores extra words like the Rust CLI; `c` accepts `-o` (and
+        // ignores it) like the Rust CLI, so the source is type-checked.
+        let out = ctx.invoke(exe, &["help", "x"]);
+        status(&out, 0, &format!("{name} help x"));
+        let out = ctx.invoke(exe, &["c", "broken.ax", "-o", "x"]);
+        status(&out, 1, &format!("{name} c broken.ax -o x"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unknown variable 'missing'"));
 
         // --- check/c ---
         let out = ctx.invoke(exe, &["check", "directory with spaces/input.ax"]);
@@ -275,7 +280,6 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
             "lex.ax",
             "import.ax",
             "bad_builtin.ax",
-            "codegen_gap.ax",
         ] {
             for command in ["check", "c", "build"] {
                 let out = ctx.invoke(exe, &[command, file]);
@@ -288,6 +292,12 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
                 );
             }
         }
+        // multi-argument print is implemented now; both CLIs agree
+        let out = ctx.invoke(exe, &["run", "codegen_gap.ax"]);
+        let rust = ctx.invoke(&rust_cli, &["run", "codegen_gap.ax"]);
+        status(&out, 0, &format!("{name} run codegen_gap.ax"));
+        assert_eq!(out.stdout, rust.stdout, "{name}: multi-arg print output");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a 1\n");
         let out = ctx.invoke_no_clang(exe, &["check", "directory with spaces/input.ax"]);
         status(&out, 0, &name);
         assert!(out.stdout.is_empty(), "check needs no clang");
@@ -491,21 +501,18 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         status(&out, 0, &name);
         assert!(String::from_utf8_lossy(&out.stdout).contains("Aoxn 0.55.0 doctor"));
 
-        // --- `ref` (unreleased, language-gaps A1): a refusal in EVERY stage ---
-        // References are Rust-compiler-only, and the boundary has to be a
-        // refusal, never a silent divergence. `ref` is IDENTIFIER-LED, so the
-        // generic parse errors would miss the one program that also declares
-        // a variable of that name — `r = ref x` reads as `r = ref` plus a
-        // stray `x` (`named.ax` below). The stage-2 parser refuses the shape
-        // by name instead, for the type, the argument and the binding alike.
-        for (file, src) in [
+        // --- newer language features: stage 2 matches the Rust reference ---
+        // Every source below is either a complete program or a source both
+        // compilers reject the same way; stage 2 must agree with the Rust
+        // reference on exit code and stdout.
+        let parity_sources: &[(&str, &str)] = &[
             (
                 "ref_ty.ax",
-                "def bump(n: ref int):\n    n = n + 1\n\ndef main() -> int:\n    return 0\n",
+                "def bump(n: ref int):\n    n = n + 1\n\ndef main() -> int:\n    x = 1\n    bump(ref x)\n    print(x)\n    return 0\n",
             ),
             (
                 "ref_call.ax",
-                "def bump(n: int):\n    n = n + 1\n\ndef main() -> int:\n    x = 0\n    bump(ref x)\n    return 0\n",
+                "def bump(n: ref int):\n    n = n + 1\n\ndef main() -> int:\n    x = 0\n    bump(ref x)\n    print(x)\n    return 0\n",
             ),
             (
                 "ref_binding.ax",
@@ -519,30 +526,86 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
                 "named.ax",
                 "def main() -> int:\n    ref = 1\n    x = 0\n    r = ref x\n    r = 5\n    print(x)\n    return 0\n",
             ),
-        ] {
+            (
+                "tvec_use.ax",
+                "import * from \"stdlib/tvec\"\n\ndef main() -> int:\n    tv = tvec_new()\n    print(tvec_len(tv))\n    return 0\n",
+            ),
+            (
+                "nonfinite_inf.ax",
+                "def main() -> int:\n    x = inf\n    print(x > 0.0)\n    return 0\n",
+            ),
+            (
+                "nonfinite_nan.ax",
+                "def main() -> int:\n    x = nan\n    print(x != x)\n    return 0\n",
+            ),
+            (
+                "set_ty.ax",
+                "def main() -> int:\n    s: set[int] = {}\n    s = {1, 2, 2}\n    print(len(s))\n    return 0\n",
+            ),
+            (
+                "set_lit.ax",
+                "def main() -> int:\n    s = {1, 2}\n    print(len(s))\n    return 0\n",
+            ),
+            (
+                "method_decl.ax",
+                "struct P:\n    x: int\n\ndef P.get(self: P) -> int:\n    return self.x\n\ndef main() -> int:\n    p = P(x=4)\n    print(p.get())\n    return 0\n",
+            ),
+            (
+                "method_call.ax",
+                "struct P:\n    x: int\n\ndef P.get(self: P) -> int:\n    return self.x\n\ndef main() -> int:\n    p = P(x=1)\n    print(p.get())\n    return 0\n",
+            ),
+            (
+                "with_stmt.ax",
+                "struct Res:\n    v: int\n\ndef Res.close(self: Res) -> int:\n    print(self.v)\n    return 0\n\ndef main() -> int:\n    with Res(v=3) as h:\n        print(1)\n    return 0\n",
+            ),
+            (
+                "multilen.ax",
+                "def f[T, N, M](a: [T; N], b: [T; M]) -> int:\n    return N + M\n\ndef main() -> int:\n    print(f([1, 2], [3]))\n    return 0\n",
+            ),
+            (
+                "where_clause.ax",
+                "def m[T](a: T, b: T) -> T where T: Ord:\n    if a < b:\n        return b\n    return a\n\ndef main() -> int:\n    print(m(1, 2))\n    return 0\n",
+            ),
+            (
+                "enum_decl.ax",
+                "enum Shape:\n    Circle(r: float)\n    Point\n\ndef main() -> int:\n    return 0\n",
+            ),
+            (
+                "match_stmt.ax",
+                "def f(s: S) -> int:\n    match s:\n        case A:\n            print(1)\n    return 0\n\nenum S:\n    A\n\ndef main() -> int:\n    f(S.A())\n    return 0\n",
+            ),
+            (
+                "any_ty.ax",
+                "def main() -> int:\n    a: Any = any_wrap(1)\n    print(any_tag(a))\n    return 0\n",
+            ),
+            (
+                "closure_ty.ax",
+                "def apply(f: closure(int) -> int) -> int:\n    return f(1)\n\ndef main() -> int:\n    f = lambda (x: int) -> int: x + 1\n    print(apply(f))\n    return 0\n",
+            ),
+            (
+                "lambda_expr.ax",
+                "def main() -> int:\n    f = lambda (x: int) -> int: x + 1\n    print(f(1))\n    return 0\n",
+            ),
+        ];
+        for (file, src) in parity_sources {
             fs::write(dir.join(file), src).unwrap();
-            for cmd in ["check", "c"] {
-                let out = ctx.invoke(exe, &[cmd, file]);
-                status(&out, 1, &format!("{name} {cmd} {file}"));
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                assert!(
-                    text.contains("references (`ref`) are not supported by the self-hosted compiler"),
-                    "{name} {cmd} {file}: {text}"
-                );
-                assert!(
-                    !text.contains("Generated by the Aoxn C backend"),
-                    "{name} {cmd} {file} must not emit C"
-                );
-            }
+            let out = ctx.invoke(exe, &["run", file]);
+            let rust = ctx.invoke(&rust_cli, &["run", file]);
+            assert_eq!(
+                out.status.code(),
+                rust.status.code(),
+                "{name} run {file}\nselfhost stderr: {}\nrust stderr: {}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&rust.stderr)
+            );
+            assert_eq!(
+                out.stdout,
+                rust.stdout,
+                "{name} run {file} stdout must match the Rust compiler"
+            );
         }
-        // The word as a NAME is untouched in both compilers: a struct, a
-        // variable and an array called `ref` compile to the same C bytes.
-        // (Single-value `print` and no `x in array`: those are older stage-2
-        // boundaries, not this one's.)
+        // The word `ref` as a NAME is untouched in both compilers: a struct,
+        // a variable and an array called `ref` compile to the same C bytes.
         let named = concat!(
             "struct ref:\n    v: int\n\n",
             "def ref_fn(x: int) -> int:\n    return x + 1\n\n",
@@ -563,231 +626,6 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         let rust = ctx.invoke(&rust_cli, &["c", "ref_name.ax"]);
         status(&rust, 0, "rust c ref_name.ax");
         assert_eq!(out.stdout, rust.stdout, "{name}: the word `ref` as a name must compile identically");
-    }
-
-    // --- stdlib/tvec (unreleased, language-gaps A2) is Rust-compiler-only
-    // as a WHOLE: it is written with `ref`, `sizeof` and `addr_of`. A program
-    // that spells none of the three and only imports the module must still be
-    // a stage-2 refusal -- the parser names `ref` inside the imported file,
-    // so the boundary is the module, not the entry -- and must run under the
-    // Rust CLI.
-    fs::write(
-        dir.join("tvec_use.ax"),
-        concat!(
-            "import * from \"stdlib/tvec\"\n\n",
-            "def main() -> int:\n    tv = tvec_new()\n    print(tvec_len(tv))\n    return 0\n",
-        ),
-    )
-    .unwrap();
-    let out = ctx.invoke(&rust_cli, &["run", "tvec_use.ax"]);
-    status(&out, 0, "rust run tvec_use.ax");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "0\n", "rust run tvec_use.ax");
-    // both stages are the self-hosted compiler (stage 2 is built by stage 1)
-    for (exe, name) in [(&stage1, "stage1"), (&stage2, "stage2")] {
-        for cmd in ["check", "c"] {
-            let out = ctx.invoke(exe, &[cmd, "tvec_use.ax"]);
-            status(&out, 1, &format!("{name} {cmd} tvec_use.ax"));
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(
-                text.contains("references (`ref`) are not supported by the self-hosted compiler"),
-                "{name} {cmd} tvec_use.ax: {text}"
-            );
-            assert!(
-                !text.contains("Generated by the Aoxn C backend"),
-                "{name} {cmd} tvec_use.ax must not emit C"
-            );
-        }
-    }
-
-    // Non-finite float literals (unreleased, gap D4): the Rust lexer makes
-    // `inf`/`nan` float literals; the self-hosted lexer keeps them names, so
-    // the stage-2 parser refuses the two words by name — a program that uses
-    // `inf` as a variable is refused there too, never accepted with a
-    // different meaning.
-    for file in ["nonfinite_inf.ax", "nonfinite_nan.ax"] {
-        let src = if file.contains("inf") {
-            "def main() -> int:\n    x = inf\n    print(x > 0.0)\n    return 0\n"
-        } else {
-            "def main() -> int:\n    x = nan\n    print(x != x)\n    return 0\n"
-        };
-        fs::write(dir.join(file), src).unwrap();
-        let out = ctx.invoke(&stage2, &["check", file]);
-        status(&out, 1, &format!("stage2 check {file}"));
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            text.contains("non-finite float literals (`inf` / `nan`) are not supported by the self-hosted compiler"),
-            "stage2 check {file}: {text}"
-        );
-    }
-
-    // `set[T]` and set literals (unreleased, gap E7): stage 2 refuses both
-    // the type annotation and the brace literal BY NAME (a set literal has no
-    // top-level colon, which a dict literal always does).
-    for (file, src, needle) in [
-        (
-            "set_ty.ax",
-            "def main() -> int:\n    s: set[int] = {}\n    return 0\n",
-            "the `set` type is not supported by the self-hosted compiler",
-        ),
-        (
-            "set_lit.ax",
-            "def main() -> int:\n    s = {1, 2}\n    print(len(s))\n    return 0\n",
-            "set literals (`{a, b}`) are not supported by the self-hosted compiler",
-        ),
-    ] {
-        fs::write(dir.join(file), src).unwrap();
-        let out = ctx.invoke(&stage2, &["check", file]);
-        status(&out, 1, &format!("stage2 check {file}"));
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(text.contains(needle), "stage2 check {file}: {text}");
-    }
-    // ... and the Rust compiler accepts both (the refusal is stage-2 only)
-    let out = ctx.invoke(&rust_cli, &["check", "set_ty.ax"]);
-    status(&out, 0, "rust check set_ty.ax");
-
-    // Methods / operator overloading (C4, C5) and `with` (C6): stage 2
-    // refuses all three BY NAME. The cases are chosen so the refusal is the
-    // FIRST error stage 2 reaches: the method call and the `with` statement
-    // each appear in a file that does not also declare a method (a dotted
-    // `def` is refused earlier, at the declaration itself).
-    for (file, src, needle) in [
-        (
-            "method_decl.ax",
-            "struct P:\n    x: int\n\ndef P.get(self: P) -> int:\n    return self.x\n\ndef main() -> int:\n    return 0\n",
-            "methods (`def Type.name(...)`) and operator overloading are not supported by the self-hosted compiler",
-        ),
-        (
-            "method_call.ax",
-            "struct P:\n    x: int\n\ndef main() -> int:\n    p = P(x=1)\n    print(p.get())\n    return 0\n",
-            "method calls (`x.name(...)`) are not supported by the self-hosted compiler",
-        ),
-        (
-            "with_stmt.ax",
-            "def main() -> int:\n    with x as h:\n        print(h)\n    return 0\n",
-            "`with` statements are not supported by the self-hosted compiler",
-        ),
-    ] {
-        fs::write(dir.join(file), src).unwrap();
-        let out = ctx.invoke(&stage2, &["check", file]);
-        status(&out, 1, &format!("stage2 check {file}"));
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(text.contains(needle), "stage2 check {file}: {text}");
-    }
-    // ... the method-declaration case is a complete valid program for Rust
-    let out = ctx.invoke(&rust_cli, &["check", "method_decl.ax"]);
-    status(&out, 0, "rust check method_decl.ax");
-
-    // B5 (unreleased): more than one array length parameter and `where`
-    // constraints are Rust-compiler-only; stage 2 refuses both BY NAME.
-    for (file, src, needle) in [
-        (
-            "multilen.ax",
-            "def f[T, N, M](a: [T; N], b: [T; M]) -> int:\n    return N + M\n\ndef main() -> int:\n    print(f([1, 2], [3]))\n    return 0\n",
-            "more than one array length parameter is not supported by the self-hosted compiler",
-        ),
-        (
-            "where_clause.ax",
-            "def m[T](a: T, b: T) -> T where T: Ord:\n    if a < b:\n        return b\n    return a\n\ndef main() -> int:\n    print(m(1, 2))\n    return 0\n",
-            "`where` constraints are not supported by the self-hosted compiler",
-        ),
-    ] {
-        fs::write(dir.join(file), src).unwrap();
-        let out = ctx.invoke(&stage2, &["check", file]);
-        status(&out, 1, &format!("stage2 check {file}"));
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(text.contains(needle), "stage2 check {file}: {text}");
-    }
-    // ... and the Rust compiler accepts both
-    for file in ["multilen.ax", "where_clause.ax"] {
-        let out = ctx.invoke(&rust_cli, &["check", file]);
-        status(&out, 0, &format!("rust check {file}"));
-    }
-
-    // B1 (unreleased): `enum` declarations, `match` statements and the `Any`
-    // type are Rust-compiler-only; stage 2 refuses all three BY NAME.
-    for (file, src, needle) in [
-        (
-            "enum_decl.ax",
-            "enum Shape:\n    Circle(r: float)\n    Point\n\ndef main() -> int:\n    return 0\n",
-            "`enum` declarations are not supported by the self-hosted compiler",
-        ),
-        (
-            // the `match` is reached FIRST by both parsers: `s` is a parameter
-            // (no `S.A()` call to trip the method-call refusal), and the enum
-            // is declared after `main`. The Rust compiler accepts it — the
-            // enum exists, the match is exhaustive.
-            "match_stmt.ax",
-            "def f(s: S) -> int:\n    match s:\n        case A:\n            print(1)\n    return 0\n\nenum S:\n    A\n\ndef main() -> int:\n    return 0\n",
-            "`match` statements are not supported by the self-hosted compiler",
-        ),
-        (
-            "any_ty.ax",
-            "def main() -> int:\n    a: Any = any_wrap(1)\n    print(any_tag(a))\n    return 0\n",
-            "the `Any` type is not supported by the self-hosted compiler",
-        ),
-    ] {
-        fs::write(dir.join(file), src).unwrap();
-        let out = ctx.invoke(&stage2, &["check", file]);
-        status(&out, 1, &format!("stage2 check {file}"));
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(text.contains(needle), "stage2 check {file}: {text}");
-    }
-    // ... and the Rust compiler accepts all three
-    for file in ["enum_decl.ax", "match_stmt.ax", "any_ty.ax"] {
-        let out = ctx.invoke(&rust_cli, &["check", file]);
-        status(&out, 0, &format!("rust check {file}"));
-    }
-
-    // C2 (unreleased): `closure(...) -> ...` and `lambda` are Rust-compiler-only.
-    // The self-hosted lexer has no `lambda` keyword, so both shapes are refused
-    // BY NAME; the Rust compiler accepts both sources.
-    for (file, src, needle) in [
-        (
-            "closure_ty.ax",
-            "def apply(f: closure(int) -> int) -> int:\n    return f(1)\n\ndef main() -> int:\n    return 0\n",
-            "the `closure` type is not supported by the self-hosted compiler",
-        ),
-        (
-            "lambda_expr.ax",
-            "def main() -> int:\n    f = lambda (x: int) -> int: x + 1\n    print(f(1))\n    return 0\n",
-            "closures (`lambda`) are not supported by the self-hosted compiler",
-        ),
-    ] {
-        fs::write(dir.join(file), src).unwrap();
-        let out = ctx.invoke(&stage2, &["check", file]);
-        status(&out, 1, &format!("stage2 check {file}"));
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(text.contains(needle), "stage2 check {file}: {text}");
-        let out = ctx.invoke(&rust_cli, &["check", file]);
-        status(&out, 0, &format!("rust check {file}"));
     }
 
     // The socket stdlib module must be buildable by the selfhost CLI with the

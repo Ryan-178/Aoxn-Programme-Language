@@ -308,6 +308,8 @@ No new runtime library and no C headers — only `__builtin_malloc` /
 
 ## Selfhost boundary
 
+> **Update (2026-12-31):** `generator[T]`, `yield`, `next` and generator `for` are now implemented in the selfhost compiler (`selfhost/parser.ax`, `typecheck.ax`, `codegen.ax`) and tested end-to-end against the Rust reference in `tests/generators.rs::selfhost_compiler_accepts_and_matches_generator_reference`. The refusal text below is historical.
+
 `selfhost/parser.ax` refuses the new syntax **by name** (Rust-compiler-only,
 like `enum`/`match`/`Any`/`set`/`ref`/`with`):
 

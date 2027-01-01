@@ -178,8 +178,9 @@ def symbols_text(path: string) -> string:
             kind = "struct"
             sig = sym_struct_sig(p, ch)
         if kind != "":
+            decl_file = ls_file_of(ls, ch, path)
             out = out + sym_pad(kind, kindw) + "  " + sym_pad(node_sval(p, ch), namew) + "  " + sym_pad(sig, 38)
-            out = out + "  " + path + ":" + str(vec_get(p.n_line, ch)) + ":" + str(vec_get(p.n_col, ch)) + "\n"
+            out = out + "  " + decl_file + ":" + str(vec_get(p.n_line, ch)) + ":" + str(vec_get(p.n_col, ch)) + "\n"
         ch = node_next(p, ch)
     return out
 
@@ -275,7 +276,7 @@ def symbols_json(path: string) -> string:
             out = out + "{\"kind\":" + sym_json_str(kind)
             out = out + ",\"name\":" + sym_json_str(node_sval(p, ch))
             out = out + ",\"signature\":" + sym_json_str(sig)
-            out = out + ",\"file\":" + sym_json_str(path)
+            out = out + ",\"file\":" + sym_json_str(ls_file_of(ls, ch, path))
             out = out + ",\"line\":" + str(vec_get(p.n_line, ch))
             out = out + ",\"column\":" + str(vec_get(p.n_col, ch))
             out = out + ",\"end_line\":" + str(vec_get(p.n_line, ch))

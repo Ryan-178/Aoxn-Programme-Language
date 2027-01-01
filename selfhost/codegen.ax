@@ -31,6 +31,57 @@ extern def execvp(path: string, argv: int) -> int
 extern def waitpid(pid: int, status: int, options: int) -> int
 extern def uname(info: int) -> int
 
+# ---- automatic GC runtime (mirrors src/gc_runtime.rs) ----
+# The selfhost CLI injects the header into its own `clang -c` step the same
+# way the Rust compiler does: the emitted C text is unchanged, only a
+# `-include <header>` flag reaches clang. AOXN_NO_GC=1 opts out; AOXN_GC_RUNTIME
+# points at an alternate header; otherwise the bundled runtime next to the
+# stdlib / AOXN_HOME is used.
+
+def gc_env(name: string, dflt: string) -> string:
+    v = getenv(name)
+    if as_ptr(v) == 0:
+        return dflt
+    return v
+
+def gc_file_exists(path: string) -> int:
+    h = fopen(path, "rb")
+    if h == 0:
+        return 0
+    fclose(h)
+    return 1
+
+def gc_stdlib_dir() -> string:
+    d = gc_env("AOXN_STDLIB", "")
+    if d != "":
+        return d
+    h = gc_env("AOXN_HOME", "")
+    if h != "":
+        return h + "/lib/stdlib"
+    return "stdlib"
+
+def gc_header_path() -> string:
+    custom = gc_env("AOXN_GC_RUNTIME", "")
+    if custom != "":
+        if gc_file_exists(custom) == 1:
+            return custom
+        return ""
+    cand = gc_stdlib_dir() + "/../runtime/aoxn_gc.h"
+    if gc_file_exists(cand) == 1:
+        return cand
+    h = gc_env("AOXN_HOME", "")
+    if h != "":
+        cand = h + "/runtime/aoxn_gc.h"
+        if gc_file_exists(cand) == 1:
+            return cand
+    return ""
+
+def gc_enabled() -> int:
+    v = gc_env("AOXN_NO_GC", "")
+    if v == "1":
+        return 0
+    return 1
+
 def clang_cpu_flag(cpu: string) -> string:
     if target_os() == "macos":
         info = malloc(1280)
@@ -161,6 +212,13 @@ def RK_STRUCT() -> int:
 def RK_NONE() -> int:
     return 6
 
+# runtime reflection handles (language-gaps A4)
+def RK_TYPEINFO() -> int:
+    return 800
+
+def RK_REFLVALUE() -> int:
+    return 801
+
 # ---- branch narrowing result (mirror of the checker's narrow_target) ----
 struct Narrow:
     ok: int
@@ -195,6 +253,27 @@ struct Gen:
     fmt_name: Vec         # helper name (as_ptr string)
     fmt_text: Vec         # full helper definition (as_ptr string)
     fmtn: int
+    # closure / lambda helpers (unreleased, C2): one per lambda site, first-use
+    lam_node: Vec         # AST node id of the lambda
+    lam_proto: Vec        # prototype declaration line (as_ptr)
+    lam_text: Vec         # full helper definition (as_ptr)
+    lam_count: int
+    # raw-fn -> closure wrapper thunks, deduped by closure signature token
+    raw_key: Vec
+    raw_proto: Vec
+    raw_text: Vec
+    used_closure: int
+    # generators (unreleased, C3): frame/step/factory lowering
+    used_gen: int
+    in_gen_frame: int
+    gen_fields: Vec       # frame field declaration lines (as_ptr)
+    gen_resumes: int      # resume label counter for the current generator
+    gen_defs: Vec         # emitted frame struct definitions (as_ptr)
+    gen_next_key: Vec     # generator element type token (as_ptr)
+    gen_next_text: Vec    # ax_gen_next_<tok> helper definitions (as_ptr)
+    cur_gen_elem: int     # element type of the enclosing generator (yield)
+    arr_hint: int          # checker-provided array element type (scratch)
+    arr_want: int          # checker-provided whole array type (scratch)
     # reserved identifiers (C keywords + runtime + entry + externs)
     reserved: Vec         # as_ptr string
     # type-definition emission done-sets
@@ -213,10 +292,25 @@ struct Gen:
     opt_inner: Vec        # type-arena index
     dict_name: Vec        # type token (as_ptr)
     dict_inner: Vec       # type-arena index
+    # unreleased tuples: typedef name -> tuple type-arena index
+    tup_name: Vec
+    tup_ty: Vec
+    # comprehension helpers (one per site, in first-use order), like rep helpers
+    comp_node: Vec
+    comp_name: Vec
+    comp_text: Vec
+    comp_proto: Vec
+    compn: int
+    set_name: Vec         # type token (as_ptr)
+    set_inner: Vec        # type-arena index
     nar_name: Vec         # branch-local narrowed locals
     nar_ty: Vec
     r_ok: int             # last lookup success flag
     catch_labels: Vec     # active try handler labels (as_ptr)
+    with_method: Vec      # active with close method C names (as_ptr)
+    with_slot: Vec        # active with hidden resource slots (as_ptr)
+    with_loop: Vec        # release-stack mark per enclosing loop
+    with_try: Vec         # release-stack mark per enclosing try body
     rz_name: Vec          # functions that may raise (as_ptr)
     rz_flag: Vec          # 1 per fni
     sig_exit: Vec         # unwind label per fni (as_ptr, "" when not a raiser)
@@ -231,6 +325,18 @@ struct Gen:
     used_exit: int
     used_argv: int
     used_err: int
+    used_any: int
+    # runtime reflection registry (language-gaps A4): first-use order, dedup
+    rf_key: Vec          # type-key string (as_ptr)
+    rf_list: Vec         # type-arena index per registered descriptor
+    rf_boxed: Vec        # registered ids needing an ax_reflect_make_<id> shim
+    rf_getters: Vec      # registered ids needing ax_reflect_get_<kind>_<id> shims
+    used_reflect: int
+    rf_id: int           # last registered descriptor id
+    used_bit_pun: int
+    used_str_seq: int
+    in_name: Vec
+    in_body: Vec
     # clang invocation options (unreleased: CLI parity). Defaults keep the old
     # command shape: clang -O3 -w -c ...
     opt_level: int
@@ -242,6 +348,8 @@ struct Gen:
     protos: Vec            # as_ptr string
     bodies: Vec            # as_ptr string
     types_text: string
+    enum_text: string
+    rf_text: string
     # result registers
     text: string
     rk: int
@@ -286,6 +394,24 @@ def gen_new(c: CState) -> Gen:
         fmt_name=vec_new(),
         fmt_text=vec_new(),
         fmtn=0,
+        lam_node=vec_new(),
+        lam_proto=vec_new(),
+        lam_text=vec_new(),
+        lam_count=0,
+        raw_key=vec_new(),
+        raw_proto=vec_new(),
+        raw_text=vec_new(),
+        used_closure=0,
+        used_gen=0,
+        in_gen_frame=0,
+        gen_fields=vec_new(),
+        gen_resumes=0,
+        gen_defs=vec_new(),
+        gen_next_key=vec_new(),
+        gen_next_text=vec_new(),
+        cur_gen_elem=-1,
+        arr_hint=-1,
+        arr_want=-1,
         reserved=vec_new(),
         td_done=vec_new(),
         st_done=vec_new(),
@@ -300,10 +426,23 @@ def gen_new(c: CState) -> Gen:
         opt_inner=vec_new(),
         dict_name=vec_new(),
         dict_inner=vec_new(),
+        tup_name=vec_new(),
+        tup_ty=vec_new(),
+ comp_node=vec_new(),
+        comp_name=vec_new(),
+        comp_text=vec_new(),
+        comp_proto=vec_new(),
+        compn=0,
+        set_name=vec_new(),
+        set_inner=vec_new(),
         nar_name=vec_new(),
         nar_ty=vec_new(),
         r_ok=0,
         catch_labels=vec_new(),
+        with_method=vec_new(),
+        with_slot=vec_new(),
+        with_loop=vec_new(),
+        with_try=vec_new(),
         rz_name=vec_new(),
         rz_flag=vec_new(),
         sig_exit=vec_new(),
@@ -317,6 +456,17 @@ def gen_new(c: CState) -> Gen:
         used_exit=0,
         used_argv=0,
         used_err=0,
+        used_any=0,
+        rf_key=vec_new(),
+        rf_list=vec_new(),
+        rf_boxed=vec_new(),
+        rf_getters=vec_new(),
+        used_reflect=0,
+        rf_id=-1,
+        used_bit_pun=0,
+        used_str_seq=0,
+        in_name=vec_new(),
+        in_body=vec_new(),
         opt_level=3,
         cc_warnings=0,
         cpu="",
@@ -325,6 +475,8 @@ def gen_new(c: CState) -> Gen:
         protos=vec_new(),
         bodies=vec_new(),
         types_text="",
+        enum_text="",
+        rf_text="",
         text="",
         rk=0,
         rt=-1,
@@ -444,12 +596,31 @@ def type_token(g: Gen, ty: int) -> string:
         return "v"
     if t == TY_NONE():
         return "z"
+    if t == TY_ANY():
+        return "y"
+    if t == TY_TYPEINFO():
+        return "ti"
+    if t == TY_REFLVALUE():
+        return "rv"
     if t == TY_OPT():
         return "o" + type_token(g, ty_elem(g.c, ty))
     if t == TY_DICT():
         return "d" + type_token(g, ty_elem(g.c, ty))
+    if t == TY_SET():
+        return "e" + type_token(g, ty_elem(g.c, ty))
+    if t == TY_GENERATOR():
+        return "g" + type_token(g, ty_elem(g.c, ty))
     if t == TY_FN():
         s = "fn" + type_token(g, ty_fn_ret(g.c, ty))
+        k = 0
+        while k < ty_fn_n(g.c, ty):
+            s = s + "_" + type_token(g, ty_fn_param(g.c, ty, k))
+            k = k + 1
+        return s
+    if t == TY_REF():
+        return "r" + type_token(g, ty_elem(g.c, ty))
+    if t == TY_CLOSURE():
+        s = "cl" + type_token(g, ty_fn_ret(g.c, ty))
         k = 0
         while k < ty_fn_n(g.c, ty):
             s = s + "_" + type_token(g, ty_fn_param(g.c, ty, k))
@@ -459,6 +630,15 @@ def type_token(g: Gen, ty: int) -> string:
         return ty_sname(g.c, ty)
     if t == TY_ARRAY():
         return "a" + type_token(g, ty_elem(g.c, ty)) + "_" + str(ty_len(g.c, ty))
+    if t == TY_TUPL():
+        s = "u"
+        i = 0
+        while i < ty_tuple_n(g.c, ty):
+            if i > 0:
+                s = s + "_"
+            s = s + type_token(g, ty_tuple_elem(g.c, ty, i))
+            i = i + 1
+        return s
     return "v"
 
 def typedef_name(g: Gen, ty: int) -> string:
@@ -468,6 +648,14 @@ def typedef_idx(g: Gen, name: string) -> int:
     i = 0
     while i < g.td_name.len:
         if as_string(vec_get(g.td_name, i)) == name:
+            return i
+        i = i + 1
+    return -1
+
+def in_idx(g: Gen, name: string) -> int:
+    i = 0
+    while i < g.in_name.len:
+        if as_string(vec_get(g.in_name, i)) == name:
             return i
         i = i + 1
     return -1
@@ -488,9 +676,43 @@ def dict_idx(g: Gen, name: string) -> int:
         i = i + 1
     return -1
 
+def tup_idx(g: Gen, name: string) -> int:
+    i = 0
+    while i < g.tup_name.len:
+        if as_string(vec_get(g.tup_name, i)) == name:
+            return i
+        i = i + 1
+    return -1
+
+def set_idx(g: Gen, name: string) -> int:
+    i = 0
+    while i < g.set_name.len:
+        if as_string(vec_get(g.set_name, i)) == name:
+            return i
+        i = i + 1
+    return -1
+
+# per-element C hash body and equality expression (mirror codegen_c.rs)
+def set_hash_body(elem_tag: int) -> string:
+    if elem_tag == TY_STR():
+        return "    unsigned long long h = 14695981039346656037ULL;\n    const char* p = x;\n    while (*p) { h = (h ^ (unsigned long long)(unsigned char)(*p)) * 1099511628211ULL; p = p + 1; }\n    return h;\n"
+    if elem_tag == TY_FLOAT():
+        return "    union { double d; unsigned long long u; } p;\n    p.d = x;\n    unsigned long long h = p.u;\n    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;\n    return h;\n"
+    return "    unsigned long long h = (unsigned long long)x;\n    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;\n    return h;\n"
+
+def set_eq_expr(elem_tag: int) -> string:
+    if elem_tag == TY_STR():
+        return "!__builtin_strcmp(a[e - 1], x)"
+    return "a[e - 1] == x"
+
+
 # register an aggregate type's definition (and recurse into dependencies)
 def reg_type(g: Gen, ty: int) -> Gen:
     t = ty_tag(g.c, ty)
+    if t == TY_TYPEINFO() or t == TY_REFLVALUE():
+        return g
+    if t == TY_TRAIT():
+        return g
     if t == TY_ARRAY():
         n = typedef_name(g, ty)
         if typedef_idx(g, n) == -1:
@@ -513,6 +735,28 @@ def reg_type(g: Gen, ty: int) -> Gen:
         # a missing key raises through the error slot
         g.used_err = 1
         return reg_type(g, ty_elem(g.c, ty))
+    if t == TY_TUPL():
+        name = "ax_tuple_" + type_token(g, ty)
+        if tup_idx(g, name) == -1:
+            g.tup_name = vec_push(g.tup_name, as_ptr(name))
+            g.tup_ty = vec_push(g.tup_ty, ty)
+        k = 0
+        while k < ty_tuple_n(g.c, ty):
+            g = reg_type(g, ty_tuple_elem(g.c, ty, k))
+            k = k + 1
+        return g
+    if t == TY_FN() or t == TY_CLOSURE():
+        if t == TY_CLOSURE():
+            g.used_closure = 1
+    if t == TY_SET():
+        n = "ax_set_" + type_token(g, ty_elem(g.c, ty))
+        if set_idx(g, n) == -1:
+            g.set_name = vec_push(g.set_name, as_ptr(n))
+            g.set_inner = vec_push(g.set_inner, ty_elem(g.c, ty))
+        return reg_type(g, ty_elem(g.c, ty))
+    if t == TY_GENERATOR():
+        g.used_gen = 1
+        return reg_type(g, ty_elem(g.c, ty))
     if t == TY_FN():
         g = reg_type(g, ty_fn_ret(g.c, ty))
         k = 0
@@ -520,7 +764,257 @@ def reg_type(g: Gen, ty: int) -> Gen:
             g = reg_type(g, ty_fn_param(g.c, ty, k))
             k = k + 1
         return g
+    if t == TY_REF():
+        return reg_type(g, ty_elem(g.c, ty))
     return g
+
+# ---- runtime reflection registry (language-gaps A4) ----
+
+def reflect_key(g: Gen, ty: int) -> string:
+    t = ty_tag(g.c, ty)
+    if t == TY_INT():
+        return "int"
+    if t == TY_FLOAT():
+        return "float"
+    if t == TY_BOOL():
+        return "bool"
+    if t == TY_STR():
+        return "string"
+    if t == TY_NONE():
+        return "none"
+    if t == TY_VOID():
+        return "void"
+    if t == TY_ANY():
+        return "any"
+    if t == TY_TYPEINFO():
+        return "typeinfo"
+    if t == TY_REFLVALUE():
+        return "reflectvalue"
+    if t == TY_STRUCT():
+        return "struct:" + ty_sname(g.c, ty)
+    if t == TY_ARRAY():
+        return "array:" + reflect_key(g, ty_elem(g.c, ty)) + ";" + str(ty_len(g.c, ty))
+    if t == TY_DICT():
+        return "dict:" + reflect_key(g, ty_elem(g.c, ty))
+    if t == TY_SET():
+        return "set:" + reflect_key(g, ty_elem(g.c, ty))
+    if t == TY_OPT():
+        return "opt:" + reflect_key(g, ty_elem(g.c, ty))
+    if t == TY_REF():
+        return "ref:" + reflect_key(g, ty_elem(g.c, ty))
+    if t == TY_TUPL():
+        s = "tuple:"
+        k = 0
+        while k < ty_tuple_n(g.c, ty):
+            if k > 0:
+                s = s + ","
+            s = s + reflect_key(g, ty_tuple_elem(g.c, ty, k))
+            k = k + 1
+        return s
+    if t == TY_FN():
+        s = "fn:" + reflect_key(g, ty_fn_ret(g.c, ty))
+        k = 0
+        while k < ty_fn_n(g.c, ty):
+            s = s + ";" + reflect_key(g, ty_fn_param(g.c, ty, k))
+            k = k + 1
+        return s
+    if t == TY_CLOSURE():
+        s = "closure:" + reflect_key(g, ty_fn_ret(g.c, ty))
+        k = 0
+        while k < ty_fn_n(g.c, ty):
+            s = s + ";" + reflect_key(g, ty_fn_param(g.c, ty, k))
+            k = k + 1
+        return s
+    return "?" + str(ty)
+
+def rf_index_of(g: Gen, key: string) -> int:
+    i = 0
+    while i < g.rf_key.len:
+        if as_string(vec_get(g.rf_key, i)) == key:
+            return i
+        i = i + 1
+    return -1
+
+def reflect_register_deps(g: Gen, ty: int) -> Gen:
+    t = ty_tag(g.c, ty)
+    if t == TY_STRUCT():
+        sname = ty_sname(g.c, ty)
+        if g_enum_known(g, sname) == 1:
+            vs = g_enum_variants(g, sname)
+            v = 0
+            while v < vs.len:
+                vname = as_string(vec_get(vs, v))
+                f = 0
+                nf = g_enum_field_count(g, sname, vname)
+                while f < nf:
+                    g = reflect_register(g, g_enum_field_ty(g, sname, vname, f))
+                    f = f + 1
+                v = v + 1
+        else:
+            j = 0
+            while j < g.c.sf_struct.len:
+                if as_string(vec_get(g.c.sf_struct, j)) == sname and as_string(vec_get(g.c.sf_name, j)) != "":
+                    g = reflect_register(g, vec_get(g.c.sf_ty, j))
+                j = j + 1
+    elif t == TY_ARRAY():
+        g = reflect_register(g, ty_elem(g.c, ty))
+    elif t == TY_DICT():
+        g = reflect_register(g, ty_elem(g.c, ty))
+    elif t == TY_SET():
+        g = reflect_register(g, ty_elem(g.c, ty))
+    elif t == TY_OPT():
+        g = reflect_register(g, ty_elem(g.c, ty))
+    elif t == TY_REF():
+        g = reflect_register(g, ty_elem(g.c, ty))
+    elif t == TY_TUPL():
+        k = 0
+        while k < ty_tuple_n(g.c, ty):
+            g = reflect_register(g, ty_tuple_elem(g.c, ty, k))
+            k = k + 1
+    elif t == TY_FN() or t == TY_CLOSURE():
+        g = reflect_register(g, ty_fn_ret(g.c, ty))
+        k = 0
+        while k < ty_fn_n(g.c, ty):
+            g = reflect_register(g, ty_fn_param(g.c, ty, k))
+            k = k + 1
+    return g
+
+def reflect_register(g: Gen, ty: int) -> Gen:
+    key = reflect_key(g, ty)
+    i = rf_index_of(g, key)
+    if i != -1:
+        g.rf_id = i
+        return g
+    g.rf_key = vec_push(g.rf_key, as_ptr(key))
+    g.rf_list = vec_push(g.rf_list, ty)
+    my_id = g.rf_list.len - 1
+    g = reflect_register_deps(g, ty)
+    g.rf_id = my_id
+    return g
+
+def reflect_name(g: Gen, ty: int) -> string:
+    t = ty_tag(g.c, ty)
+    if t == TY_INT():
+        return "int"
+    if t == TY_FLOAT():
+        return "float"
+    if t == TY_BOOL():
+        return "bool"
+    if t == TY_STR():
+        return "string"
+    if t == TY_VOID():
+        return "void"
+    if t == TY_NONE():
+        return "None"
+    if t == TY_TYPEINFO():
+        return "TypeInfo"
+    if t == TY_REFLVALUE():
+        return "ReflectValue"
+    if t == TY_STRUCT():
+        return ty_sname(g.c, ty)
+    if t == TY_ARRAY():
+        return "[" + reflect_name(g, ty_elem(g.c, ty)) + "; " + str(ty_len(g.c, ty)) + "]"
+    if t == TY_DICT():
+        return "dict[" + reflect_name(g, ty_elem(g.c, ty)) + "]"
+    if t == TY_SET():
+        return "set[" + reflect_name(g, ty_elem(g.c, ty)) + "]"
+    if t == TY_OPT():
+        return reflect_name(g, ty_elem(g.c, ty)) + " | None"
+    if t == TY_REF():
+        return "ref " + reflect_name(g, ty_elem(g.c, ty))
+    if t == TY_ANY():
+        return "Any"
+    if t == TY_TUPL():
+        ps = ""
+        k = 0
+        while k < ty_tuple_n(g.c, ty):
+            if k > 0:
+                ps = ps + ", "
+            ps = ps + reflect_name(g, ty_tuple_elem(g.c, ty, k))
+            k = k + 1
+        return "(" + ps + ")"
+    if t == TY_FN():
+        ps = ""
+        k = 0
+        while k < ty_fn_n(g.c, ty):
+            if k > 0:
+                ps = ps + ", "
+            ps = ps + reflect_name(g, ty_fn_param(g.c, ty, k))
+            k = k + 1
+        return "fn(" + ps + ") -> " + reflect_name(g, ty_fn_ret(g.c, ty))
+    if t == TY_CLOSURE():
+        ps = ""
+        k = 0
+        while k < ty_fn_n(g.c, ty):
+            if k > 0:
+                ps = ps + ", "
+            ps = ps + reflect_name(g, ty_fn_param(g.c, ty, k))
+            k = k + 1
+        return "closure(" + ps + ") -> " + reflect_name(g, ty_fn_ret(g.c, ty))
+    return "?"
+
+def reflect_kind_str(g: Gen, ty: int) -> string:
+    t = ty_tag(g.c, ty)
+    if t == TY_INT():
+        return "int"
+    if t == TY_FLOAT():
+        return "float"
+    if t == TY_BOOL():
+        return "bool"
+    if t == TY_STR():
+        return "string"
+    if t == TY_NONE():
+        return "none"
+    if t == TY_VOID():
+        return "void"
+    if t == TY_TYPEINFO():
+        return "typeinfo"
+    if t == TY_REFLVALUE():
+        return "reflectvalue"
+    if t == TY_STRUCT():
+        if g_enum_known(g, ty_sname(g.c, ty)) == 1:
+            return "enum"
+        return "struct"
+    if t == TY_ARRAY():
+        return "array"
+    if t == TY_DICT():
+        return "dict"
+    if t == TY_SET():
+        return "set"
+    if t == TY_OPT():
+        return "nullable"
+    if t == TY_REF():
+        return "ref"
+    if t == TY_ANY():
+        return "any"
+    if t == TY_TUPL():
+        return "tuple"
+    if t == TY_FN():
+        return "fn"
+    if t == TY_CLOSURE():
+        return "closure"
+    return "?"
+
+def reflect_size_expr(g: Gen, ty: int) -> string:
+    t = ty_tag(g.c, ty)
+    if t == TY_VOID() or t == TY_NONE():
+        return "0"
+    if t == TY_TYPEINFO() or t == TY_REFLVALUE():
+        return "(long long)sizeof(void*)"
+    return "(long long)sizeof(" + c_type_name(g, ty) + ")"
+
+def reflect_hint_type(g: Gen, name: string) -> int:
+    if name == "type_of" or name == "elem_type" or name == "fn_ret_type" or name == "field_type" or name == "tuple_type" or name == "fn_param_type" or name == "reflect_type":
+        return g.c.t_typeinfo
+    if name == "reflect" or name == "reflect_field" or name == "reflect_elem" or name == "reflect_variant_field" or name == "reflect_unwrap":
+        return g.c.t_reflvalue
+    if name == "type_name" or name == "type_kind" or name == "field_name" or name == "field_kind" or name == "variant_name" or name == "variant_field_name" or name == "variant_field_kind" or name == "reflect_kind" or name == "reflect_str" or name == "reflect_variant_name" or name == "get_field_str":
+        return g.c.t_str
+    if name == "reflect_float" or name == "get_field_float":
+        return g.c.t_float
+    if name == "has_field" or name == "get_field_bool" or name == "reflect_bool" or name == "reflect_is_none" or name == "reflect_has_field":
+        return g.c.t_bool
+    return g.c.t_int
 
 # C type token for a value position (pure: assumes reg_type has run)
 def c_type_name(g: Gen, ty: int) -> string:
@@ -537,10 +1031,23 @@ def c_type_name(g: Gen, ty: int) -> string:
         return "void"
     if t == TY_NONE():
         return "long long"
+    if t == TY_REF():
+        return c_type_name(g, ty_elem(g.c, ty)) + "*"
+    if t == TY_TYPEINFO():
+        return "const struct ax_typeinfo*"
+    if t == TY_REFLVALUE():
+        return "struct ax_reflect*"
     if t == TY_OPT():
         return "struct ax_opt_" + type_token(g, ty_elem(g.c, ty))
     if t == TY_DICT():
         return "struct ax_dict_" + type_token(g, ty_elem(g.c, ty)) + "*"
+    if t == TY_TUPL():
+        g = reg_type(g, ty)
+        return "ax_tuple_" + type_token(g, ty)
+    if t == TY_SET():
+        return "struct ax_set_" + type_token(g, ty_elem(g.c, ty)) + "*"
+    if t == TY_GENERATOR():
+        return "ax_gen*"
     if t == TY_FN():
         rt = c_type_name(g, ty_fn_ret(g.c, ty))
         ps = ""
@@ -553,8 +1060,16 @@ def c_type_name(g: Gen, ty: int) -> string:
             ps = ps + c_type_name(g, ty_fn_param(g.c, ty, k))
             k = k + 1
         return rt + " (*)(" + ps + ")"
+    if t == TY_CLOSURE():
+        return "struct ax_closure"
     if t == TY_STRUCT():
+        if g_enum_known(g, ty_sname(g.c, ty)) == 1:
+            return "struct ax_enum_" + c_ident(g, ty_sname(g.c, ty)) + "*"
         return "struct " + c_ident(g, ty_sname(g.c, ty))
+    if t == TY_ANY():
+        return "struct ax_any*"
+    if t == TY_TRAIT():
+        return "struct ax_trait_" + c_ident(g, ty_sname(g.c, ty)) + "*"
     if t == TY_ARRAY():
         return typedef_name(g, ty)
     return "void"
@@ -715,9 +1230,41 @@ def declare(g: Gen, name: string, ty: int) -> Gen:
         return g
     g = reg_type(g, ty)
     decl = c_decl_name(g, ty, c_ident(g, name)) + ";"
-    g.decls = vec_push(g.decls, as_ptr(decl))
+    if g.in_gen_frame == 1:
+        g.gen_fields = vec_push(g.gen_fields, as_ptr(decl))
+    else:
+        g.decls = vec_push(g.decls, as_ptr(decl))
     g.loc_name = vec_push(g.loc_name, as_ptr(name))
     g.loc_tag = vec_push(g.loc_tag, ty)
+    return g
+
+# C l-value / reference spelling for a local: inside a generator frame the
+# locals live in the heap-allocated frame (`ax_g->name`), otherwise they are
+# plain function locals.
+def var_ref(g: Gen, name: string) -> string:
+    if g.in_gen_frame == 1:
+        return "ax_g->" + c_ident(g, name)
+    return c_ident(g, name)
+
+# C l-value / reference spelling for a hidden persistent temporary: a frame
+# field inside a generator, an ordinary local otherwise.
+def temp_ref(g: Gen, name: string) -> string:
+    if g.in_gen_frame == 1:
+        return "ax_g->" + name
+    return name
+# an ordinary local otherwise (used for for-loop counters and generator handles)
+def persistent_temp(g: Gen, ty: int) -> Gen:
+    g.tmpn = g.tmpn + 1
+    g = reg_type(g, ty)
+    if g.in_gen_frame == 1:
+        nm = "ax_p" + str(g.tmpn)
+        decl = c_decl_name(g, ty, nm) + ";"
+        g.gen_fields = vec_push(g.gen_fields, as_ptr(decl))
+    else:
+        nm = "ax_t" + str(g.tmpn)
+        decl = c_decl_name(g, ty, nm) + ";"
+        g.decls = vec_push(g.decls, as_ptr(decl))
+    g.tmpname = nm
     return g
 
 def fresh_tmp(g: Gen) -> Gen:
@@ -738,6 +1285,89 @@ def field_index(c: CState, sname: string, fname: string) -> int:
             idx = idx + 1
         j = j + 1
     return -1
+
+# ---- B1 enum helpers (read the checker's enum tables) ----
+
+def g_enum_known(g: Gen, name: string) -> int:
+    i = 0
+    while i < g.c.en_name.len:
+        if as_string(vec_get(g.c.en_name, i)) == name:
+            return 1
+        i = i + 1
+    return 0
+
+def g_enum_names(g: Gen) -> Vec:
+    out = vec_new()
+    i = 0
+    while i < g.c.en_name.len:
+        n = as_string(vec_get(g.c.en_name, i))
+        first = 1
+        k = 0
+        while k < i:
+            if as_string(vec_get(g.c.en_name, k)) == n:
+                first = 0
+            k = k + 1
+        if first == 1:
+            out = vec_push(out, as_ptr(n))
+        i = i + 1
+    return out
+
+def g_enum_variants(g: Gen, ename: string) -> Vec:
+    out = vec_new()
+    i = 0
+    while i < g.c.en_name.len:
+        if as_string(vec_get(g.c.en_name, i)) == ename:
+            v = as_string(vec_get(g.c.en_var, i))
+            first = 1
+            k = 0
+            while k < i:
+                if as_string(vec_get(g.c.en_name, k)) == ename and as_string(vec_get(g.c.en_var, k)) == v:
+                    first = 0
+                k = k + 1
+            if first == 1:
+                out = vec_push(out, as_ptr(v))
+        i = i + 1
+    return out
+
+def g_enum_field_ty(g: Gen, ename: string, vname: string, k: int) -> int:
+    seen = 0
+    i = 0
+    while i < g.c.en_name.len:
+        if as_string(vec_get(g.c.en_name, i)) == ename and as_string(vec_get(g.c.en_var, i)) == vname and as_string(vec_get(g.c.en_fname, i)) != "":
+            if seen == k:
+                return vec_get(g.c.en_fty, i)
+            seen = seen + 1
+        i = i + 1
+    return -1
+
+def g_enum_variant_index(g: Gen, ename: string, vname: string) -> int:
+    vs = g_enum_variants(g, ename)
+    i = 0
+    while i < vs.len:
+        if as_string(vec_get(vs, i)) == vname:
+            return i
+        i = i + 1
+    return -1
+
+def g_enum_field_count(g: Gen, ename: string, vname: string) -> int:
+    n = 0
+    i = 0
+    while i < g.c.en_name.len:
+        if as_string(vec_get(g.c.en_name, i)) == ename and as_string(vec_get(g.c.en_var, i)) == vname and as_string(vec_get(g.c.en_fname, i)) != "":
+            n = n + 1
+        i = i + 1
+    return n
+
+def g_enum_field_name(g: Gen, ename: string, vname: string, k: int) -> string:
+    seen = 0
+    i = 0
+    while i < g.c.en_name.len:
+        if as_string(vec_get(g.c.en_name, i)) == ename and as_string(vec_get(g.c.en_var, i)) == vname and as_string(vec_get(g.c.en_fname, i)) != "":
+            if seen == k:
+                return as_string(vec_get(g.c.en_fname, i))
+            seen = seen + 1
+        i = i + 1
+    return ""
 
 # type-arena index of a struct field (declaration order)
 def field_ty_idx(c: CState, sname: string, fname: string) -> int:
@@ -787,6 +1417,8 @@ def zero_value(g: Gen, ty: int) -> string:
         return "(struct " + c_ident(g, ty_sname(g.c, ty)) + "){0}"
     if t == TY_ARRAY():
         return "(" + c_type_name(g, ty) + "){0}"
+    if t == TY_CLOSURE():
+        return "(struct ax_closure){0, 0}"
     return "0"
 
 # emit `e` so it initializes a slot of type `want`: T widens into T | None
@@ -795,9 +1427,38 @@ def emit_coerced(g: Gen, e: int, want: int) -> Gen:
     g = emit_expr(g, e)
     if g.err == 1:
         return g
+    # a raw function pointer coerces into a closure of the same signature
+    if ty_tag(g.c, want) == TY_CLOSURE():
+        t = result_ty(g)
+        if t != -1 and ty_tag(g.c, t) == TY_FN():
+            fn_addr = g.text
+            g = ensure_raw_thunk(g, want)
+            if g.err == 1:
+                return g
+            g.text = "((struct ax_closure){ (void (*)(void))" + g.text + ", (void*)(long long)(" + fn_addr + ") })"
+            g.rt = want
+            g.rk = RK_STRUCT()
+            return g
+    if ty_tag(g.c, want) == TY_TRAIT():
+        at = result_ty(g)
+        if at != -1 and ty_tag(g.c, at) == TY_STRUCT():
+            if struct_implements(g.c, ty_sname(g.c, want), ty_sname(g.c, at)) == 1:
+                box = "ax_box_" + c_ident(g, ty_sname(g.c, want)) + "_" + c_ident(g, ty_sname(g.c, at))
+                g.text = box + "(" + g.text + ")"
+                g.rk = RK_STRUCT()
+                g.rt = want
+                return g
+        if at != -1 and ty_tag(g.c, at) == TY_TRAIT():
+            g.rt = want
+            return g
     if ty_tag(g.c, want) == TY_OPT():
         inner = ty_elem(g.c, want)
         t = result_ty(g)
+        if t != -1 and ty_tag(g.c, inner) == TY_TRAIT() and ty_tag(g.c, t) == TY_STRUCT():
+            if struct_implements(g.c, ty_sname(g.c, inner), ty_sname(g.c, t)) == 1:
+                box = "ax_box_" + c_ident(g, ty_sname(g.c, inner)) + "_" + c_ident(g, ty_sname(g.c, t))
+                g.text = box + "(" + g.text + ")"
+                t = inner
         if t != -1 and ty_eq(g.c, t, inner) == 1:
             nm = "ax_opt_" + type_token(g, inner)
             g.text = "(struct " + nm + "){ .value = " + g.text + ", .has = 1 }"
@@ -834,6 +1495,9 @@ def hint_expr(g: Gen, e: int) -> Gen:
     if t == N_STR():
         g.rt = g.c.t_str
         return g
+    if t == N_FSTR():
+        g.rt = g.c.t_str
+        return g
     if t == N_NONE():
         g.rt = g.c.t_none
         return g
@@ -842,6 +1506,9 @@ def hint_expr(g: Gen, e: int) -> Gen:
         idx = local_idx(g, name)
         if idx != -1:
             ty = local_tag(g, name)
+            if ty_tag(g.c, ty) == TY_REF():
+                g.rt = ty_elem(g.c, ty)
+                return g
             if ty_tag(g.c, ty) == TY_OPT():
                 h = g_nar_get(g, name)
                 if h.r_ok == 1:
@@ -868,6 +1535,8 @@ def hint_expr(g: Gen, e: int) -> Gen:
             g.rt = g.c.t_bool
             return g
         return hint_expr(g, node_child(g.c.p, e))
+    if t == N_IFEXP():
+        return hint_expr(g, node_child(g.c.p, e))
     if t == N_BINARY():
         op = node_ival(g.c.p, e)
         if op == OP_EQ() or op == OP_NE() or op == OP_LT() or op == OP_LE() or op == OP_GT() or op == OP_GE() or op == OP_AND() or op == OP_OR() or op == OP_IS() or op == OP_ISNOT() or op == OP_IN() or op == OP_NOTIN():
@@ -883,17 +1552,30 @@ def hint_expr(g: Gen, e: int) -> Gen:
         g = hint_expr(g, base)
         if g.rt == -1:
             return g
+        if ty_tag(g.c, g.rt) == TY_REF():
+            g.rt = ty_elem(g.c, g.rt)
         bt = g.rt
         if ty_tag(g.c, bt) == TY_ARRAY() or ty_tag(g.c, bt) == TY_DICT():
             g.rt = ty_elem(g.c, bt)
         elif ty_tag(g.c, bt) == TY_STR():
             g.rt = g.c.t_str
+        elif ty_tag(g.c, bt) == TY_TUPL():
+            raw = tuple_index_raw(g.c, node_next(g.c.p, base))
+            n = raw
+            if n < 0:
+                n = n + ty_tuple_n(g.c, bt)
+            g.rt = ty_tuple_elem(g.c, bt, n)
         else:
             g.rt = -1
+        return g
+    if t == N_SLICE():
+        g.rt = g.c.t_str
         return g
     if t == N_FIELDACCESS():
         obj = node_child(g.c.p, e)
         g = hint_expr(g, obj)
+        if g.rt != -1 and ty_tag(g.c, g.rt) == TY_REF():
+            g.rt = ty_elem(g.c, g.rt)
         if g.rt == -1 or ty_tag(g.c, g.rt) != TY_STRUCT():
             g.rt = -1
             return g
@@ -933,8 +1615,17 @@ def hint_expr(g: Gen, e: int) -> Gen:
             elif elem == -1:
                 elem = vt
             elif ty_eq(g.c, vt, elem) == 0:
-                g.rt = -1
-                return g
+                promoted = ""
+                if ty_tag(g.c, elem) == TY_STRUCT() and ty_tag(g.c, vt) == TY_STRUCT():
+                    promoted = common_trait_name(g.c, elem, vt)
+                elif ty_tag(g.c, elem) == TY_TRAIT() and struct_implements(g.c, ty_sname(g.c, elem), ty_sname(g.c, vt)) == 1:
+                    promoted = ty_sname(g.c, elem)
+                if promoted == "":
+                    g.rt = -1
+                    return g
+                c2 = alloc_ty(g.c, TY_TRAIT(), 0, 0, promoted)
+                g.c = c2
+                elem = c2.r_ty
             n = n + 1
             ch = node_next(g.c.p, ch)
         if saw_none == 1:
@@ -945,6 +1636,25 @@ def hint_expr(g: Gen, e: int) -> Gen:
                 g.c = c2
                 elem = c2.r_ty
         c2 = alloc_ty(g.c, TY_ARRAY(), elem, n, "")
+        g.c = c2
+        g.rt = c2.r_ty
+        return g
+    if t == N_SETLIT():
+        ent = node_child(g.c.p, e)
+        if ent == -1:
+            return g
+        val = -1
+        while ent != -1:
+            g = hint_expr(g, ent)
+            if g.rt == -1:
+                return g
+            if val == -1:
+                val = g.rt
+            elif ty_eq(g.c, g.rt, val) == 0:
+                g.rt = -1
+                return g
+            ent = node_next(g.c.p, ent)
+        c2 = alloc_ty(g.c, TY_SET(), val, 0, "")
         g.c = c2
         g.rt = c2.r_ty
         return g
@@ -962,10 +1672,89 @@ def hint_expr(g: Gen, e: int) -> Gen:
             if val == -1:
                 val = g.rt
             elif ty_eq(g.c, g.rt, val) == 0:
-                g.rt = -1
-                return g
+                promoted = ""
+                if ty_tag(g.c, val) == TY_STRUCT() and ty_tag(g.c, g.rt) == TY_STRUCT():
+                    promoted = common_trait_name(g.c, val, g.rt)
+                elif ty_tag(g.c, val) == TY_TRAIT() and struct_implements(g.c, ty_sname(g.c, val), ty_sname(g.c, g.rt)) == 1:
+                    promoted = ty_sname(g.c, val)
+                if promoted == "":
+                    g.rt = -1
+                    return g
+                c2 = alloc_ty(g.c, TY_TRAIT(), 0, 0, promoted)
+                g.c = c2
+                val = c2.r_ty
             ent = node_next(g.c.p, ent)
         c2 = alloc_ty(g.c, TY_DICT(), val, 0, "")
+        g.c = c2
+        g.rt = c2.r_ty
+        return g
+    if t == N_SIZEOF():
+        g.rt = g.c.t_int
+        return g
+    if t == N_REF():
+        g = hint_expr(g, node_child(g.c.p, e))
+        if g.rt == -1:
+            return g
+        c2 = alloc_ty(g.c, TY_REF(), g.rt, 0, "")
+        g.c = c2
+        g.rt = c2.r_ty
+        return g
+    if t == N_TUPLIT():
+        elems = vec_new()
+        ch = node_child(g.c.p, e)
+        while ch != -1:
+            g = hint_expr(g, ch)
+            if g.rt == -1:
+                return g
+            elems = vec_push(elems, g.rt)
+            ch = node_next(g.c.p, ch)
+        c2 = alloc_tuple_ty(g.c, elems)
+        g.c = c2
+        g.rt = c2.r_ty
+        return g
+    if t == N_COMP():
+        dict = node_ival(g.c.p, e)
+        var = node_sval(g.c.p, e)
+        iter_n = node_child(g.c.p, e)
+        expr_n = node_next(g.c.p, iter_n)
+        key_n = node_next(g.c.p, expr_n)
+        cond_n = node_next(g.c.p, key_n)
+        g = hint_expr(g, iter_n)
+        sty = g.rt
+        elem = g.c.t_int
+        if sty != -1 and ty_tag(g.c, sty) == TY_ARRAY():
+            elem = ty_elem(g.c, sty)
+        elif sty != -1 and (ty_tag(g.c, sty) == TY_DICT() or ty_tag(g.c, sty) == TY_STR()):
+            elem = g.c.t_str
+        snap_loc = g.loc_name.len
+        snap_tag = g.loc_tag.len
+        g.loc_name = vec_push(g.loc_name, as_ptr(var))
+        g.loc_tag = vec_push(g.loc_tag, elem)
+        g = hint_expr(g, expr_n)
+        if g.rt == -1:
+            g.loc_name = vec_pop(g.loc_name)
+            g.loc_tag = vec_pop(g.loc_tag)
+            return g
+        vty = g.rt
+        if dict == 1:
+            g = hint_expr(g, key_n)
+            if g.rt == -1:
+                g.loc_name = vec_pop(g.loc_name)
+                g.loc_tag = vec_pop(g.loc_tag)
+                return g
+        if cond_n != -1 and node_tag(g.c.p, cond_n) != N_NONE():
+            g = hint_expr(g, cond_n)
+        while g.loc_name.len > snap_loc:
+            g.loc_name = vec_pop(g.loc_name)
+        while g.loc_tag.len > snap_tag:
+            g.loc_tag = vec_pop(g.loc_tag)
+        if dict == 1:
+            c2 = alloc_ty(g.c, TY_DICT(), vty, 0, "")
+        else:
+            ln = -1
+            if sty != -1 and ty_tag(g.c, sty) == TY_ARRAY():
+                ln = ty_len(g.c, sty)
+            c2 = alloc_ty(g.c, TY_ARRAY(), vty, ln, "")
         g.c = c2
         g.rt = c2.r_ty
         return g
@@ -977,8 +1766,58 @@ def hint_expr(g: Gen, e: int) -> Gen:
             return g
         g.rt = c2.r_ty
         return g
+    if t == N_METHODCALL():
+        recv = node_child(g.c.p, e)
+        g = hint_expr(g, recv)
+        rty = g.rt
+        mname = node_sval(g.c.p, e)
+        if rty != -1:
+            rt2 = ty_tag(g.c, rty)
+            if rt2 == TY_STRUCT():
+                fni = sig_index(g.c, ty_sname(g.c, rty) + "." + mname)
+                if fni != -1:
+                    g.rt = vec_get(g.c.fn_ret, fni)
+                    return g
+            elif rt2 == TY_TRAIT():
+                ti = trait_index(g.c, ty_sname(g.c, rty))
+                row = trait_method_row(g.c, ti, mname)
+                if row != -1:
+                    g.rt = trait_method_ret(g.c, row)
+                    return g
+        return g
     if t == N_CALL():
         name = node_sval(g.c.p, e)
+        if is_reflection_name(name) == 1:
+            g.rt = reflect_hint_type(g, name)
+            return g
+        dot = str_dot_index(name)
+        if dot != -1:
+            ename = str_sub(name, 0, dot)
+            if g_enum_known(g, ename) == 1:
+                c2 = alloc_ty(g.c, TY_STRUCT(), 0, 0, ename)
+                g.c = c2
+                g.rt = c2.r_ty
+                return g
+        if name == "any_wrap":
+            c2 = alloc_ty(g.c, TY_ANY(), 0, 0, "")
+            g.c = c2
+            g.rt = c2.r_ty
+            return g
+        if name == "any_tag":
+            g.rt = g.c.t_str
+            return g
+        if name == "any_int":
+            g.rt = g.c.t_int
+            return g
+        if name == "any_float":
+            g.rt = g.c.t_float
+            return g
+        if name == "any_bool":
+            g.rt = g.c.t_int
+            return g
+        if name == "any_str":
+            g.rt = g.c.t_str
+            return g
         fni = -1
         i = 0
         while i < g.c.call_node.len:
@@ -1004,14 +1843,25 @@ def hint_expr(g: Gen, e: int) -> Gen:
                 return g
         if name == "print" or name == "assert" or name == "exit" or name == "store_i64" or name == "store_f64" or name == "store_u8":
             g.rt = g.c.t_void
-        elif name == "len" or name == "argc" or name == "load_i64" or name == "load_u8" or name == "as_ptr" or name == "to_int":
+        elif name == "len" or name == "argc" or name == "load_i64" or name == "load_u8" or name == "as_ptr" or name == "to_int" or name == "addr_of" or name == "to_bits":
             g.rt = g.c.t_int
         elif name == "dict_has" or name == "dict_del":
             g.rt = g.c.t_bool
-        elif name == "str" or name == "arg" or name == "target_os" or name == "as_string":
+        elif name == "str" or name == "str_fmt" or name == "arg" or name == "target_os" or name == "as_string":
             g.rt = g.c.t_str
-        elif name == "load_f64" or name == "to_float":
+        elif name == "load_f64" or name == "to_float" or name == "from_bits":
             g.rt = g.c.t_float
+        elif name == "set_add" or name == "set_has" or name == "set_del":
+            g.rt = g.c.t_bool
+        elif name == "set_len":
+            g.rt = g.c.t_int
+        elif name == "set_clear":
+            g.rt = g.c.t_void
+        elif name == "set_union" or name == "set_intersect" or name == "set_diff":
+            arg1 = node_child(g.c.p, e)
+            g = hint_expr(g, node_child(g.c.p, arg1))
+            if g.err == 1:
+                return g
         return g
     return g
 
@@ -1098,6 +1948,7 @@ def emit_block(g: Gen, block: int, indent: int) -> Gen:
             elif g.cur_fni != -1:
                 target = as_string(vec_get(g.sig_exit, g.cur_fni))
             if target != "" and stmt_may_raise(g, st) == 1:
+                g = emit_with_cleanups(g, current_try_mark(g), indent)
                 g = line(g, indent, "if (ax_err_pending) { goto " + target + "; }")
         st = node_next(g.c.p, st)
     return g
@@ -1140,6 +1991,8 @@ def expr_may_raise(g: Gen, e: int) -> int:
     t = node_tag(g.c.p, e)
     if t == N_CALL():
         name = node_sval(g.c.p, e)
+        if rf_is_fallible(name) == 1:
+            return 1
         if name_may_raise(g, name) == 1:
             return 1
         if local_idx(g, name) != -1 and ty_tag(g.c, local_tag(g, name)) == TY_FN():
@@ -1150,6 +2003,15 @@ def expr_may_raise(g: Gen, e: int) -> int:
                 return 1
             a = node_next(g.c.p, a)
         return 0
+    if t == N_IFEXP():
+        then_node = node_child(g.c.p, e)
+        cond_node = node_next(g.c.p, then_node)
+        else_node = node_next(g.c.p, cond_node)
+        if expr_may_raise(g, cond_node) == 1:
+            return 1
+        if expr_may_raise(g, then_node) == 1:
+            return 1
+        return expr_may_raise(g, else_node)
     if t == N_BINARY():
         lhs = node_child(g.c.p, e)
         op = node_ival(g.c.p, e)
@@ -1167,6 +2029,18 @@ def expr_may_raise(g: Gen, e: int) -> int:
         if expr_may_raise(g, base) == 1:
             return 1
         return expr_may_raise(g, node_next(g.c.p, base))
+    if t == N_SLICE():
+        base = node_child(g.c.p, e)
+        if expr_may_raise(g, base) == 1:
+            return 1
+        frm = node_next(g.c.p, base)
+        if frm != -1:
+            if expr_may_raise(g, frm) == 1:
+                return 1
+            to = node_next(g.c.p, frm)
+            if to != -1 and expr_may_raise(g, to) == 1:
+                return 1
+        return 0
     if t == N_FIELDACCESS():
         return expr_may_raise(g, node_child(g.c.p, e))
     if t == N_ARRAYLIT():
@@ -1175,6 +2049,21 @@ def expr_may_raise(g: Gen, e: int) -> int:
             if expr_may_raise(g, ch) == 1:
                 return 1
             ch = node_next(g.c.p, ch)
+        return 0
+    if t == N_TUPLIT():
+        ch = node_child(g.c.p, e)
+        while ch != -1:
+            if expr_may_raise(g, ch) == 1:
+                return 1
+            ch = node_next(g.c.p, ch)
+        return 0
+    if t == N_COMP():
+        # children: [iter, expr, key, cond]
+        kid = node_child(g.c.p, e)
+        while kid != -1:
+            if expr_may_raise(g, kid) == 1:
+                return 1
+            kid = node_next(g.c.p, kid)
         return 0
     return 0
 
@@ -1189,6 +2078,7 @@ def emit_raise(g: Gen, stmt: int, indent: int) -> Gen:
     msg = g.text
     g = line(g, indent, "ax_err_msg = " + msg + ";")
     g = line(g, indent, "ax_err_pending = 1;")
+    g = emit_with_cleanups(g, current_try_mark(g), indent)
     return line(g, indent, "goto " + target + ";")
 
 def emit_try(g: Gen, stmt: int, indent: int) -> Gen:
@@ -1201,9 +2091,11 @@ def emit_try(g: Gen, stmt: int, indent: int) -> Gen:
     end = "ax_end_" + str(n)
     g = line(g, indent, "ax_err_pending = 0;")
     g.catch_labels = vec_push(g.catch_labels, as_ptr(catch))
+    g.with_try = vec_push(g.with_try, g.with_method.len)
     g = emit_block(g, body, indent)
     if g.err == 1:
         return g
+    g.with_try = vec_pop(g.with_try)
     # pop the handler label
     kept = vec_new()
     i = 0
@@ -1217,13 +2109,61 @@ def emit_try(g: Gen, stmt: int, indent: int) -> Gen:
     if node_ival(g.c.p, stmt) == 1:
         name = node_sval(g.c.p, stmt)
         g = declare(g, name, g.c.t_str)
-        g = line(g, indent, c_ident(g, name) + " = ax_err_msg; ax_err_pending = 0;")
+        g = line(g, indent, var_ref(g, name) + " = ax_err_msg; ax_err_pending = 0;")
     else:
         g = line(g, indent, "ax_err_msg = 0; ax_err_pending = 0;")
     g = emit_block(g, handler, indent)
     if g.err == 1:
         return g
     return line(g, indent, end + ":;")
+
+# Emit `close` calls for active with resources at/after release-stack index
+# `from`, innermost first (C6 RAII). Does not pop the stack; the caller manages
+# the push/pop around the with body.
+def emit_with_cleanups(g: Gen, from: int, indent: int) -> Gen:
+    i = g.with_method.len - 1
+    while i >= from:
+        cname = as_string(vec_get(g.with_method, i))
+        slot = as_string(vec_get(g.with_slot, i))
+        g = line(g, indent, cname + "(" + temp_ref(g, slot) + ");")
+        i = i - 1
+    return g
+
+# `with <resource> as <name>: <body>` (C6): the resource is captured in a
+# hidden slot (the body may reassign the binding without affecting the
+# release); the `close` method runs on every exit path — normal fallthrough,
+# `return`, `break`/`continue`, and `raise`/error propagation.
+def emit_with(g: Gen, stmt: int, indent: int) -> Gen:
+    res = node_child(g.c.p, stmt)
+    wbody = node_next(g.c.p, res)
+    wname = node_sval(g.c.p, stmt)
+    g = hint_expr(g, res)
+    rty = g.rt
+    sname = ty_sname(g.c, rty)
+    fni = sig_index(g.c, sname + ".close")
+    if fni == -1:
+        return gerr(g, "codegen: `with` resource has no `close` method")
+    close_cname = as_string(vec_get(g.sig_cname, fni))
+    # evaluate the resource into a hidden slot the release reads back
+    g = emit_coerced(g, res, rty)
+    if g.err == 1:
+        return g
+    g = persistent_temp(g, rty)
+    slot = g.tmpname
+    slotR = temp_ref(g, slot)
+    g = line(g, indent, slotR + " = " + g.text + ";")
+    g = declare(g, wname, rty)
+    g = line(g, indent, var_ref(g, wname) + " = " + slotR + ";")
+    g.with_method = vec_push(g.with_method, as_ptr(close_cname))
+    g.with_slot = vec_push(g.with_slot, as_ptr(slot))
+    g = emit_block(g, wbody, indent)
+    if g.err == 1:
+        return g
+    # normal completion: release this resource (innermost first on the way out)
+    g.with_method = vec_pop(g.with_method)
+    g.with_slot = vec_pop(g.with_slot)
+    g = line(g, indent, close_cname + "(" + temp_ref(g, slot) + ");")
+    return g
 
 def emit_stmt(g: Gen, stmt: int, indent: int) -> Gen:
     if g.err == 1:
@@ -1233,6 +2173,8 @@ def emit_stmt(g: Gen, stmt: int, indent: int) -> Gen:
         return emit_block(g, stmt, indent)
     if t == N_LET():
         return emit_let(g, stmt, indent)
+    if t == N_MULTILET():
+        return emit_multilet(g, stmt, indent)
     if t == N_ASSIGN():
         return emit_assign(g, stmt, indent)
     if t == N_EXPRSTMT():
@@ -1241,8 +2183,12 @@ def emit_stmt(g: Gen, stmt: int, indent: int) -> Gen:
         return g
     if t == N_RETURN():
         return emit_return(g, stmt, indent)
+    if t == N_YIELD():
+        return emit_yield(g, stmt, indent)
     if t == N_IF():
         return emit_if(g, stmt, indent)
+    if t == N_MATCH():
+        return emit_match(g, stmt, indent)
     if t == N_WHILE():
         return emit_while(g, stmt, indent)
     if t == N_FOR():
@@ -1251,9 +2197,13 @@ def emit_stmt(g: Gen, stmt: int, indent: int) -> Gen:
         return emit_raise(g, stmt, indent)
     if t == N_TRY():
         return emit_try(g, stmt, indent)
+    if t == N_WITH():
+        return emit_with(g, stmt, indent)
     if t == N_BREAK():
+        g = emit_with_cleanups(g, current_loop_mark(g), indent)
         return line(g, indent, "break;")
     if t == N_CONTINUE():
+        g = emit_with_cleanups(g, current_loop_mark(g), indent)
         return line(g, indent, "continue;")
     if t == N_PASS():
         return g
@@ -1283,12 +2233,45 @@ def emit_let(g: Gen, stmt: int, indent: int) -> Gen:
     else:
         g = hint_expr(g, value)
         ty = g.rt
+    # an unannotated binding: the checker already resolved its type and pushed
+    # it into the checker scope (covers unannotated lambdas and closure calls)
+    if ty == -1:
+        i = g.c.sc_name.len - 1
+        while i >= 0:
+            if as_string(vec_get(g.c.sc_name, i)) == name:
+                ty = vec_get(g.c.sc_ty, i)
+            i = i - 1
     if ty == -1:
         return gerr(g, "codegen: cannot infer the type of '" + name + "'")
     g = reg_type(g, ty)
     g = declare(g, name, ty)
+    g.arr_hint = -1
+    g.arr_want = -1
+    if node_tag(g.c.p, value) == N_ARRAYLIT() and ty_tag(g.c, ty) == TY_ARRAY():
+        g.arr_hint = ty_elem(g.c, ty)
+        g.arr_want = ty
+    if node_tag(g.c.p, value) == N_REF():
+        g = emit_ref_text(g, value)
+        if g.err == 1:
+            return g
+        g = line(g, indent, var_ref(g, name) + " = " + g.text + ";")
+        return g
+    if existing != -1 and ty_tag(g.c, existing) == TY_REF():
+        ref_in = ty_elem(g.c, existing)
+        g = emit_coerced(g, value, ref_in)
+        if g.err == 1:
+            return g
+        g = line(g, indent, "(*" + var_ref(g, name) + ") = " + g.text + ";")
+        return g
+    if node_tag(g.c.p, value) == N_SETLIT() or (node_tag(g.c.p, value) == N_DICTLIT() and ty_tag(g.c, ty) == TY_SET()):
+        g = emit_set_literal_into(g, value, ty, var_ref(g, name), indent)
+        if g.err == 1:
+            return g
+        if g_nar_find(g, name) != -1:
+            g = g_nar_remove(g, name)
+        return g
     if node_tag(g.c.p, value) == N_DICTLIT():
-        g = emit_dict_literal_into(g, value, ty, c_ident(g, name), indent)
+        g = emit_dict_literal_into(g, value, ty, var_ref(g, name), indent)
         if g.err == 1:
             return g
         if g_nar_find(g, name) != -1:
@@ -1297,7 +2280,7 @@ def emit_let(g: Gen, stmt: int, indent: int) -> Gen:
     g = emit_coerced(g, value, ty)
     if g.err == 1:
         return g
-    g = line(g, indent, c_ident(g, name) + " = " + g.text + ";")
+    g = line(g, indent, var_ref(g, name) + " = " + g.text + ";")
     # re-narrow the view after a (re-)binding
     if g_nar_find(g, name) != -1:
         g = hint_expr(g, value)
@@ -1313,6 +2296,37 @@ def emit_let(g: Gen, stmt: int, indent: int) -> Gen:
             g = g_nar_set(g, name, hint)
         else:
             g = g_nar_remove(g, name)
+    return g
+
+# `a, b = f()`: evaluate the tuple once into a fresh slot, then copy elements out
+def emit_multilet(g: Gen, stmt: int, indent: int) -> Gen:
+    nnames = node_ival(g.c.p, stmt)
+    kids = vec_new()
+    kid = node_child(g.c.p, stmt)
+    while kid != -1:
+        kids = vec_push(kids, kid)
+        kid = node_next(g.c.p, kid)
+    expr_node = vec_get(kids, nnames)
+    g = hint_expr(g, expr_node)
+    tty = g.rt
+    if tty == -1 or ty_tag(g.c, tty) != TY_TUPL():
+        return gerr(g, "codegen: multiple assignment from a non-tuple")
+    g = reg_type(g, tty)
+    g = fresh_tmp(g)
+    tmp = g.tmpname
+    decl = c_decl_name(g, tty, tmp)
+    g.decls = vec_push(g.decls, as_ptr(decl + ";"))
+    g = emit_expr(g, expr_node)
+    if g.err == 1:
+        return g
+    g = line(g, indent, tmp + " = " + g.text + ";")
+    i = 0
+    while i < nnames:
+        nm = node_sval(g.c.p, vec_get(kids, i))
+        et = ty_tuple_elem(g.c, tty, i)
+        g = declare(g, nm, et)
+        g = line(g, indent, c_ident(g, nm) + " = " + tmp + "._" + str(i) + ";")
+        i = i + 1
     return g
 
 # lower a dict literal into an empty dict plus one set per entry
@@ -1344,6 +2358,29 @@ def emit_dict_literal_into(g: Gen, lit: int, dty: int, into: string, indent: int
         g = line(g, indent, into + " = " + tmp + ";")
     return g
 
+# lower a set literal into an empty set plus one add per element (insertion
+# order; duplicates collapse)
+def emit_set_literal_into(g: Gen, lit: int, sty: int, into: string, indent: int) -> Gen:
+    if ty_tag(g.c, sty) != TY_SET():
+        return gerr(g, "codegen: set literal bound to a non-set")
+    val_ty = ty_elem(g.c, sty)
+    tok = type_token(g, val_ty)
+    g = fresh_tmp(g)
+    tmp = g.tmpname
+    decl = c_decl_name(g, sty, tmp)
+    g.decls = vec_push(g.decls, as_ptr(decl + ";"))
+    g = line(g, indent, tmp + " = ax_set_new_" + tok + "();")
+    ent = node_child(g.c.p, lit)
+    while ent != -1 and g.err == 0:
+        g = emit_coerced(g, ent, val_ty)
+        if g.err == 1:
+            return g
+        g = line(g, indent, "ax_set_add_" + tok + "(" + tmp + ", " + g.text + ");")
+        ent = node_next(g.c.p, ent)
+    if into != tmp:
+        g = line(g, indent, into + " = " + tmp + ";")
+    return g
+
 def emit_assign(g: Gen, stmt: int, indent: int) -> Gen:
     target = node_child(g.c.p, stmt)
     value = node_next(g.c.p, target)
@@ -1360,7 +2397,12 @@ def emit_assign(g: Gen, stmt: int, indent: int) -> Gen:
             lty = local_tag(g, name)
             if lty == -1:
                 return gerr(g, "codegen: unknown local '" + name + "'")
-        lhs = c_ident(g, name)
+        if ty_tag(g.c, lty) == TY_REF():
+            ref_in = ty_elem(g.c, lty)
+            lhs = "(*" + var_ref(g, name) + ")"
+            lty = ref_in
+        else:
+            lhs = var_ref(g, name)
     elif node_tag(g.c.p, target) == N_INDEX():
         base_e = node_child(g.c.p, target)
         idx_e = node_next(g.c.p, base_e)
@@ -1418,8 +2460,15 @@ def emit_assign(g: Gen, stmt: int, indent: int) -> Gen:
     return g
 
 def emit_return(g: Gen, stmt: int, indent: int) -> Gen:
+    if g.in_gen_frame == 1:
+        # a generator's bare `return` ends the iteration: release active
+        # `with` resources and answer "done" on the next step.
+        g = emit_with_cleanups(g, 0, indent)
+        g = line(g, indent, "ax_g->ax_h.ax_state = -1;")
+        return line(g, indent, "return 0;")
     e = node_child(g.c.p, stmt)
     if e == -1:
+        g = emit_with_cleanups(g, 0, indent)
         return line(g, indent, "return;")
     want = -1
     if g.cur_fni != -1:
@@ -1430,6 +2479,8 @@ def emit_return(g: Gen, stmt: int, indent: int) -> Gen:
         g = emit_expr(g, e)
     if g.err == 1:
         return g
+    # release every active `with` before leaving the function
+    g = emit_with_cleanups(g, 0, indent)
     return line(g, indent, "return " + g.text + ";")
 
 def emit_if(g: Gen, stmt: int, indent: int) -> Gen:
@@ -1480,6 +2531,73 @@ def emit_if(g: Gen, stmt: int, indent: int) -> Gen:
             g = g_nar_set(g, nar.name, nar.else_ty)
     return line(g, indent, "}")
 
+# last child of a match arm: the body block; preceding children are bindings
+def g_match_arm_body(g: Gen, arm: int) -> int:
+    last = -1
+    ch = node_child(g.c.p, arm)
+    while ch != -1:
+        last = ch
+        ch = node_next(g.c.p, ch)
+    return last
+
+def emit_match(g: Gen, stmt: int, indent: int) -> Gen:
+    scrut = node_child(g.c.p, stmt)
+    g = emit_expr(g, scrut)
+    if g.err == 1:
+        return g
+    scrut_text = g.text
+    st = g.rt
+    ename = ty_sname(g.c, st)
+    g = fresh_tmp(g)
+    tmp = g.tmpname
+    # the match temporary keeps its raw `ax_t{n}` spelling (like the Rust
+    # emitter's), so it bypasses the c_ident reserved-name suffix
+    g = reg_type(g, st)
+    decl = c_decl_name(g, st, tmp) + ";"
+    g.decls = vec_push(g.decls, as_ptr(decl))
+    g.loc_name = vec_push(g.loc_name, as_ptr(tmp))
+    g.loc_tag = vec_push(g.loc_tag, st)
+    g = line(g, indent, tmp + " = " + scrut_text + ";")
+    arm = node_next(g.c.p, scrut)
+    first = 1
+    while arm != -1 and g.err == 0:
+        vwhole = node_sval(g.c.p, arm)
+        d = str_dot_index(vwhole)
+        vname = vwhole
+        if d != -1:
+            vname = str_sub(vwhole, d + 1, len(vwhole))
+        vi = g_enum_variant_index(g, ename, vname)
+        body = g_match_arm_body(g, arm)
+        if first == 1:
+            g = line(g, indent, "if (" + tmp + "->ax_tag == " + str(vi) + "LL) {")
+            first = 0
+        else:
+            g = line(g, indent, "} else if (" + tmp + "->ax_tag == " + str(vi) + "LL) {")
+        bnode = node_child(g.c.p, arm)
+        k = 0
+        while bnode != body:
+            bname = node_sval(g.c.p, bnode)
+            fty = g_enum_field_ty(g, ename, vname, k)
+            g = declare(g, bname, fty)
+            g = line(g, indent + 1, c_ident(g, bname) + " = " + tmp + "->ax_u.v" + str(vi) + ".f" + str(k) + ";")
+            k = k + 1
+            bnode = node_next(g.c.p, bnode)
+        g = emit_block(g, body, indent + 1)
+        arm = node_next(g.c.p, arm)
+    if first == 0:
+        g = line(g, indent, "}")
+    return g
+
+def current_loop_mark(g: Gen) -> int:
+    if g.with_loop.len == 0:
+        return 0
+    return vec_get(g.with_loop, g.with_loop.len - 1)
+
+def current_try_mark(g: Gen) -> int:
+    if g.with_try.len == 0:
+        return 0
+    return vec_get(g.with_try, g.with_try.len - 1)
+
 def emit_while(g: Gen, stmt: int, indent: int) -> Gen:
     cond = node_child(g.c.p, stmt)
     body_b = node_next(g.c.p, cond)
@@ -1489,9 +2607,11 @@ def emit_while(g: Gen, stmt: int, indent: int) -> Gen:
     if g.rk != RK_BOOL():
         return gerr(g, "codegen: 'while' condition must be bool")
     g = line(g, indent, "while (" + g.text + ") {")
+    g.with_loop = vec_push(g.with_loop, g.with_method.len)
     g = emit_block(g, body_b, indent + 1)
     if g.err == 1:
         return g
+    g.with_loop = vec_pop(g.with_loop)
     return line(g, indent, "}")
 
 def emit_for(g: Gen, stmt: int, indent: int) -> Gen:
@@ -1535,7 +2655,7 @@ def emit_for(g: Gen, stmt: int, indent: int) -> Gen:
     te = g.tmpname
     g = fresh_tmp(g)
     ts = g.tmpname
-    vi = c_ident(g, var)
+    vi = var_ref(g, var)
     g = line(g, indent, "{")
     g = line(g, indent + 1, "long long " + tv + " = " + s_text + ";")
     g = line(g, indent + 1, "long long " + te + " = " + e_text + ";")
@@ -1544,9 +2664,11 @@ def emit_for(g: Gen, stmt: int, indent: int) -> Gen:
     body = node_child(g.c.p, stmt)
     while node_next(g.c.p, body) != -1:
         body = node_next(g.c.p, body)
+    g.with_loop = vec_push(g.with_loop, g.with_method.len)
     g = emit_block(g, body, indent + 2)
     if g.err == 1:
         return g
+    g.with_loop = vec_pop(g.with_loop)
     g = line(g, indent + 1, "}")
     return line(g, indent, "}")
 
@@ -1556,20 +2678,142 @@ def emit_for_array(g: Gen, stmt: int, indent: int) -> Gen:
     g = emit_expr(g, arr_e)
     if g.err == 1:
         return g
+    if ty_tag(g.c, g.rt) == TY_GENERATOR():
+        elem = ty_elem(g.c, g.rt)
+        g.used_gen = 1
+        g = persistent_temp(g, g.rt)
+        h = g.tmpname
+        g = persistent_temp(g, elem)
+        v = g.tmpname
+        hR = temp_ref(g, h)
+        vR = temp_ref(g, v)
+        val = g.text
+        g = declare(g, var, elem)
+        vi = var_ref(g, var)
+        g = line(g, indent, "{")
+        g = line(g, indent + 1, hR + " = " + val + ";")
+        g = line(g, indent + 1, "while (ax_gen_step(" + hR + ", &" + vR + ")) {")
+        g = line(g, indent + 2, vi + " = " + vR + ";")
+        body = node_child(g.c.p, stmt)
+        while node_next(g.c.p, body) != -1:
+            body = node_next(g.c.p, body)
+        g.with_loop = vec_push(g.with_loop, g.with_method.len)
+        g = emit_block(g, body, indent + 2)
+        if g.err == 1:
+            return g
+        g.with_loop = vec_pop(g.with_loop)
+        g = line(g, indent + 1, "}")
+        return line(g, indent, "}")
     if g.rk == RK_STRUCT() and ty_tag(g.c, g.rt) == TY_DICT():
         # `for k in d` walks the key array in insertion order
         dty = g.rt
-        g = fresh_tmp(g)
-        tmp = g.tmpname
-        decl = c_decl_name(g, dty, tmp)
-        g = line(g, indent, decl + " = " + g.text + ";")
+        if g.in_gen_frame == 1:
+            g = persistent_temp(g, dty)
+            tmp = g.tmpname
+            tmpR = temp_ref(g, tmp)
+            g = persistent_temp(g, g.c.t_int)
+            idx = g.tmpname
+            idxR = temp_ref(g, idx)
+            g = line(g, indent, tmpR + " = " + g.text + ";")
+        else:
+            g = fresh_tmp(g)
+            tmp = g.tmpname
+            tmpR = tmp
+            decl = c_decl_name(g, dty, tmp)
+            g = line(g, indent, decl + " = " + g.text + ";")
+            g = fresh_tmp(g)
+            idx = g.tmpname
+            idxR = idx
         g = declare(g, var, g.c.t_str)
-        g = fresh_tmp(g)
-        idx = g.tmpname
-        vi = c_ident(g, var)
+        vi = var_ref(g, var)
         g = line(g, indent, "{")
-        g = line(g, indent + 1, "for (long long " + idx + " = 0; " + idx + " < " + tmp + "->len; " + idx + "++) {")
-        g = line(g, indent + 2, vi + " = " + tmp + "->keys[" + idx + "];")
+        if g.in_gen_frame == 1:
+            g = line(g, indent + 1, "for (" + idxR + " = 0; " + idxR + " < " + tmpR + "->len; " + idxR + "++) {")
+        else:
+            g = line(g, indent + 1, "for (long long " + idxR + " = 0; " + idxR + " < " + tmpR + "->len; " + idxR + "++) {")
+        g = line(g, indent + 2, vi + " = " + tmpR + "->keys[" + idxR + "];")
+        body = node_child(g.c.p, stmt)
+        while node_next(g.c.p, body) != -1:
+            body = node_next(g.c.p, body)
+        g.with_loop = vec_push(g.with_loop, g.with_method.len)
+        g = emit_block(g, body, indent + 2)
+        if g.err == 1:
+            return g
+        g.with_loop = vec_pop(g.with_loop)
+        g = line(g, indent + 1, "}")
+        return line(g, indent, "}")
+    if g.rk == RK_STRUCT() and ty_tag(g.c, g.rt) == TY_SET():
+        # `for x in s` walks the item array in insertion order
+        ety = ty_elem(g.c, g.rt)
+        if g.in_gen_frame == 1:
+            g = persistent_temp(g, g.rt)
+            tmp = g.tmpname
+            tmpR = temp_ref(g, tmp)
+            g = persistent_temp(g, g.c.t_int)
+            idx = g.tmpname
+            idxR = temp_ref(g, idx)
+            g = line(g, indent, tmpR + " = " + g.text + ";")
+        else:
+            g = fresh_tmp(g)
+            tmp = g.tmpname
+            tmpR = tmp
+            decl = c_decl_name(g, g.rt, tmp)
+            g = line(g, indent, decl + " = " + g.text + ";")
+            g = fresh_tmp(g)
+            idx = g.tmpname
+            idxR = idx
+        g = declare(g, var, ety)
+        vi = var_ref(g, var)
+        g = line(g, indent, "{")
+        if g.in_gen_frame == 1:
+            g = line(g, indent + 1, "for (" + idxR + " = 0; " + idxR + " < " + tmpR + "->len; " + idxR + "++) {")
+        else:
+            g = line(g, indent + 1, "for (long long " + idxR + " = 0; " + idxR + " < " + tmpR + "->len; " + idxR + "++) {")
+        g = line(g, indent + 2, vi + " = " + tmpR + "->items[" + idxR + "];")
+        body = node_child(g.c.p, stmt)
+        while node_next(g.c.p, body) != -1:
+            body = node_next(g.c.p, body)
+        g.with_loop = vec_push(g.with_loop, g.with_method.len)
+        g = emit_block(g, body, indent + 2)
+        if g.err == 1:
+            return g
+        g.with_loop = vec_pop(g.with_loop)
+        g = line(g, indent + 1, "}")
+        return line(g, indent, "}")
+    if g.rk == RK_STR() or ty_tag(g.c, g.rt) == TY_STR():
+        g.used_str_seq = 1
+        if g.in_gen_frame == 1:
+            g = persistent_temp(g, g.c.t_str)
+            tmp = g.tmpname
+            tmpR = temp_ref(g, tmp)
+            g = persistent_temp(g, g.c.t_int)
+            lenv = g.tmpname
+            lenvR = temp_ref(g, lenv)
+            g = persistent_temp(g, g.c.t_int)
+            idx = g.tmpname
+            idxR = temp_ref(g, idx)
+            g = line(g, indent, tmpR + " = " + g.text + ";")
+        else:
+            g = fresh_tmp(g)
+            tmp = g.tmpname
+            tmpR = tmp
+            g = line(g, indent, "char* " + tmp + " = " + g.text + ";")
+            g = fresh_tmp(g)
+            lenv = g.tmpname
+            lenvR = lenv
+            g = fresh_tmp(g)
+            idx = g.tmpname
+            idxR = idx
+        g = declare(g, var, g.c.t_str)
+        vi = var_ref(g, var)
+        g = line(g, indent, "{")
+        if g.in_gen_frame == 1:
+            g = line(g, indent + 1, lenvR + " = (long long)__builtin_strlen(" + tmpR + ");")
+            g = line(g, indent + 1, "for (" + idxR + " = 0; " + idxR + " < " + lenvR + "; " + idxR + "++) {")
+        else:
+            g = line(g, indent + 1, "long long " + lenv + " = (long long)__builtin_strlen(" + tmpR + ");")
+            g = line(g, indent + 1, "for (long long " + idxR + " = 0; " + idxR + " < " + lenvR + "; " + idxR + "++) {")
+        g = line(g, indent + 2, vi + " = ax_str_at(" + tmpR + ", " + idxR + ");")
         body = node_child(g.c.p, stmt)
         while node_next(g.c.p, body) != -1:
             body = node_next(g.c.p, body)
@@ -1579,24 +2823,34 @@ def emit_for_array(g: Gen, stmt: int, indent: int) -> Gen:
         g = line(g, indent + 1, "}")
         return line(g, indent, "}")
     if g.rk != RK_STRUCT() or ty_tag(g.c, g.rt) != TY_ARRAY():
-        return gerr(g, "codegen: 'for' can only iterate over arrays or dicts")
+        return gerr(g, "codegen: 'for' can only iterate over arrays, dicts, sets or strings")
     aty = g.rt
     base_text = g.text
     ety = ty_elem(g.c, aty)
     n = ty_len(g.c, aty)
     g = declare(g, var, ety)
-    g = fresh_tmp(g)
-    idx = g.tmpname
-    vi = c_ident(g, var)
+    if g.in_gen_frame == 1:
+        g = persistent_temp(g, g.c.t_int)
+        idx = g.tmpname
+        idxR = temp_ref(g, idx)
+        idx_decl = ""
+    else:
+        g = fresh_tmp(g)
+        idx = g.tmpname
+        idxR = idx
+        idx_decl = "long long "
+    vi = var_ref(g, var)
     g = line(g, indent, "{")
-    g = line(g, indent + 1, "for (long long " + idx + " = 0; " + idx + " < " + str(n) + "LL; " + idx + "++) {")
-    g = line(g, indent + 2, vi + " = " + base_text + ".data[" + idx + "];")
+    g = line(g, indent + 1, "for (" + idx_decl + idxR + " = 0; " + idxR + " < " + str(n) + "LL; " + idxR + "++) {")
+    g = line(g, indent + 2, vi + " = " + base_text + ".data[" + idxR + "];")
     body = node_child(g.c.p, stmt)
     while node_next(g.c.p, body) != -1:
         body = node_next(g.c.p, body)
+    g.with_loop = vec_push(g.with_loop, g.with_method.len)
     g = emit_block(g, body, indent + 2)
     if g.err == 1:
         return g
+    g.with_loop = vec_pop(g.with_loop)
     g = line(g, indent + 1, "}")
     return line(g, indent, "}")
 
@@ -1611,7 +2865,13 @@ def emit_expr(g: Gen, e: int) -> Gen:
         g.rk = RK_INT()
         return g
     if t == N_FLOAT():
-        g.text = node_sval(g.c.p, e)
+        fv = node_sval(g.c.p, e)
+        if fv == "inf":
+            g.text = "(__builtin_inf())"
+        elif fv == "nan":
+            g.text = "(__builtin_nan(\"\"))"
+        else:
+            g.text = fv
         g.rk = RK_FLOAT()
         return g
     if t == N_BOOL():
@@ -1629,6 +2889,20 @@ def emit_expr(g: Gen, e: int) -> Gen:
         g.text = "0LL"
         g.rk = RK_NONE()
         g.rt = g.c.t_none
+        return g
+    if t == N_REF():
+        g = emit_ref_text(g, e)
+        return g
+    if t == N_SIZEOF():
+        c2 = resolve_ty_node(g.c, node_child(g.c.p, e))
+        if c2.err == 1:
+            g.c = c2
+            return gerr(g, c2.errmsg)
+        g.c = c2
+        g = reg_type(g, c2.r_ty)
+        g.text = "((long long)sizeof(" + c_type_name(g, c2.r_ty) + "))"
+        g.rt = g.c.t_int
+        g.rk = RK_INT()
         return g
     if t == N_VAR():
         name = node_sval(g.c.p, e)
@@ -1650,6 +2924,14 @@ def emit_expr(g: Gen, e: int) -> Gen:
             g.rk = RK_STRUCT()
             return g
         ty = local_tag(g, name)
+        if ty_tag(g.c, ty) == TY_REF():
+            ref_in = ty_elem(g.c, ty)
+            g.text = "(*" + var_ref(g, name) + ")"
+            g.rt = ref_in
+            g.rk = tag_kind(ty_tag(g.c, ref_in))
+            if g.rk == -1:
+                g.rk = RK_STRUCT()
+            return g
         if ty_tag(g.c, ty) == TY_OPT():
             h = g_nar_get(g, name)
             if h.r_ok == 1:
@@ -1658,13 +2940,13 @@ def emit_expr(g: Gen, e: int) -> Gen:
                     g.rk = RK_NONE()
                     g.rt = g.c.t_none
                     return g
-                g.text = c_ident(g, name) + ".value"
+                g.text = var_ref(g, name) + ".value"
                 g.rt = h.rt
                 g.rk = tag_kind(ty_tag(g.c, h.rt))
                 if g.rk == -1:
                     g.rk = RK_STRUCT()
                 return g
-        g.text = c_ident(g, name)
+        g.text = var_ref(g, name)
         g.rt = ty
         g.rk = tag_kind(ty_tag(g.c, ty))
         if g.rk == -1:
@@ -1680,6 +2962,26 @@ def emit_expr(g: Gen, e: int) -> Gen:
         if g.err == 1:
             return g
         inner = g.text
+        if g.rk == RK_STRUCT():
+            rt = g.rt
+            proto = ""
+            if op == OP_NEG():
+                proto = "op_neg"
+            elif op == OP_BITNOT():
+                proto = "op_invert"
+            elif op == OP_NOT():
+                proto = "op_not"
+            if proto != "":
+                fni = sig_index(g.c, ty_sname(g.c, rt) + "." + proto)
+                if fni != -1:
+                    g.text = as_string(vec_get(g.sig_cname, fni)) + "(" + inner + ")"
+                    g.rt = vec_get(g.sig_ret, fni)
+                    rtag = ty_tag(g.c, g.rt)
+                    if rtag == TY_STRUCT() or rtag == TY_ARRAY() or rtag == TY_OPT() or rtag == TY_DICT() or rtag == TY_SET() or rtag == TY_FN():
+                        g.rk = RK_STRUCT()
+                    else:
+                        g.rk = tag_kind(rtag)
+                    return g
         if op == OP_NEG():
             g.text = "-(" + inner + ")"
             return g
@@ -1698,15 +3000,288 @@ def emit_expr(g: Gen, e: int) -> Gen:
         return gerr(g, "codegen: unsupported unary operator")
     if t == N_BINARY():
         return emit_binary(g, e)
+    if t == N_IFEXP():
+        return emit_ifexp(g, e)
     if t == N_FIELDACCESS():
         return emit_field_expr(g, e)
     if t == N_ARRAYLIT():
         return emit_array_lit(g, e)
+    if t == N_TUPLIT():
+        return emit_tuplit(g, e)
+    if t == N_COMP():
+        return emit_comp(g, e)
     if t == N_INDEX():
         return emit_index_expr(g, e)
+    if t == N_SLICE():
+        return emit_slice_expr(g, e)
     if t == N_CALL():
         return emit_call(g, e)
+    if t == N_LAMBDA():
+        return emit_lambda(g, e)
+    if t == N_METHODCALL():
+        return emit_methodcall(g, e)
     return gerr(g, "codegen: unsupported expression (tag " + str(t) + ")")
+
+# ---- closure / lambda helpers (unreleased, C2) ----
+
+# checker row for a lambda AST node, or -1
+def lam_row_of(g: Gen, node: int) -> int:
+    i = 0
+    while i < g.c.lam_node.len:
+        if vec_get(g.c.lam_node, i) == node:
+            return i
+        i = i + 1
+    return -1
+
+# number of captures in a checker row
+def lam_ncap(g: Gen, row: int) -> int:
+    start = vec_get(g.c.lam_cap_start, row)
+    end = g.c.lam_cap_name.len
+    if row + 1 < g.c.lam_cap_start.len:
+        end = vec_get(g.c.lam_cap_start, row + 1)
+    return end - start
+
+def lam_lookup_site(g: Gen, node: int) -> int:
+    i = 0
+    while i < g.lam_node.len:
+        if vec_get(g.lam_node, i) == node:
+            return i
+        i = i + 1
+    return -1
+
+# Build the env struct + thunk + factory for one lambda site. The body is
+# emitted in a clean helper-local scope (params + captures), then the enclosing
+# locals are restored.
+def build_lambda(g: Gen, e: int, row: int, n: int) -> Gen:
+    K = vec_get(g.c.lam_nparam, row)
+    kids = vec_new()
+    ch = node_child(g.c.p, e)
+    while ch != -1:
+        kids = vec_push(kids, ch)
+        ch = node_next(g.c.p, ch)
+    body = vec_get(kids, K + 1)
+    pstart = vec_get(g.c.lam_param_start, row)
+    cstart = vec_get(g.c.lam_cap_start, row)
+    ncap = lam_ncap(g, row)
+    ret = vec_get(g.c.lam_ret, row)
+    raw = vec_get(g.c.lam_raw, row)
+
+    saved_loc = g.loc_name.len
+    saved_frame = g.in_gen_frame
+    # helper scope: the lifted thunk is its own C function, never a generator
+    # frame body, so compile it outside the ax_g-> frame context.
+    g.in_gen_frame = 0
+    # helper scope: lambda parameters first, then captures
+    k = 0
+    while k < K:
+        pname = node_sval(g.c.p, vec_get(kids, k))
+        pty = vec_get(g.c.lam_param, pstart + k)
+        g.loc_name = vec_push(g.loc_name, as_ptr(pname))
+        g.loc_tag = vec_push(g.loc_tag, pty)
+        k = k + 1
+    k = 0
+    while k < ncap:
+        cname = as_string(vec_get(g.c.lam_cap_name, cstart + k))
+        cty = vec_get(g.c.lam_cap_ty, cstart + k)
+        g.loc_name = vec_push(g.loc_name, as_ptr(cname))
+        g.loc_tag = vec_push(g.loc_tag, cty)
+        k = k + 1
+    g = emit_expr(g, body)
+    if g.err == 1:
+        return g
+    body_text = g.text
+    # restore the enclosing locals
+    while g.loc_name.len > saved_loc:
+        g.loc_name = vec_pop(g.loc_name)
+        g.loc_tag = vec_pop(g.loc_tag)
+    g.in_gen_frame = saved_frame
+
+    if raw == 1:
+        pdecls = ""
+        k = 0
+        while k < K:
+            pname = node_sval(g.c.p, vec_get(kids, k))
+            pty = vec_get(g.c.lam_param, pstart + k)
+            if k > 0:
+                pdecls = pdecls + ", "
+            pdecls = pdecls + c_decl_name(g, pty, c_ident(g, pname))
+            k = k + 1
+        if K == 0:
+            pdecls = "void"
+        decl = c_decl_name(g, ret, "ax_lam_" + str(n) + "(" + pdecls + ")")
+        if ty_tag(g.c, ret) == TY_VOID():
+            bstmt = "    " + body_text + ";\n    return;\n"
+        else:
+            bstmt = "    return " + body_text + ";\n"
+        g.lam_proto = vec_push(g.lam_proto, as_ptr("static " + decl + ";"))
+        g.lam_text = vec_push(g.lam_text, as_ptr("static " + decl + " {\n" + bstmt + "}\n"))
+        return g
+
+    g.used_closure = 1
+    env_name = "ax_lam_env_" + str(n)
+    env_def = ""
+    if ncap > 0:
+        env_def = "struct " + env_name + " {\n"
+        k = 0
+        while k < ncap:
+            cname = as_string(vec_get(g.c.lam_cap_name, cstart + k))
+            cty = vec_get(g.c.lam_cap_ty, cstart + k)
+            env_def = env_def + "    " + c_decl_name(g, cty, c_ident(g, cname)) + ";\n"
+            k = k + 1
+        env_def = env_def + "};\n"
+    env_v = "ax_lam_env_v_" + str(n)
+    env_p = "ax_lam_env_p_" + str(n)
+    thunk_params = "void* " + env_v
+    k = 0
+    while k < K:
+        pname = node_sval(g.c.p, vec_get(kids, k))
+        pty = vec_get(g.c.lam_param, pstart + k)
+        thunk_params = thunk_params + ", " + c_decl_name(g, pty, c_ident(g, pname))
+        k = k + 1
+    thunk_decl = c_decl_name(g, ret, "ax_lam_" + str(n) + "(" + thunk_params + ")")
+    thunk_body = ""
+    if ncap > 0:
+        thunk_body = "    struct " + env_name + "* " + env_p + " = (struct " + env_name + "*)" + env_v + ";\n"
+        k = 0
+        while k < ncap:
+            cname = as_string(vec_get(g.c.lam_cap_name, cstart + k))
+            cty = vec_get(g.c.lam_cap_ty, cstart + k)
+            thunk_body = thunk_body + "    " + c_decl_name(g, cty, c_ident(g, cname)) + " = " + env_p + "->" + c_ident(g, cname) + ";\n"
+            k = k + 1
+    if ty_tag(g.c, ret) == TY_VOID():
+        thunk_body = thunk_body + "    " + body_text + ";\n    return;\n"
+    else:
+        thunk_body = thunk_body + "    return " + body_text + ";\n"
+    thunk_def = "static " + thunk_decl + " {\n" + thunk_body + "}\n"
+
+    fparams = ""
+    k = 0
+    while k < ncap:
+        cty = vec_get(g.c.lam_cap_ty, cstart + k)
+        if k > 0:
+            fparams = fparams + ", "
+        fparams = fparams + c_decl_name(g, cty, "ax_lam_p_" + str(n) + "_" + str(k))
+        k = k + 1
+    if ncap == 0:
+        fparams = "void"
+    fdecl = "static struct ax_closure ax_make_lam_" + str(n) + "(" + fparams + ")"
+    fe = "ax_lam_e_" + str(n)
+    fc = "ax_lam_c_" + str(n)
+    fbody = ""
+    if ncap > 0:
+        fbody = "    struct " + env_name + "* " + fe + " = (struct " + env_name + "*)__builtin_malloc(sizeof(struct " + env_name + "));\n"
+        k = 0
+        while k < ncap:
+            cname = as_string(vec_get(g.c.lam_cap_name, cstart + k))
+            fbody = fbody + "    " + fe + "->" + c_ident(g, cname) + " = ax_lam_p_" + str(n) + "_" + str(k) + ";\n"
+            k = k + 1
+    fbody = fbody + "    struct ax_closure " + fc + ";\n"
+    fbody = fbody + "    " + fc + ".fn = (void (*)(void))ax_lam_" + str(n) + ";\n"
+    if ncap == 0:
+        fbody = fbody + "    " + fc + ".env = 0;\n"
+    else:
+        fbody = fbody + "    " + fc + ".env = (void*)" + fe + ";\n"
+    fbody = fbody + "    return " + fc + ";\n"
+    factory_def = fdecl + " {\n" + fbody + "}\n"
+
+    g.lam_proto = vec_push(g.lam_proto, as_ptr("static " + thunk_decl + ";"))
+    g.lam_proto = vec_push(g.lam_proto, as_ptr(fdecl + ";"))
+    g.lam_text = vec_push(g.lam_text, as_ptr(env_def))
+    g.lam_text = vec_push(g.lam_text, as_ptr(thunk_def))
+    g.lam_text = vec_push(g.lam_text, as_ptr(factory_def))
+    return g
+
+def emit_lambda(g: Gen, e: int) -> Gen:
+    row = lam_row_of(g, e)
+    if row == -1:
+        return gerr(g, "internal error: lambda has no checker info")
+    n = lam_lookup_site(g, e)
+    if n == -1:
+        n = g.lam_count
+        g.lam_count = g.lam_count + 1
+        g.lam_node = vec_push(g.lam_node, e)
+        g = build_lambda(g, e, row, n)
+        if g.err == 1:
+            return g
+    raw = vec_get(g.c.lam_raw, row)
+    ret = vec_get(g.c.lam_ret, row)
+    K = vec_get(g.c.lam_nparam, row)
+    params = vec_new()
+    pstart = vec_get(g.c.lam_param_start, row)
+    k = 0
+    while k < K:
+        params = vec_push(params, vec_get(g.c.lam_param, pstart + k))
+        k = k + 1
+    c2 = alloc_closure_ty(g.c, ret, params)
+    g.c = c2
+    g.rt = c2.r_ty
+    g.rk = RK_STRUCT()
+    if raw == 1:
+        g.text = "ax_lam_" + str(n)
+    else:
+        ncap = lam_ncap(g, row)
+        cstart = vec_get(g.c.lam_cap_start, row)
+        args = ""
+        k = 0
+        while k < ncap:
+            cname = as_string(vec_get(g.c.lam_cap_name, cstart + k))
+            if k > 0:
+                args = args + ", "
+            args = args + var_ref(g, cname)
+            k = k + 1
+        g.text = "ax_make_lam_" + str(n) + "(" + args + ")"
+    return g
+
+# One wrapper thunk per distinct closure signature, turning a raw C function
+# pointer into a closure whose env slot holds that pointer (mirrors Rust
+# ensure_raw_thunk).
+def ensure_raw_thunk(g: Gen, closure_ty: int) -> Gen:
+    key = type_token(g, closure_ty)
+    found = -1
+    i = 0
+    while i < g.raw_key.len:
+        if as_string(vec_get(g.raw_key, i)) == key:
+            found = i
+        i = i + 1
+    if found != -1:
+        g.text = "ax_raw_thunk_" + key
+        return g
+    fname = "ax_raw_thunk_" + key
+    ret = ty_fn_ret(g.c, closure_ty)
+    np = ty_fn_n(g.c, closure_ty)
+    ps = ""
+    k = 0
+    while k < np:
+        if k > 0:
+            ps = ps + ", "
+        ps = ps + c_type_name(g, ty_fn_param(g.c, closure_ty, k))
+        k = k + 1
+    if np == 0:
+        ps = "void"
+    rt = c_type_name(g, ret)
+    pdecls = "void* ax_raw_env"
+    k = 0
+    while k < np:
+        pdecls = pdecls + ", " + c_decl_name(g, ty_fn_param(g.c, closure_ty, k), "ax_raw_p_" + str(k))
+        k = k + 1
+    header = c_decl_name(g, ret, fname + "(" + pdecls + ")")
+    call_args = ""
+    k = 0
+    while k < np:
+        if k > 0:
+            call_args = call_args + ", "
+        call_args = call_args + "ax_raw_p_" + str(k)
+        k = k + 1
+    call = "(( " + rt + " (*)(" + ps + "))ax_raw_env)(" + call_args + ")"
+    if ty_tag(g.c, ret) == TY_VOID():
+        bstmt = "    " + call + ";\n    return;\n"
+    else:
+        bstmt = "    return " + call + ";\n"
+    g.raw_key = vec_push(g.raw_key, as_ptr(key))
+    g.raw_proto = vec_push(g.raw_proto, as_ptr("static " + header + ";"))
+    g.raw_text = vec_push(g.raw_text, as_ptr("static " + header + " {\n" + bstmt + "}\n"))
+    g.text = fname
+    return g
 
 def emit_cast(g: Gen, e: int) -> Gen:
     inner = node_child(g.c.p, e)
@@ -1783,6 +3358,24 @@ def emit_cast(g: Gen, e: int) -> Gen:
         return g
     return gerr(g, "codegen: invalid cast")
 
+def emit_ifexp(g: Gen, e: int) -> Gen:
+    then_node = node_child(g.c.p, e)
+    cond_node = node_next(g.c.p, then_node)
+    else_node = node_next(g.c.p, cond_node)
+    g = hint_expr(g, then_node)
+    hthen = g.rt
+    hrk = g.rk
+    g = emit_expr(g, cond_node)
+    cond = g.text
+    g = emit_expr(g, then_node)
+    then = g.text
+    g = emit_expr(g, else_node)
+    el = g.text
+    g.text = "(" + cond + " ? " + then + " : " + el + ")"
+    g.rt = hthen
+    g.rk = hrk
+    return g
+
 def emit_binary(g: Gen, e: int) -> Gen:
     op = node_ival(g.c.p, e)
     lhs = node_child(g.c.p, e)
@@ -1826,8 +3419,9 @@ def emit_binary(g: Gen, e: int) -> Gen:
     if op == OP_IN() or op == OP_NOTIN():
         g = hint_expr(g, rhs)
         hrt = g.rt
-        if hrt == -1 or ty_tag(g.c, hrt) != TY_DICT():
-            return gerr(g, "codegen: 'in' is only supported for dicts")
+        rtag = -1
+        if hrt != -1:
+            rtag = ty_tag(g.c, hrt)
         g = emit_expr(g, rhs)
         if g.err == 1:
             return g
@@ -1836,11 +3430,36 @@ def emit_binary(g: Gen, e: int) -> Gen:
         if g.err == 1:
             return g
         ntext = g.text
-        tok = type_token(g, ty_elem(g.c, hrt))
         neg = ""
         if op == OP_NOTIN():
             neg = "!"
-        g.text = neg + "(ax_dict_find_" + tok + "(" + ctext + ", " + ntext + ") >= 0)"
+        if rtag == TY_STR():
+            g.used_str_seq = 1
+            g.text = neg + "ax_str_in(" + ctext + ", " + ntext + ")"
+        elif rtag == TY_DICT():
+            tok = type_token(g, ty_elem(g.c, hrt))
+            g.text = neg + "(ax_dict_find_" + tok + "(" + ctext + ", " + ntext + ") >= 0)"
+        elif rtag == TY_SET():
+            elem = ty_elem(g.c, hrt)
+            tok = type_token(g, elem)
+            g.text = neg + "(ax_set_has_" + tok + "(" + ctext + ", " + ntext + ") != 0)"
+        elif rtag == TY_ARRAY():
+            elem = ty_elem(g.c, hrt)
+            tok = type_token(g, elem)
+            ln = ty_len(g.c, hrt)
+            ct = c_type_name(g, elem)
+            tn = typedef_name(g, hrt)
+            helper = "ax_in_" + tok + "_" + str(ln)
+            if in_idx(g, helper) == -1:
+                eq = "a.data[i] == x"
+                if tok == "s":
+                    eq = "!__builtin_strcmp(a.data[i], x)"
+                body = "static long long " + helper + "(" + tn + " a, " + ct + " x) {\n    for (long long i = 0; i < " + str(ln) + "LL; i++) { if (" + eq + ") return 1; }\n    return 0;\n}\n\n"
+                g.in_name = vec_push(g.in_name, as_ptr(helper))
+                g.in_body = vec_push(g.in_body, as_ptr(body))
+            g.text = neg + helper + "(" + ctext + ", " + ntext + ")"
+        else:
+            return gerr(g, "codegen: 'in' is only supported for dicts, sets, arrays or strings")
         g.rk = RK_BOOL()
         return g
     if op == OP_AND() or op == OP_OR():
@@ -1862,6 +3481,40 @@ def emit_binary(g: Gen, e: int) -> Gen:
         g.text = "(" + lt + mid + rt + ")"
         g.rk = RK_BOOL()
         return g
+    # operator overloading (C5): lower a struct operator to its `op_*` method
+    g = hint_expr(g, lhs)
+    hlt = g.rt
+    if hlt != -1 and ty_tag(g.c, hlt) == TY_STRUCT():
+        oname = op_overload_name_c(op)
+        if oname != "":
+            fni = sig_index(g.c, ty_sname(g.c, hlt) + "." + oname)
+            if fni != -1:
+                text = as_string(vec_get(g.sig_cname, fni)) + "("
+                g = emit_coerced(g, lhs, sig_param_ty(g.c, fni, 0))
+                if g.err == 1:
+                    return g
+                text = text + g.text
+                g = emit_coerced(g, rhs, sig_param_ty(g.c, fni, 1))
+                if g.err == 1:
+                    return g
+                text = text + ", " + g.text + ")"
+                rty = vec_get(g.sig_ret, fni)
+                g.text = text
+                g.rt = rty
+                rtag = ty_tag(g.c, rty)
+                if rtag == TY_VOID():
+                    g.rk = RK_VOID()
+                elif rtag == TY_BOOL():
+                    g.rk = RK_BOOL()
+                elif rtag == TY_STR():
+                    g.rk = RK_STR()
+                elif rtag == TY_FLOAT():
+                    g.rk = RK_FLOAT()
+                elif rtag == TY_STRUCT() or rtag == TY_ARRAY() or rtag == TY_OPT() or rtag == TY_DICT() or rtag == TY_SET() or rtag == TY_FN():
+                    g.rk = RK_STRUCT()
+                else:
+                    g.rk = RK_INT()
+                return g
     g = emit_expr(g, lhs)
     if g.err == 1:
         return g
@@ -1982,6 +3635,8 @@ def emit_index_expr(g: Gen, e: int) -> Gen:
         return g
     base = g.text
     bty = g.rt
+    if bty == -1 and g.rk == RK_STR():
+        bty = g.c.t_str
     if ty_tag(g.c, bty) == TY_DICT():
         val = ty_elem(g.c, bty)
         g = emit_expr(g, idx_e)
@@ -1991,6 +3646,27 @@ def emit_index_expr(g: Gen, e: int) -> Gen:
         g.text = "ax_dict_get_" + tok + "(" + base + ", " + g.text + ")"
         g.rt = val
         g.rk = tag_kind(ty_tag(g.c, val))
+        if g.rk == -1:
+            g.rk = RK_STRUCT()
+        return g
+    if ty_tag(g.c, bty) == TY_STR():
+        g = emit_expr(g, idx_e)
+        if g.err == 1:
+            return g
+        g.used_str_seq = 1
+        g.text = "ax_str_at(" + base + ", " + g.text + ")"
+        g.rt = g.c.t_str
+        g.rk = RK_STR()
+        return g
+    if ty_tag(g.c, bty) == TY_TUPL():
+        raw = tuple_index_raw(g.c, idx_e)
+        n = raw
+        if n < 0:
+            n = n + ty_tuple_n(g.c, bty)
+        ety = ty_tuple_elem(g.c, bty, n)
+        g.text = "(" + base + ")._" + str(n)
+        g.rt = ety
+        g.rk = tag_kind(ty_tag(g.c, ety))
         if g.rk == -1:
             g.rk = RK_STRUCT()
         return g
@@ -2013,10 +3689,67 @@ def emit_index_expr(g: Gen, e: int) -> Gen:
 # emit the base of an index/field access: lvalue form when the base is
 # itself an lvalue, rvalue form otherwise (matches codegen_c's is_lvalue pick).
 # `is_lvalue` itself comes from parser.ax (merged via `import *`).
+def emit_slice_expr(g: Gen, e: int) -> Gen:
+    base_e = node_child(g.c.p, e)
+    frm = node_next(g.c.p, base_e)
+    to = -1
+    if frm != -1:
+        to = node_next(g.c.p, frm)
+    g = hint_expr(g, base_e)
+    bty = g.rt
+    g = emit_lvalue_or_expr(g, base_e)
+    if g.err == 1:
+        return g
+    base = g.text
+    if bty == -1 and g.rk == RK_STR():
+        bty = g.c.t_str
+    if ty_tag(g.c, bty) != TY_STR():
+        return gerr(g, "codegen: only a string can be sliced")
+    g.used_str_seq = 1
+    lo = "AX_NOLO"
+    hi = "AX_NOHI"
+    if frm != -1 and node_tag(g.c.p, frm) != N_NONE():
+        g = emit_expr(g, frm)
+        if g.err == 1:
+            return g
+        lo = g.text
+    if to != -1 and node_tag(g.c.p, to) != N_NONE():
+        g = emit_expr(g, to)
+        if g.err == 1:
+            return g
+        hi = g.text
+    g.text = "ax_str_slice(" + base + ", " + lo + ", " + hi + ")"
+    g.rt = g.c.t_str
+    g.rk = RK_STR()
+    return g
+
 def emit_lvalue_or_expr(g: Gen, e: int) -> Gen:
     if is_lvalue(g.c.p, e) == 1:
         return emit_lvalue(g, e)
     return emit_expr(g, e)
+
+# address of the object `target` names (A1): a reference variable forwards its
+# own pointer; every other lvalue path gets `&` in front of its C lvalue text.
+# Takes the `ref` expression node (N_REF); its child is the operand.
+def emit_ref_text(g: Gen, refnode: int) -> Gen:
+    target = node_child(g.c.p, refnode)
+    if node_tag(g.c.p, target) == N_VAR():
+        nm = node_sval(g.c.p, target)
+        lt = local_tag(g, nm)
+        if lt != -1 and ty_tag(g.c, lt) == TY_REF():
+            g.text = c_ident(g, nm)
+            g.rt = lt
+            g.rk = RK_STRUCT()
+            return g
+    g = emit_lvalue_or_expr(g, target)
+    if g.err == 1:
+        return g
+    c2 = alloc_ty(g.c, TY_REF(), g.rt, 0, "")
+    g.c = c2
+    g.rt = c2.r_ty
+    g.text = "&" + g.text
+    g.rk = RK_STRUCT()
+    return g
 
 # the OBJECT of a field access: a narrowed nullable base reads its `.value`
 # payload (the view the checker took and emit_expr's VAR arm applies). Plain
@@ -2031,7 +3764,7 @@ def emit_field_base(g: Gen, e: int) -> Gen:
                 h = g_nar_get(g, name)
                 if h.r_ok == 1:
                     if ty_tag(g.c, h.rt) != TY_NONE():
-                        g.text = c_ident(g, name) + ".value"
+                        g.text = var_ref(g, name) + ".value"
                         g.rt = h.rt
                         g.rk = tag_kind(ty_tag(g.c, h.rt))
                         if g.rk == -1:
@@ -2046,17 +3779,31 @@ def emit_lvalue(g: Gen, e: int) -> Gen:
         name = node_sval(g.c.p, e)
         if local_idx(g, name) == -1:
             return gerr(g, "codegen: unknown local '" + name + "'")
-        g.text = c_ident(g, name)
-        g.rt = local_tag(g, name)
+        lt = local_tag(g, name)
+        if ty_tag(g.c, lt) == TY_REF():
+            g.text = "(*" + var_ref(g, name) + ")"
+            g.rt = ty_elem(g.c, lt)
+            return g
+        g.text = var_ref(g, name)
+        g.rt = lt
         return g
     if t == N_INDEX():
         base_e = node_child(g.c.p, e)
         idx_e = node_next(g.c.p, base_e)
-        g = emit_lvalue(g, base_e)
+        g = emit_lvalue_or_expr(g, base_e)
         if g.err == 1:
             return g
         base = g.text
         bty = g.rt
+        if ty_tag(g.c, bty) == TY_TUPL():
+            raw = tuple_index_raw(g.c, idx_e)
+            n = raw
+            if n < 0:
+                n = n + ty_tuple_n(g.c, bty)
+            ety = ty_tuple_elem(g.c, bty, n)
+            g.text = "(" + base + ")._" + str(n)
+            g.rt = ety
+            return g
         if ty_tag(g.c, bty) != TY_ARRAY():
             return gerr(g, "codegen: indexing a non-array value")
         ety = ty_elem(g.c, bty)
@@ -2094,9 +3841,18 @@ def emit_array_lit(g: Gen, e: int) -> Gen:
         return gerr(g, "codegen: empty array literal")
     g = hint_expr(g, e)
     aty = g.rt
-    if aty == -1:
+    if aty == -1 and g.arr_want != -1:
+        aty = g.arr_want
+        ety = g.arr_hint
+    elif aty == -1 and g.arr_hint != -1:
+        ety = g.arr_hint
+        c2 = alloc_ty(g.c, TY_ARRAY(), ety, 0, "")
+        g.c = c2
+        aty = c2.r_ty
+    elif aty == -1:
         return gerr(g, "codegen: mixed element types in array literal")
-    ety = ty_elem(g.c, aty)
+    else:
+        ety = ty_elem(g.c, aty)
     g = reg_type(g, aty)
     ct = c_type_name(g, aty)
     text = "(" + ct + "){.data = {"
@@ -2162,10 +3918,639 @@ def emit_array_rep(g: Gen, e: int, count: int) -> Gen:
     g.rt = aty
     return g
 
+# Tuple literal: a compound literal of the tuple's own typedef, members by name
+def emit_tuplit(g: Gen, e: int) -> Gen:
+    texts = vec_new()
+    tys = vec_new()
+    ch = node_child(g.c.p, e)
+    while ch != -1:
+        g = emit_expr(g, ch)
+        if g.err == 1:
+            return g
+        texts = vec_push(texts, as_ptr(g.text))
+        tys = vec_push(tys, result_ty(g))
+        ch = node_next(g.c.p, ch)
+    c2 = alloc_tuple_ty(g.c, tys)
+    g.c = c2
+    tty = c2.r_ty
+    g = reg_type(g, tty)
+    ct = c_type_name(g, tty)
+    s = "((" + ct + "){"
+    k = 0
+    while k < texts.len:
+        if k > 0:
+            s = s + ", "
+        s = s + "._" + str(k) + " = " + as_string(vec_get(texts, k))
+        k = k + 1
+    s = s + " })"
+    g.text = s
+    g.rt = tty
+    g.rk = RK_STRUCT()
+    return g
+
+def vec_contains(names: Vec, nm: string) -> int:
+    i = 0
+    while i < names.len:
+        if as_string(vec_get(names, i)) == nm:
+            return 1
+        i = i + 1
+    return 0
+
+# collect the enclosing locals referenced by a comprehension body, excluding
+# the comprehension's own loop variable (and inner comprehension vars)
+def cf_walk(g: Gen, e: int, bound: Vec, out: Vec) -> Vec:
+    t = node_tag(g.c.p, e)
+    if t == N_VAR():
+        nm = node_sval(g.c.p, e)
+        if vec_contains(bound, nm) == 0:
+            if local_idx(g, nm) != -1 and vec_contains(out, nm) == 0:
+                out = vec_push(out, as_ptr(nm))
+        return out
+    if t == N_CALL():
+        nm = node_sval(g.c.p, e)
+        if vec_contains(bound, nm) == 0:
+            if local_idx(g, nm) != -1 and vec_contains(out, nm) == 0:
+                out = vec_push(out, as_ptr(nm))
+        kid = node_child(g.c.p, e)
+        while kid != -1:
+            out = cf_walk(g, kid, bound, out)
+            kid = node_next(g.c.p, kid)
+        return out
+    if t == N_COMP():
+        nbound = vec_push(bound, as_ptr(node_sval(g.c.p, e)))
+        kid = node_child(g.c.p, e)
+        while kid != -1:
+            out = cf_walk(g, kid, nbound, out)
+            kid = node_next(g.c.p, kid)
+        return out
+    kid = node_child(g.c.p, e)
+    while kid != -1:
+        out = cf_walk(g, kid, bound, out)
+        kid = node_next(g.c.p, kid)
+    return out
+
+# list/dict comprehension: lowered to a per-site static helper that takes the
+# source by value plus each captured local; the call at the comprehension site
+# passes them in (mirrors codegen_c::build_comp)
+def emit_comp(g: Gen, e: int) -> Gen:
+    dict = node_ival(g.c.p, e)
+    var = node_sval(g.c.p, e)
+    iter_n = node_child(g.c.p, e)
+    expr_n = node_next(g.c.p, iter_n)
+    key_n = node_next(g.c.p, expr_n)
+    cond_n = node_next(g.c.p, key_n)
+    g = hint_expr(g, iter_n)
+    sty = g.rt
+    elem = g.c.t_int
+    if ty_tag(g.c, sty) == TY_ARRAY():
+        elem = ty_elem(g.c, sty)
+    elif ty_tag(g.c, sty) == TY_DICT() or ty_tag(g.c, sty) == TY_STR():
+        elem = g.c.t_str
+    snap_hint = g.loc_name.len
+    g.loc_name = vec_push(g.loc_name, as_ptr(var))
+    g.loc_tag = vec_push(g.loc_tag, elem)
+    g = hint_expr(g, expr_n)
+    vty = g.rt
+    if dict == 1:
+        g = hint_expr(g, key_n)
+    while g.loc_name.len > snap_hint:
+        g.loc_name = vec_pop(g.loc_name)
+    while g.loc_tag.len > snap_hint:
+        g.loc_tag = vec_pop(g.loc_tag)
+    g = emit_expr(g, iter_n)
+    if g.err == 1:
+        return g
+    src_text = g.text
+    if dict == 1:
+        c2 = alloc_ty(g.c, TY_DICT(), vty, 0, "")
+        g.c = c2
+        rty = c2.r_ty
+    else:
+        ln = -1
+        if ty_tag(g.c, sty) == TY_ARRAY():
+            ln = ty_len(g.c, sty)
+        c2 = alloc_ty(g.c, TY_ARRAY(), vty, ln, "")
+        g.c = c2
+        rty = c2.r_ty
+    # free locals, excluding the comprehension variable
+    bound = vec_new()
+    bound = vec_push(bound, as_ptr(var))
+    free = vec_new()
+    free = cf_walk(g, expr_n, bound, free)
+    if dict == 1:
+        free = cf_walk(g, key_n, bound, free)
+    if cond_n != -1 and node_tag(g.c.p, cond_n) != N_NONE():
+        free = cf_walk(g, cond_n, bound, free)
+    free_tys = vec_new()
+    free_arg = vec_new()
+    snap_loc = g.loc_name.len
+    snap_tag = g.loc_tag.len
+    i = 0
+    while i < free.len:
+        nm = as_string(vec_get(free, i))
+        orig = local_tag(g, nm)
+        ctype = orig
+        h = g_nar_get(g, nm)
+        arg = c_ident(g, nm)
+        if h.r_ok == 1:
+            ctype = h.rt
+            if ty_tag(g.c, orig) == TY_OPT():
+                arg = c_ident(g, nm) + ".value"
+        free_tys = vec_push(free_tys, ctype)
+        free_arg = vec_push(free_arg, as_ptr(arg))
+        g.loc_name = vec_push(g.loc_name, as_ptr(nm))
+        g.loc_tag = vec_push(g.loc_tag, ctype)
+        i = i + 1
+    g.loc_name = vec_push(g.loc_name, as_ptr(var))
+    g.loc_tag = vec_push(g.loc_tag, elem)
+    g = emit_expr(g, expr_n)
+    if g.err == 1:
+        return g
+    val_text = g.text
+    key_text = ""
+    if dict == 1:
+        g = emit_expr(g, key_n)
+        if g.err == 1:
+            return g
+        key_text = g.text
+    has_cond = 0
+    cond_text = ""
+    if cond_n != -1 and node_tag(g.c.p, cond_n) != N_NONE():
+        has_cond = 1
+        g = emit_expr(g, cond_n)
+        if g.err == 1:
+            return g
+        cond_text = g.text
+    while g.loc_name.len > snap_loc:
+        g.loc_name = vec_pop(g.loc_name)
+    while g.loc_tag.len > snap_tag:
+        g.loc_tag = vec_pop(g.loc_tag)
+    g = reg_type(g, rty)
+    # build the helper body once per site (deduped by node id)
+    site = -1
+    i = 0
+    while i < g.comp_node.len:
+        if vec_get(g.comp_node, i) == e:
+            site = i
+        i = i + 1
+    if site == -1:
+        tok = ""
+        if dict == 1:
+            tok = type_token(g, vty)
+        name = "ax_comp_" + str(g.compn)
+        g.compn = g.compn + 1
+        params = c_decl_name(g, sty, "ax_src")
+        i = 0
+        while i < free.len:
+            nm = as_string(vec_get(free, i))
+            params = params + ", " + c_decl_name(g, vec_get(free_tys, i), c_ident(g, nm))
+            i = i + 1
+        ax_r_decl = c_decl_name(g, rty, "ax_r")
+        ret_decl = c_decl_name(g, rty, name)
+        vident = c_ident(g, var)
+        vdecl = c_decl_name(g, elem, vident)
+        bound_expr = ""
+        elem_text = ""
+        if ty_tag(g.c, sty) == TY_ARRAY():
+            bound_expr = str(ty_len(g.c, sty)) + "LL"
+            elem_text = "ax_src.data[ax_i]"
+        elif ty_tag(g.c, sty) == TY_DICT():
+            bound_expr = "ax_src->len"
+            elem_text = "ax_src->keys[ax_i]"
+        else:
+            g.used_str_seq = 1
+            bound_expr = "(long long)__builtin_strlen(ax_src)"
+            elem_text = "ax_str_at(ax_src, ax_i)"
+        # unwind slot mirroring Rust build_comp: a pending error may exist when the
+        # program carries a raise, a raiser callee, a checked division, an any
+        # read or reflection; a missing-key dict read is folded into the raiser
+        # / used_err accounting on the conservative side.
+        slot = 0
+        if g.used_err == 1:
+            slot = 1
+        if g.rz_name.len > 0:
+            slot = 1
+        if g.used_div == 1:
+            slot = 1
+        if g.used_any == 1:
+            slot = 1
+        if g.used_reflect == 1:
+            slot = 1
+        cond_raise = 0
+        if has_cond == 1 and slot == 1 and expr_may_raise(g, cond_n) == 1:
+            cond_raise = 1
+        body_raise = cond_raise
+        if slot == 1:
+            if expr_may_raise(g, expr_n) == 1:
+                body_raise = 1
+            if dict == 1 and expr_may_raise(g, key_n) == 1:
+                body_raise = 1
+        helper = "static " + ret_decl + "(" + params + ") {\n    " + ax_r_decl + ";\n"
+        if dict == 1:
+            helper = helper + "    ax_r = ax_dict_new_" + tok + "();\n"
+        helper = helper + "    long long ax_i;\n    " + vdecl + ";\n"
+        helper = helper + "    for (ax_i = 0; ax_i < " + bound_expr + "; ax_i++) {\n"
+        helper = helper + "        " + vident + " = " + elem_text + ";\n"
+        if has_cond == 1:
+            helper = helper + "        int ax_ok = " + cond_text + ";\n"
+            if cond_raise == 1:
+                helper = helper + "        if (ax_err_pending) { return ax_r; }\n"
+            helper = helper + "        if (!ax_ok) { continue; }\n"
+        if dict == 1:
+            helper = helper + "        ax_dict_set_" + tok + "(ax_r, " + key_text + ", " + val_text + ");\n"
+        else:
+            helper = helper + "        ax_r.data[ax_i] = " + val_text + ";\n"
+        if body_raise == 1:
+            helper = helper + "        if (ax_err_pending) { return ax_r; }\n"
+        helper = helper + "    }\n    return ax_r;\n}\n"
+        g.comp_proto = vec_push(g.comp_proto, as_ptr("static " + ret_decl + "(" + params + ")"))
+        g.comp_node = vec_push(g.comp_node, e)
+        g.comp_name = vec_push(g.comp_name, as_ptr(name))
+        g.comp_text = vec_push(g.comp_text, as_ptr(helper))
+        site = g.comp_node.len - 1
+    hname = as_string(vec_get(g.comp_name, site))
+    call = hname + "(" + src_text
+    i = 0
+    while i < free.len:
+        call = call + ", " + as_string(vec_get(free_arg, i))
+        i = i + 1
+    call = call + ")"
+    g.text = call
+    g.rt = rty
+    g.rk = RK_STRUCT()
+    return g
+
 # ---- calls ----
+
+def rf_contains_int(g: Gen, v: Vec, x: int) -> int:
+    i = 0
+    while i < v.len:
+        if vec_get(v, i) == x:
+            return 1
+        i = i + 1
+    return 0
+
+def rf_is_fallible(name: string) -> int:
+    if name == "field_name" or name == "field_kind" or name == "field_type" or name == "field_index":
+        return 1
+    if name == "variant_name" or name == "variant_arity" or name == "variant_field_name" or name == "variant_field_kind" or name == "variant_field_type" or name == "variant_index":
+        return 1
+    if name == "elem_type" or name == "tuple_type" or name == "fn_param_type":
+        return 1
+    if starts_with(name, "get_field_") == 1:
+        return 1
+    if starts_with(name, "set_field_") == 1:
+        return 1
+    if name == "reflect_field" or name == "reflect_elem" or name == "reflect_variant_field":
+        return 1
+    if name == "reflect_variant_index" or name == "reflect_variant_name" or name == "reflect_is_none" or name == "reflect_unwrap":
+        return 1
+    if name == "reflect_int" or name == "reflect_float" or name == "reflect_bool" or name == "reflect_str" or name == "reflect_len":
+        return 1
+    if name == "reflect_set_field":
+        return 1
+    return 0
+
+def rf_arg_node(g: Gen, e: int, k: int) -> int:
+    a = node_child(g.c.p, e)
+    i = 0
+    while a != -1:
+        if i == k:
+            return a
+        i = i + 1
+        a = node_next(g.c.p, a)
+    return -1
+
+def rf_result_rk(g: Gen, name: string) -> int:
+    if name == "type_of" or name == "elem_type" or name == "fn_ret_type" or name == "field_type" or name == "tuple_type" or name == "fn_param_type" or name == "reflect_type":
+        return RK_TYPEINFO()
+    if name == "reflect" or name == "reflect_field" or name == "reflect_elem" or name == "reflect_variant_field" or name == "reflect_unwrap":
+        return RK_REFLVALUE()
+    if name == "type_name" or name == "type_kind" or name == "field_name" or name == "field_kind" or name == "variant_name" or name == "variant_field_name" or name == "variant_field_kind" or name == "reflect_kind" or name == "reflect_str" or name == "reflect_variant_name" or name == "get_field_str":
+        return RK_STR()
+    if name == "reflect_float" or name == "get_field_float":
+        return RK_FLOAT()
+    if name == "has_field" or name == "get_field_bool" or name == "reflect_bool" or name == "reflect_is_none" or name == "reflect_has_field":
+        return RK_BOOL()
+    return RK_INT()
+
+def rf_ti_helper(name: string) -> string:
+    if name == "type_name":
+        return "ax_ti_name"
+    if name == "type_kind":
+        return "ax_ti_kind"
+    if name == "type_size":
+        return "ax_ti_size"
+    if name == "field_count":
+        return "ax_ti_field_count"
+    if name == "variant_count":
+        return "ax_ti_variant_count"
+    if name == "array_len":
+        return "ax_ti_array_len"
+    if name == "tuple_len":
+        return "ax_ti_tuple_len"
+    if name == "fn_param_count":
+        return "ax_ti_fn_param_count"
+    if name == "elem_type":
+        return "ax_ti_elem_type"
+    if name == "fn_ret_type":
+        return "ax_ti_fn_ret_type"
+    if name == "field_name":
+        return "ax_ti_field_name"
+    if name == "field_kind":
+        return "ax_ti_field_kind"
+    if name == "field_type":
+        return "ax_ti_field_type"
+    if name == "variant_name":
+        return "ax_ti_variant_name"
+    if name == "variant_arity":
+        return "ax_ti_variant_arity"
+    if name == "tuple_type":
+        return "ax_ti_tuple_type"
+    if name == "fn_param_type":
+        return "ax_ti_fn_param_type"
+    if name == "field_index":
+        return "ax_ti_field_index"
+    if name == "variant_index":
+        return "ax_ti_variant_index"
+    if name == "variant_field_name":
+        return "ax_ti_variant_field_name"
+    if name == "variant_field_kind":
+        return "ax_ti_variant_field_kind"
+    if name == "variant_field_type":
+        return "ax_ti_variant_field_type"
+    return "ax_ti_name"
+
+def rf_rv_helper(name: string) -> string:
+    if name == "reflect_type":
+        return "ax_reflect_type"
+    if name == "reflect_kind":
+        return "ax_reflect_kind"
+    if name == "reflect_int":
+        return "ax_reflect_int"
+    if name == "reflect_float":
+        return "ax_reflect_float"
+    if name == "reflect_bool":
+        return "ax_reflect_bool"
+    if name == "reflect_str":
+        return "ax_reflect_str"
+    if name == "reflect_len":
+        return "ax_reflect_len"
+    if name == "reflect_variant_index":
+        return "ax_reflect_variant_index"
+    if name == "reflect_variant_name":
+        return "ax_reflect_variant_name"
+    if name == "reflect_is_none":
+        return "ax_reflect_is_none"
+    if name == "reflect_unwrap":
+        return "ax_reflect_unwrap"
+    if name == "reflect_field":
+        return "ax_reflect_field"
+    if name == "reflect_has_field":
+        return "ax_reflect_has_field"
+    if name == "reflect_elem":
+        return "ax_reflect_elem"
+    if name == "reflect_variant_field":
+        return "ax_reflect_variant_field"
+    if name == "reflect_set_field":
+        return "ax_reflect_set_field"
+    return "ax_reflect_type"
+
+def emit_reflect_call(g: Gen, e: int, name: string) -> Gen:
+    g.used_reflect = 1
+    g.used_err = 1
+    if name == "type_of":
+        a0 = rf_arg_node(g, e, 0)
+        g = hint_expr(g, node_child(g.c.p, a0))
+        ty = g.rt
+        g = reflect_register(g, ty)
+        id = g.rf_id
+        g = emit_expr(g, node_child(g.c.p, a0))
+        g.text = "((void)(" + g.text + "), &ax_ti_" + str(id) + ")"
+        g.rk = RK_TYPEINFO()
+        g.rt = g.c.t_typeinfo
+        return g
+    if name == "reflect":
+        a0 = rf_arg_node(g, e, 0)
+        g = hint_expr(g, node_child(g.c.p, a0))
+        ty = g.rt
+        g = reflect_register(g, ty)
+        id = g.rf_id
+        if rf_contains_int(g, g.rf_boxed, id) == 0:
+            g.rf_boxed = vec_push(g.rf_boxed, id)
+        g = emit_expr(g, node_child(g.c.p, a0))
+        g.text = "ax_reflect_make_" + str(id) + "(" + g.text + ")"
+        g.rk = RK_REFLVALUE()
+        g.rt = g.c.t_reflvalue
+        return g
+    if name == "has_field":
+        a0 = rf_arg_node(g, e, 0)
+        a1 = rf_arg_node(g, e, 1)
+        g = hint_expr(g, node_child(g.c.p, a0))
+        ty = g.rt
+        g = reflect_register(g, ty)
+        id = g.rf_id
+        g = emit_expr(g, node_child(g.c.p, a0))
+        d = g.text
+        g = emit_expr(g, node_child(g.c.p, a1))
+        k = g.text
+        g.text = "((void)(" + d + "), (ax_ti_field_index(&ax_ti_" + str(id) + ", " + k + ") >= 0))"
+        g.rk = RK_BOOL()
+        g.rt = g.c.t_bool
+        return g
+    if name == "get_field_int" or name == "get_field_float" or name == "get_field_bool" or name == "get_field_str":
+        a0 = rf_arg_node(g, e, 0)
+        a1 = rf_arg_node(g, e, 1)
+        g = hint_expr(g, node_child(g.c.p, a0))
+        ty = g.rt
+        g = reflect_register(g, ty)
+        id = g.rf_id
+        if rf_contains_int(g, g.rf_getters, id) == 0:
+            g.rf_getters = vec_push(g.rf_getters, id)
+        kind = "int"
+        if name == "get_field_float":
+            kind = "float"
+        elif name == "get_field_bool":
+            kind = "bool"
+        elif name == "get_field_str":
+            kind = "str"
+        g = emit_expr(g, node_child(g.c.p, a0))
+        d = g.text
+        g = emit_expr(g, node_child(g.c.p, a1))
+        k = g.text
+        g.text = "ax_reflect_get_" + kind + "_" + str(id) + "(" + d + ", " + k + ")"
+        g.rk = rf_result_rk(g, name)
+        g.rt = reflect_hint_type(g, name)
+        return g
+    if name == "set_field_int" or name == "set_field_float" or name == "set_field_bool" or name == "set_field_str":
+        a0 = rf_arg_node(g, e, 0)
+        a1 = rf_arg_node(g, e, 1)
+        a2 = rf_arg_node(g, e, 2)
+        g = hint_expr(g, node_child(g.c.p, a0))
+        ty = g.rt
+        g = reflect_register(g, ty)
+        id = g.rf_id
+        kind = "int"
+        if name == "set_field_float":
+            kind = "float"
+        elif name == "set_field_bool":
+            kind = "bool"
+        elif name == "set_field_str":
+            kind = "str"
+        g = emit_expr(g, node_child(g.c.p, a0))
+        d = g.text
+        g = emit_expr(g, node_child(g.c.p, a1))
+        k = g.text
+        g = emit_expr(g, node_child(g.c.p, a2))
+        v = g.text
+        g.text = "ax_ti_set_" + kind + "(&ax_ti_" + str(id) + ", (void*)&(" + d + "), " + k + ", " + v + ")"
+        g.rk = RK_VOID()
+        g.rt = g.c.t_void
+        return g
+    # TypeInfo descriptors: a0 already emits a `&ax_ti_id` expression
+    ti1 = 0
+    if name == "type_name" or name == "type_kind" or name == "type_size" or name == "field_count" or name == "variant_count" or name == "array_len" or name == "tuple_len" or name == "fn_param_count" or name == "elem_type" or name == "fn_ret_type":
+        ti1 = 1
+    ti2 = 0
+    if name == "field_name" or name == "field_kind" or name == "field_type" or name == "variant_name" or name == "variant_arity" or name == "tuple_type" or name == "fn_param_type" or name == "field_index" or name == "variant_index":
+        ti2 = 1
+    ti3 = 0
+    if name == "variant_field_name" or name == "variant_field_kind" or name == "variant_field_type":
+        ti3 = 1
+    if ti1 == 1 or ti2 == 1 or ti3 == 1:
+        a0 = rf_arg_node(g, e, 0)
+        g = emit_expr(g, node_child(g.c.p, a0))
+        t0 = g.text
+        args = t0
+        if ti2 == 1 or ti3 == 1:
+            a1 = rf_arg_node(g, e, 1)
+            g = emit_expr(g, node_child(g.c.p, a1))
+            args = t0 + ", " + g.text
+        if ti3 == 1:
+            a2 = rf_arg_node(g, e, 2)
+            g = emit_expr(g, node_child(g.c.p, a2))
+            args = args + ", " + g.text
+        g.text = rf_ti_helper(name) + "(" + args + ")"
+        g.rk = rf_result_rk(g, name)
+        g.rt = reflect_hint_type(g, name)
+        return g
+    # ReflectValue accessors
+    rv3 = 0
+    if name == "reflect_set_field":
+        rv3 = 1
+    a0 = rf_arg_node(g, e, 0)
+    g = emit_expr(g, node_child(g.c.p, a0))
+    t0 = g.text
+    args = t0
+    if name == "reflect_field" or name == "reflect_has_field" or name == "reflect_elem" or name == "reflect_variant_field" or rv3 == 1:
+        a1 = rf_arg_node(g, e, 1)
+        g = emit_expr(g, node_child(g.c.p, a1))
+        args = t0 + ", " + g.text
+    if rv3 == 1:
+        a2 = rf_arg_node(g, e, 2)
+        g = emit_expr(g, node_child(g.c.p, a2))
+        args = args + ", " + g.text
+    g.text = rf_rv_helper(name) + "(" + args + ")"
+    g.rk = rf_result_rk(g, name)
+    g.rt = reflect_hint_type(g, name)
+    return g
 
 def emit_call(g: Gen, e: int) -> Gen:
     name = node_sval(g.c.p, e)
+    if is_reflection_name(name) == 1:
+        return emit_reflect_call(g, e, name)
+    # ---- C3: generator builtin `next(g)` -> T | None ----
+    if name == "next":
+        arg = node_child(g.c.p, e)
+        g = emit_expr(g, node_child(g.c.p, arg))
+        if g.err == 1:
+            return g
+        if ty_tag(g.c, g.rt) == TY_GENERATOR():
+            return emit_gen_next(g, ty_elem(g.c, g.rt), g.text)
+    # ---- B1: enum variant construction (`Shape.Circle(1.5)`) ----
+    dot = str_dot_index(name)
+    if dot != -1:
+        ename = str_sub(name, 0, dot)
+        vname = str_sub(name, dot + 1, len(name))
+        if g_enum_known(g, ename) == 1:
+            cn = c_ident(g, ename)
+            fname = "ax_enum_" + cn + "_" + c_ident(g, vname)
+            args = ""
+            a = node_child(g.c.p, e)
+            k = 0
+            while a != -1 and g.err == 0:
+                g = emit_expr(g, node_child(g.c.p, a))
+                if g.err == 1:
+                    return g
+                if k > 0:
+                    args = args + ", "
+                args = args + g.text
+                k = k + 1
+                a = node_next(g.c.p, a)
+            c2 = alloc_ty(g.c, TY_STRUCT(), 0, 0, ename)
+            g.c = c2
+            g.text = fname + "(" + args + ")"
+            g.rk = RK_STRUCT()
+            g.rt = c2.r_ty
+            return g
+    # ---- B1: Any builtins ----
+    if name == "any_wrap":
+        g.used_any = 1
+        a = node_child(g.c.p, e)
+        g = hint_expr(g, node_child(g.c.p, a))
+        ht = g.rt
+        g = emit_expr(g, node_child(g.c.p, a))
+        if g.err == 1:
+            return g
+        htag = ty_tag(g.c, ht)
+        helper = "ax_any_wrap_i"
+        if htag == TY_FLOAT():
+            helper = "ax_any_wrap_f"
+        elif htag == TY_BOOL():
+            helper = "ax_any_wrap_b"
+        elif htag == TY_STR():
+            helper = "ax_any_wrap_s"
+        c2 = alloc_ty(g.c, TY_ANY(), 0, 0, "")
+        g.c = c2
+        g.text = helper + "(" + g.text + ")"
+        g.rk = RK_STRUCT()
+        g.rt = c2.r_ty
+        return g
+    if name == "any_tag":
+        g.used_any = 1
+        a = node_child(g.c.p, e)
+        g = emit_expr(g, node_child(g.c.p, a))
+        if g.err == 1:
+            return g
+        g.text = "ax_any_tag(" + g.text + ")"
+        g.rk = RK_STR()
+        g.rt = g.c.t_str
+        return g
+    if name == "any_int" or name == "any_float" or name == "any_bool" or name == "any_str":
+        g.used_any = 1
+        a = node_child(g.c.p, e)
+        g = emit_expr(g, node_child(g.c.p, a))
+        if g.err == 1:
+            return g
+        helper = "ax_any_int"
+        want = g.c.t_int
+        want_rk = RK_INT()
+        if name == "any_float":
+            helper = "ax_any_float"
+            want = g.c.t_float
+            want_rk = RK_FLOAT()
+        elif name == "any_bool":
+            helper = "ax_any_bool"
+            want = g.c.t_int
+            want_rk = RK_INT()
+        elif name == "any_str":
+            helper = "ax_any_str"
+            want = g.c.t_str
+            want_rk = RK_STR()
+        g.text = helper + "(" + g.text + ")"
+        g.rk = want_rk
+        g.rt = want
+        return g
     if name == "argc":
         g.used_argv = 1
         g.text = "ax_argc"
@@ -2224,6 +4609,85 @@ def emit_call(g: Gen, e: int) -> Gen:
             g.text = "(ax_dict_del_" + tok + "(" + dtext + ", " + ktext + ") != 0)"
         g.rk = RK_BOOL()
         return g
+    if name == "set_add" or name == "set_has" or name == "set_del":
+        a1 = node_child(g.c.p, e)
+        a2 = node_next(g.c.p, a1)
+        if a1 == -1 or a2 == -1 or node_next(g.c.p, a2) != -1:
+            return gerr(g, "codegen: " + name + " expects (set, element)")
+        g = hint_expr(g, node_child(g.c.p, a1))
+        st = g.rt
+        if st == -1 or ty_tag(g.c, st) != TY_SET():
+            return gerr(g, "codegen: " + name + " on a non-set")
+        elem = ty_elem(g.c, st)
+        tok = type_token(g, elem)
+        g = emit_expr(g, node_child(g.c.p, a1))
+        if g.err == 1:
+            return g
+        stext = g.text
+        g = emit_coerced(g, node_child(g.c.p, a2), elem)
+        if g.err == 1:
+            return g
+        etext = g.text
+        if name == "set_add":
+            g.text = "(ax_set_add_" + tok + "(" + stext + ", " + etext + ") != 0)"
+        elif name == "set_has":
+            g.text = "(ax_set_has_" + tok + "(" + stext + ", " + etext + ") != 0)"
+        else:
+            g.text = "(ax_set_del_" + tok + "(" + stext + ", " + etext + ") != 0)"
+        g.rk = RK_BOOL()
+        g.rt = g.c.t_bool
+        return g
+    if name == "set_len":
+        a1 = node_child(g.c.p, e)
+        g = hint_expr(g, node_child(g.c.p, a1))
+        st = g.rt
+        if st == -1 or ty_tag(g.c, st) != TY_SET():
+            return gerr(g, "codegen: set_len on a non-set")
+        g = emit_expr(g, node_child(g.c.p, a1))
+        if g.err == 1:
+            return g
+        g.text = g.text + "->len"
+        g.rk = RK_INT()
+        g.rt = g.c.t_int
+        return g
+    if name == "set_clear":
+        a1 = node_child(g.c.p, e)
+        g = hint_expr(g, node_child(g.c.p, a1))
+        st = g.rt
+        if st == -1 or ty_tag(g.c, st) != TY_SET():
+            return gerr(g, "codegen: set_clear on a non-set")
+        tok = type_token(g, ty_elem(g.c, st))
+        g = emit_expr(g, node_child(g.c.p, a1))
+        if g.err == 1:
+            return g
+        g.text = "ax_set_clear_" + tok + "(" + g.text + ")"
+        g.rk = RK_VOID()
+        g.rt = g.c.t_void
+        return g
+    if name == "set_union" or name == "set_intersect" or name == "set_diff":
+        a1 = node_child(g.c.p, e)
+        a2 = node_next(g.c.p, a1)
+        g = hint_expr(g, node_child(g.c.p, a1))
+        st = g.rt
+        if st == -1 or ty_tag(g.c, st) != TY_SET():
+            return gerr(g, "codegen: " + name + " on a non-set")
+        tok = type_token(g, ty_elem(g.c, st))
+        fn = "ax_set_union"
+        if name == "set_intersect":
+            fn = "ax_set_intersect"
+        elif name == "set_diff":
+            fn = "ax_set_diff"
+        g = emit_expr(g, node_child(g.c.p, a1))
+        if g.err == 1:
+            return g
+        t1 = g.text
+        g = emit_coerced(g, node_child(g.c.p, a2), st)
+        if g.err == 1:
+            return g
+        g.text = fn + "_" + tok + "(" + t1 + ", " + g.text + ")"
+        g.rk = RK_STRUCT()
+        g.rt = st
+        return g
     if name == "to_int" or name == "to_float":
         a = node_child(g.c.p, e)
         inner = node_child(g.c.p, a)
@@ -2272,6 +4736,22 @@ def emit_call(g: Gen, e: int) -> Gen:
         if ft == TY_INT() and name == "to_int":
             return emit_expr(g, inner)
         return gerr(g, "codegen: invalid " + name + "() conversion")
+    if name == "to_bits" or name == "from_bits":
+        g.used_bit_pun = 1
+        a = node_child(g.c.p, e)
+        inner = node_child(g.c.p, a)
+        g = emit_expr(g, inner)
+        if g.err == 1:
+            return g
+        if name == "to_bits":
+            g.text = "ax_f2bits(" + g.text + ")"
+            g.rk = RK_INT()
+            g.rt = g.c.t_int
+        else:
+            g.text = "ax_bits2f(" + g.text + ")"
+            g.rk = RK_FLOAT()
+            g.rt = g.c.t_float
+        return g
     if name == "print":
         return emit_print(g, e)
     if name == "len":
@@ -2296,6 +4776,8 @@ def emit_call(g: Gen, e: int) -> Gen:
         return emit_as_string(g, e)
     if name == "as_ptr":
         return emit_as_ptr(g, e)
+    if name == "addr_of":
+        return emit_addr_of(g, e)
     # generic calls already have their instance routed by the checker
     fni = -1
     i = 0
@@ -2343,6 +4825,34 @@ def emit_call(g: Gen, e: int) -> Gen:
             if g.rk == -1:
                 g.rk = RK_STRUCT()
             return g
+        # indirect call through a closure value: {code, env}
+        if local_idx(g, name) != -1 and ty_tag(g.c, local_tag(g, name)) == TY_CLOSURE():
+            fty = local_tag(g, name)
+            rt = c_type_name(g, ty_fn_ret(g.c, fty))
+            cast_args = "void*"
+            k = 0
+            while k < ty_fn_n(g.c, fty):
+                cast_args = cast_args + ", " + c_type_name(g, ty_fn_param(g.c, fty, k))
+                k = k + 1
+            g = reg_type(g, fty)
+            ident = var_ref(g, name)
+            out = "(( " + rt + " (*)(" + cast_args + "))" + ident + ".fn)(" + ident + ".env"
+            a = node_child(g.c.p, e)
+            k = 0
+            while a != -1 and g.err == 0:
+                g = emit_coerced(g, node_child(g.c.p, a), ty_fn_param(g.c, fty, k))
+                if g.err == 1:
+                    return g
+                out = out + ", " + g.text
+                k = k + 1
+                a = node_next(g.c.p, a)
+            out = out + ")"
+            g.text = out
+            g.rt = ty_fn_ret(g.c, fty)
+            g.rk = tag_kind(ty_tag(g.c, g.rt))
+            if g.rk == -1:
+                g.rk = RK_STRUCT()
+            return g
         return gerr(g, "codegen: call to undefined function '" + name + "'")
     return emit_fn_call(g, e, fni)
 
@@ -2357,7 +4867,11 @@ def emit_fn_call(g: Gen, e: int, fni: int) -> Gen:
             text = text + ", "
         first = 0
         if k < np:
-            g = emit_coerced(g, node_child(g.c.p, a), sig_param_ty(g.c, fni, k))
+            pty = sig_param_ty(g.c, fni, k)
+            if ty_tag(g.c, pty) == TY_REF():
+                g = emit_ref_text(g, node_child(g.c.p, a))
+            else:
+                g = emit_coerced(g, node_child(g.c.p, a), pty)
         else:
             g = emit_expr(g, node_child(g.c.p, a))
         if g.err == 1:
@@ -2380,13 +4894,127 @@ def emit_fn_call(g: Gen, e: int, fni: int) -> Gen:
         g.rk = RK_FLOAT()
     elif rtag == TY_NONE():
         g.rk = RK_NONE()
-    elif rtag == TY_STRUCT() or rtag == TY_ARRAY() or rtag == TY_OPT() or rtag == TY_DICT() or rtag == TY_FN():
+    elif rtag == TY_STRUCT() or rtag == TY_ARRAY() or rtag == TY_OPT() or rtag == TY_DICT() or rtag == TY_FN() or rtag == TY_CLOSURE() or rtag == TY_GENERATOR() or rtag == TY_SET():
         g.rk = RK_STRUCT()
     else:
         g.rk = RK_INT()
     return g
 
-# struct construction through call syntax: Name(field = value, ...)
+# ---- method calls: concrete receiver -> static C function; trait receiver ->
+# dispatch helper through the vtable ----
+
+def ret_rk(g: Gen, rty: int) -> int:
+    rtag = ty_tag(g.c, rty)
+    if rtag == TY_VOID():
+        return RK_VOID()
+    if rtag == TY_BOOL():
+        return RK_BOOL()
+    if rtag == TY_STR():
+        return RK_STR()
+    if rtag == TY_FLOAT():
+        return RK_FLOAT()
+    if rtag == TY_NONE():
+        return RK_NONE()
+    if rtag == TY_STRUCT() or rtag == TY_ARRAY() or rtag == TY_OPT() or rtag == TY_DICT() or rtag == TY_FN() or rtag == TY_TRAIT() or rtag == TY_CLOSURE() or rtag == TY_GENERATOR() or rtag == TY_SET():
+        return RK_STRUCT()
+    return RK_INT()
+
+def emit_methodcall(g: Gen, e: int) -> Gen:
+    mname = node_sval(g.c.p, e)
+    recv = node_child(g.c.p, e)
+    g = hint_expr(g, recv)
+    rty = g.rt
+    g = emit_expr(g, recv)
+    if g.err == 1:
+        return g
+    recv_text = g.text
+    args = vec_new()
+    a = node_next(g.c.p, recv)
+    while a != -1:
+        args = vec_push(args, node_child(g.c.p, a))
+        a = node_next(g.c.p, a)
+    rt = ty_tag(g.c, rty)
+    if rt == TY_STRUCT():
+        sname = ty_sname(g.c, rty)
+        fni = sig_index(g.c, sname + "." + mname)
+        if fni == -1:
+            return gerr(g, "codegen: method '" + mname + "' not found on struct '" + sname + "'")
+        cname = as_string(vec_get(g.sig_cname, fni))
+        text = cname + "(" + recv_text
+        k = 0
+        while k < args.len:
+            text = text + ", "
+            g = emit_coerced(g, vec_get(args, k), sig_param_ty(g.c, fni, k + 1))
+            if g.err == 1:
+                return g
+            text = text + g.text
+            k = k + 1
+        text = text + ")"
+        g.text = text
+        g.rt = vec_get(g.sig_ret, fni)
+        g.rk = ret_rk(g, g.rt)
+        return g
+    if rt == TY_TRAIT():
+        tname = ty_sname(g.c, rty)
+        ti = trait_index(g.c, tname)
+        row = trait_method_row(g.c, ti, mname)
+        if row == -1:
+            return gerr(g, "codegen: trait '" + tname + "' has no method '" + mname + "'")
+        helper = "ax_call_" + c_ident(g, tname) + "_" + c_ident(g, mname)
+        text = helper + "(" + recv_text
+        k = 0
+        while k < args.len:
+            text = text + ", "
+            g = emit_coerced(g, vec_get(args, k), trait_method_param(g.c, row, k))
+            if g.err == 1:
+                return g
+            text = text + g.text
+            k = k + 1
+        text = text + ")"
+        g.text = text
+        g.rt = trait_method_ret(g.c, row)
+        g.rk = ret_rk(g, g.rt)
+        return g
+    return gerr(g, "codegen: cannot call method '" + mname + "' on a value of type " + ty_display(g.c, rty))
+
+# codegen-side protocol method name for an overloadable binary operator
+def op_overload_name_c(op: int) -> string:
+    if op == OP_ADD():
+        return "op_add"
+    if op == OP_SUB():
+        return "op_sub"
+    if op == OP_MUL():
+        return "op_mul"
+    if op == OP_DIV():
+        return "op_div"
+    if op == OP_MOD():
+        return "op_mod"
+    if op == OP_EQ():
+        return "op_eq"
+    if op == OP_NE():
+        return "op_ne"
+    if op == OP_LT():
+        return "op_lt"
+    if op == OP_LE():
+        return "op_le"
+    if op == OP_GT():
+        return "op_gt"
+    if op == OP_GE():
+        return "op_ge"
+    if op == OP_SHL():
+        return "op_shl"
+    if op == OP_SHR():
+        return "op_shr"
+    if op == OP_BITAND():
+        return "op_and"
+    if op == OP_BITOR():
+        return "op_or"
+    if op == OP_BITXOR():
+        return "op_xor"
+    return ""
+
+# method call `recv.name(args)`: the dotted signature `Type.name` already has
+# its C symbol from declare_sig; the receiver is the first C argument.
 def emit_struct_lit(g: Gen, e: int, name: string) -> Gen:
     c2 = alloc_ty(g.c, TY_STRUCT(), 0, 0, name)
     g.c = c2
@@ -2404,7 +5032,11 @@ def emit_struct_lit(g: Gen, e: int, name: string) -> Gen:
             text = text + ", "
         first = 0
         text = text + "." + c_ident(g, fname) + " = "
-        g = emit_expr(g, node_child(g.c.p, a))
+        want = field_ty_idx(g.c, name, fname)
+        if want != -1:
+            g = emit_coerced(g, node_child(g.c.p, a), want)
+        else:
+            g = emit_expr(g, node_child(g.c.p, a))
         if g.err == 1:
             return g
         text = text + g.text
@@ -2417,23 +5049,50 @@ def emit_struct_lit(g: Gen, e: int, name: string) -> Gen:
 
 def emit_print(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
-    if a == -1 or node_next(g.c.p, a) != -1:
-        return gerr(g, "codegen: print expects exactly 1 argument")
-    g = emit_expr(g, node_child(g.c.p, a))
-    if g.err == 1:
+    if a == -1:
+        g.text = "__builtin_printf(\"\\n\")"
+        g.rk = RK_VOID()
         return g
-    if g.rk == RK_INT():
-        g.text = "__builtin_printf(\"%lld\\n\", " + g.text + ")"
-    elif g.rk == RK_FLOAT():
-        g.text = "__builtin_printf(\"%f\\n\", " + g.text + ")"
-    elif g.rk == RK_BOOL():
-        g.text = "__builtin_printf(\"%s\\n\", (" + g.text + ") ? \"true\" : \"false\")"
-    elif g.rk == RK_STR():
-        g.text = "__builtin_printf(\"%s\\n\", " + g.text + ")"
-    else:
-        return gerr(g, "codegen: print supports int/float/bool/string")
+    # gather the conversion types before writing anything (a bailing emission
+    # must not leave half a printf behind); mirrors the Rust emitter
+    kinds = vec_new()
+    fmt = ""
+    x = a
+    ai = 0
+    while x != -1 and g.err == 0:
+        if ai > 0:
+            fmt = fmt + " "
+        g = hint_expr(g, node_child(g.c.p, x))
+        ht = g.rt
+        k = ty_tag(g.c, ht)
+        conv = "%lld"
+        if k == TY_FLOAT():
+            conv = "%f"
+        elif k == TY_BOOL() or k == TY_STR():
+            conv = "%s"
+        fmt = fmt + conv
+        kinds = vec_push(kinds, ht)
+        x = node_next(g.c.p, x)
+        ai = ai + 1
+    fmt = fmt + "\n"
+    args = ""
+    x = a
+    ai = 0
+    while x != -1 and g.err == 0:
+        g = emit_expr(g, node_child(g.c.p, x))
+        if g.err == 1:
+            return g
+        ht = vec_get(kinds, ai)
+        if ty_tag(g.c, ht) == TY_BOOL():
+            args = args + ", (" + g.text + ") ? \"true\" : \"false\""
+        else:
+            args = args + ", " + g.text
+        ai = ai + 1
+        x = node_next(g.c.p, x)
+    g.text = "__builtin_printf(" + c_string_lit(fmt) + args + ")"
     g.rk = RK_VOID()
     return g
+
 
 def emit_len(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
@@ -2454,7 +5113,11 @@ def emit_len(g: Gen, e: int) -> Gen:
         g.text = "(" + g.text + ")->len"
         g.rk = RK_INT()
         return g
-    return gerr(g, "codegen: len supports strings, arrays and dicts")
+    if g.rk == RK_STRUCT() and ty_tag(g.c, g.rt) == TY_SET():
+        g.text = "(" + g.text + ")->len"
+        g.rk = RK_INT()
+        return g
+    return gerr(g, "codegen: len supports strings, arrays, dicts and sets")
 
 def emit_str(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
@@ -2673,6 +5336,19 @@ def emit_as_ptr(g: Gen, e: int) -> Gen:
     g.rk = RK_INT()
     return g
 
+def emit_addr_of(g: Gen, e: int) -> Gen:
+    a = node_child(g.c.p, e)
+    if a == -1 or node_next(g.c.p, a) != -1:
+        return gerr(g, "codegen: addr_of expects exactly 1 argument")
+    target = node_child(g.c.p, a)
+    g = emit_lvalue_or_expr(g, target)
+    if g.err == 1:
+        return g
+    g.text = "((long long)(&" + g.text + "))"
+    g.rt = g.c.t_int
+    g.rk = RK_INT()
+    return g
+
 # ---- output helpers ----
 
 def line(g: Gen, indent: int, text: string) -> Gen:
@@ -2779,12 +5455,23 @@ def scan_raise_expr(c: CState, e: int) -> RaiseScan:
         return r
     t = node_tag(c.p, e)
     if t == N_CALL():
-        r.calls = vec_push(r.calls, as_ptr(node_sval(c.p, e)))
+        cname = node_sval(c.p, e)
+        r.calls = vec_push(r.calls, as_ptr(cname))
+        if rf_is_fallible(cname) == 1:
+            r.direct = 1
+            r.has = 1
         a = node_child(c.p, e)
         while a != -1:
             r = rs_merge(r, scan_raise_expr(c, node_child(c.p, a)))
             a = node_next(c.p, a)
         return r
+    if t == N_IFEXP():
+        then_node = node_child(c.p, e)
+        cond_node = node_next(c.p, then_node)
+        else_node = node_next(c.p, cond_node)
+        r = rs_merge(r, scan_raise_expr(c, cond_node))
+        r = rs_merge(r, scan_raise_expr(c, then_node))
+        return rs_merge(r, scan_raise_expr(c, else_node))
     if t == N_BINARY():
         op = node_ival(c.p, e)
         if op == OP_DIV() or op == OP_MOD():
@@ -2874,6 +5561,10 @@ def emit_fn(g: Gen, fni: int, node: int) -> Gen:
     g.nar_name = vec_new()
     g.nar_ty = vec_new()
     g.catch_labels = vec_new()
+    g.with_method = vec_new()
+    g.with_slot = vec_new()
+    g.with_loop = vec_new()
+    g.with_try = vec_new()
     g.tmpn = 0
     fn_name = as_string(vec_get(g.c.fn_name, fni))
     c_name = as_string(vec_get(g.sig_cname, fni))
@@ -2906,6 +5597,8 @@ def emit_fn(g: Gen, fni: int, node: int) -> Gen:
         kid = node_next(g.c.p, kid)
     if body == -1:
         return gerr(g, "codegen: malformed function body")
+    if ty_tag(g.c, ret_ty) == TY_GENERATOR() and block_has_yield(g.c, body) == 1:
+        return emit_gen_fn(g, fni, node, pnames, np, body, exit_label)
     # header + params
     params = ""
     if np == 0:
@@ -2939,6 +5632,161 @@ def emit_fn(g: Gen, fni: int, node: int) -> Gen:
             text = text + "    return " + zero_value(g, ret_ty) + ";\n"
     text = text + "}\n"
     g.bodies = vec_push(g.bodies, as_ptr(text))
+    return g
+
+# Lower a GENERATOR function (unreleased, C3) to three C pieces:
+#   * frame struct `ax_gen_frame_<c>`: the uniform ax_gen header, then one field
+#     per parameter and local so every value survives the suspending return;
+#   * step function `static int ax_gen_step_<c>(ax_gen*, void* out)`: a switch
+#     on the saved state jumps to the label after the yield that suspended it;
+#     each yield copies its value through out, saves the next resume point and
+#     returns 1; falling off the body (or a bare return) answers 0 (done);
+#   * entry factory `ax_gen* <c>(params)`: allocate + zero the frame, seed the
+#     parameters, return the handle. The body does NOT run here: iteration is
+#     lazy, nothing executes until the first step.
+def emit_gen_fn(g: Gen, fni: int, node: int, pnames: Vec, np: int, body: int, exit_label: string) -> Gen:
+    fn_name = as_string(vec_get(g.c.fn_name, fni))
+    c_name = as_string(vec_get(g.sig_cname, fni))
+    ret_ty = vec_get(g.sig_ret, fni)
+    elem = ty_elem(g.c, ret_ty)
+    g.cur_gen_elem = elem
+    g.used_gen = 1
+    g.in_gen_frame = 1
+    g.gen_fields = vec_new()
+    g.gen_resumes = 0
+    g.decls = vec_new()
+    g.loc_name = vec_new()
+    g.loc_tag = vec_new()
+    g.nar_name = vec_new()
+    g.nar_ty = vec_new()
+    g.catch_labels = vec_new()
+    g.with_method = vec_new()
+    g.with_slot = vec_new()
+    g.with_loop = vec_new()
+    g.with_try = vec_new()
+    g.tmpn = 0
+    j = 0
+    while j < np:
+        pname = as_string(vec_get(pnames, j))
+        pty = sig_param_ty(g.c, fni, j)
+        g = declare(g, pname, pty)
+        j = j + 1
+    g = emit_block(g, body, 1)
+    g.in_gen_frame = 0
+    if g.err == 1:
+        return g
+    decls = g.decls
+    out_body = g.out
+    fields = g.gen_fields
+    resumes = g.gen_resumes
+    frame = "ax_gen_frame_" + c_name
+    step = "ax_gen_step_" + c_name
+    fdef = "/* generator frame for '" + fn_name + "' (unreleased, C3) */\nstruct " + frame + " {\n    ax_gen ax_h;\n"
+    i = 0
+    while i < fields.len:
+        fdef = fdef + "    " + as_string(vec_get(fields, i)) + "\n"
+        i = i + 1
+    fdef = fdef + "};\n"
+    g.gen_defs = vec_push(g.gen_defs, as_ptr(fdef))
+    st = "static int " + step + "(ax_gen* ax_self, void* ax_out) {\n    struct " + frame + "* ax_g = (struct " + frame + "*)ax_self;\n"
+    i = 0
+    while i < decls.len:
+        st = st + "    " + as_string(vec_get(decls, i)) + "\n"
+        i = i + 1
+    if resumes > 0:
+        st = st + "    switch (ax_g->ax_h.ax_state) {\n    case 0: break;\n"
+        k = 1
+        while k <= resumes:
+            st = st + "    " + "case " + str(k) + ": goto ax_resume_" + str(k) + ";\n"
+            k = k + 1
+        st = st + "    default: return 0;\n    }\n"
+    st = st + out_body
+    st = st + "    ax_g->ax_h.ax_state = -1;\n    return 0;\n"
+    if exit_label != "":
+        st = st + "    " + exit_label + ":;\n    ax_g->ax_h.ax_state = -1;\n    return 0;\n"
+    st = st + "}\n"
+    g.bodies = vec_push(g.bodies, as_ptr(st))
+    params = ""
+    if np == 0:
+        params = "void"
+    else:
+        j = 0
+        while j < np:
+            pty = sig_param_ty(g.c, fni, j)
+            pname = as_string(vec_get(pnames, j))
+            if j > 0:
+                params = params + ", "
+            params = params + c_decl_name(g, pty, c_ident(g, pname))
+            j = j + 1
+    header = c_decl_name(g, ret_ty, c_name + "(" + params + ")")
+    g.protos = vec_push(g.protos, as_ptr(header))
+    fac = header + " {\n"
+    fac = fac + "    struct " + frame + "* ax_g = (struct " + frame + "*)__builtin_malloc(sizeof(struct " + frame + "));\n"
+    fac = fac + "    __builtin_memset(ax_g, 0, sizeof(struct " + frame + "));\n"
+    fac = fac + "    ax_g->ax_h.ax_step = " + step + ";\n"
+    fac = fac + "    ax_g->ax_h.ax_state = 0;\n"
+    j = 0
+    while j < np:
+        pname = as_string(vec_get(pnames, j))
+        fac = fac + "    ax_g->" + c_ident(g, pname) + " = " + c_ident(g, pname) + ";\n"
+        j = j + 1
+    fac = fac + "    return (ax_gen*)ax_g;\n}\n"
+    g.bodies = vec_push(g.bodies, as_ptr(fac))
+    return g
+
+# `yield <expr>`: coerce to the element type, copy through ax_out, save the
+# next resume point and return 1. On the next step the switch at the top of the
+# step function jumps straight to the label after this yield.
+def emit_yield(g: Gen, stmt: int, indent: int) -> Gen:
+    if g.in_gen_frame == 0:
+        return gerr(g, "internal error: yield outside a generator at codegen")
+    ret_ty = vec_get(g.sig_ret, g.cur_fni)
+    elem = ty_elem(g.c, ret_ty)
+    ve = node_child(g.c.p, stmt)
+    g = emit_coerced(g, ve, elem)
+    if g.err == 1:
+        return g
+    g = fresh_tmp(g)
+    t = g.tmpname
+    decl = c_decl_name(g, elem, t) + ";"
+    g.decls = vec_push(g.decls, as_ptr(decl))
+    g = line(g, indent, t + " = " + g.text + ";")
+    # if the yielded expression itself raised, propagate from the caller's
+    # frame: jump to the handler / unwind exit without yielding a value.
+    target = current_raise_target(g)
+    if target != "":
+        g = emit_with_cleanups(g, current_try_mark(g), indent)
+        g = line(g, indent, "if (ax_err_pending) { goto " + target + "; }")
+    g = line(g, indent, "__builtin_memcpy(ax_out, &" + t + ", sizeof(" + t + "));")
+    k = g.gen_resumes + 1
+    g.gen_resumes = k
+    g = line(g, indent, "ax_g->ax_h.ax_state = " + str(k) + ";")
+    g = line(g, indent, "return 1;")
+    return line(g, indent, "ax_resume_" + str(k) + ":;")
+
+# `next(g)` over a generator: a per-element helper ax_gen_next_<tok> returns an
+# opt value; the generated expression is `ax_gen_next_<tok>(<arg>)`.
+def emit_gen_next(g: Gen, elem: int, arg_text: string) -> Gen:
+    g.used_gen = 1
+    g.c = alloc_ty(g.c, TY_OPT(), elem, 0, "")
+    opt_ty = g.c.r_ty
+    tok = type_token(g, elem)
+    found = 0
+    i = 0
+    while i < g.gen_next_key.len:
+        if as_string(vec_get(g.gen_next_key, i)) == tok:
+            found = 1
+        i = i + 1
+    if found == 0:
+        g.gen_next_key = vec_push(g.gen_next_key, as_ptr(tok))
+        opt_c = c_type_name(g, opt_ty)
+        decl_v = c_decl_name(g, elem, "ax_v")
+        text = "static " + opt_c + " ax_gen_next_" + tok + "(ax_gen* ax_g) {\n    " + opt_c + " ax_r;\n    " + decl_v + ";\n    __builtin_memset(&ax_r, 0, sizeof(ax_r));\n    __builtin_memset(&ax_v, 0, sizeof(ax_v));\n    if (ax_gen_step(ax_g, &ax_v)) { ax_r.has = 1; ax_r.value = ax_v; }\n    return ax_r;\n}\n"
+        g.gen_next_text = vec_push(g.gen_next_text, as_ptr(text))
+    g = reg_type(g, opt_ty)
+    g.text = "ax_gen_next_" + tok + "(" + arg_text + ")"
+    g.rt = opt_ty
+    g.rk = RK_STRUCT()
     return g
 
 # ---- struct / typedef definitions ----
@@ -3010,6 +5858,15 @@ def ensure_ty(g: Gen, ty: int) -> Gen:
         return ensure_root(g, "o:ax_opt_" + type_token(g, ty_elem(g.c, ty)))
     if t == TY_DICT():
         return ensure_root(g, "d:ax_dict_" + type_token(g, ty_elem(g.c, ty)))
+    if t == TY_TUPL():
+        g = ensure_root(g, "x:ax_tuple_" + type_token(g, ty))
+        k = 0
+        while k < ty_tuple_n(g.c, ty):
+            g = ensure_ty(g, ty_tuple_elem(g.c, ty, k))
+            k = k + 1
+        return g
+    if t == TY_SET():
+        return ensure_root(g, "e:ax_set_" + type_token(g, ty_elem(g.c, ty)))
     if t == TY_FN():
         g = ensure_ty(g, ty_fn_ret(g.c, ty))
         k = 0
@@ -3021,6 +5878,65 @@ def ensure_ty(g: Gen, ty: int) -> Gen:
 
 # emit one type definition and its dependencies (mirrors visit_type_node);
 # the done set is keyed by the same "d:/o:/s:/t:" ids the Rust emitter uses
+# emit the tagged-union definition + per-variant factories for one enum,
+# mirroring Rust codegen_c::Gen::enum_defs_text. Called for every enum after
+# the struct/typedef DFS, independent of type visitation.
+def emit_one_enum(g: Gen, ename: string) -> Gen:
+    vs = g_enum_variants(g, ename)
+    cn = c_ident(g, ename)
+    txt = "struct ax_enum_" + cn + " {\n    long long ax_tag;\n    union {\n"
+    vi = 0
+    while vi < vs.len:
+        v = as_string(vec_get(vs, vi))
+        nf = g_enum_field_count(g, ename, v)
+        if nf == 0:
+            txt = txt + "        char v" + str(vi) + ";\n"
+        else:
+            txt = txt + "        struct {\n"
+            k = 0
+            while k < nf:
+                ft = g_enum_field_ty(g, ename, v, k)
+                txt = txt + "            " + c_type_name(g, ft) + " f" + str(k) + ";\n"
+                k = k + 1
+            txt = txt + "        } v" + str(vi) + ";\n"
+        vi = vi + 1
+    txt = txt + "    } ax_u;\n};\n"
+    vi = 0
+    while vi < vs.len:
+        v = as_string(vec_get(vs, vi))
+        nf = g_enum_field_count(g, ename, v)
+        ps = ""
+        k = 0
+        while k < nf:
+            if k > 0:
+                ps = ps + ", "
+            ft = g_enum_field_ty(g, ename, v, k)
+            ps = ps + c_type_name(g, ft) + " ax_" + str(k)
+            k = k + 1
+        if nf == 0:
+            ps = "void"
+        fname = "ax_enum_" + cn + "_" + c_ident(g, v)
+        txt = txt + "static struct ax_enum_" + cn + "* " + fname + "(" + ps + ") {\n"
+        txt = txt + "    struct ax_enum_" + cn + "* e = (struct ax_enum_" + cn + "*)__builtin_malloc(sizeof(struct ax_enum_" + cn + "));\n"
+        txt = txt + "    __builtin_memset(e, 0, sizeof(struct ax_enum_" + cn + "));\n"
+        txt = txt + "    e->ax_tag = " + str(vi) + "LL;\n"
+        k = 0
+        while k < nf:
+            txt = txt + "    e->ax_u.v" + str(vi) + ".f" + str(k) + " = ax_" + str(k) + ";\n"
+            k = k + 1
+        txt = txt + "    return e;\n}\n"
+        vi = vi + 1
+    g.enum_text = g.enum_text + txt + "\n"
+    return g
+
+def emit_all_enums(g: Gen) -> Gen:
+    enames = g_enum_names(g)
+    i = 0
+    while i < enames.len:
+        g = emit_one_enum(g, as_string(vec_get(enames, i)))
+        i = i + 1
+    return g
+
 def ensure_root(g: Gen, id: string) -> Gen:
     if td_done_has(g, id) == 1:
         return g
@@ -3050,6 +5966,34 @@ def ensure_root(g: Gen, id: string) -> Gen:
         g.types_text = g.types_text + "                 static " + vt + " ax_dict_get_" + tok + "(struct " + name + "* d, char* k) {\n    long long i = ax_dict_find_" + tok + "(d, k);\n    if (i < 0) {\n        ax_err_msg = \"dict key not found\";\n        ax_err_pending = 1;\n        " + missing + "\n    }\n    return d->vals[i];\n}\n"
         g.types_text = g.types_text + "                 static char* ax_dict_del_" + tok + "(struct " + name + "* d, char* k) {\n    long long i = ax_dict_find_" + tok + "(d, k);\n    if (i < 0) return 0;\n    d->len = d->len - 1;\n    for (long long j = i; j < d->len; j++) { d->keys[j] = d->keys[j + 1]; d->vals[j] = d->vals[j + 1]; }\n    if (d->icap) ax_dict_reindex_" + tok + "(d, d->len);\n    return k;\n}\n\n"
         return g
+    if starts_with(id, "e:") == 1:
+        name = str_sub(id, 2, len(id))
+        idx = set_idx(g, name)
+        if idx == -1:
+            return gerr(g, "codegen: unregistered set type '" + name + "'")
+        inner = vec_get(g.set_inner, idx)
+        g.td_done = vec_push(g.td_done, as_ptr(id))
+        g = ensure_ty(g, inner)
+        if g.err == 1:
+            return g
+        vt = c_type_name(g, inner)
+        tok = type_token(g, inner)
+        sname = name
+        hb = set_hash_body(ty_tag(g.c, inner))
+        eq = set_eq_expr(ty_tag(g.c, inner))
+        g.types_text = g.types_text + "struct " + sname + " {\n    " + vt + "* items;\n    long long len;\n    long long cap;\n    long long* idx;\n    long long icap;\n};\n"
+        g.types_text = g.types_text + "static struct " + sname + "* ax_set_new_" + tok + "(void) {\n    struct " + sname + "* s = (struct " + sname + "*)__builtin_malloc(sizeof(struct " + sname + "));\n    s->items = 0; s->len = 0; s->cap = 0; s->idx = 0; s->icap = 0;\n    return s;\n}\n"
+        g.types_text = g.types_text + "static unsigned long long ax_set_hash_" + tok + "(" + vt + " x) {\n" + hb + "}\n"
+        g.types_text = g.types_text + "static void ax_set_reindex_" + tok + "(struct " + sname + "* s, long long need) {\n    long long ncap = 8;\n    while (ncap < need * 2) ncap = ncap * 2;\n    s->idx = (long long*)__builtin_realloc(s->idx, (unsigned long long)ncap * (unsigned long long)sizeof(long long));\n    for (long long i = 0; i < ncap; i++) s->idx[i] = 0;\n    s->icap = ncap;\n    for (long long i = 0; i < s->len; i++) {\n        unsigned long long h = ax_set_hash_" + tok + "(s->items[i]) & (unsigned long long)(ncap - 1);\n        while (s->idx[h]) h = (h + 1) & (unsigned long long)(ncap - 1);\n        s->idx[h] = i + 1;\n    }\n}\n"
+        g.types_text = g.types_text + "static long long ax_set_find_" + tok + "(struct " + sname + "* s, " + vt + " x) {\n    if (!s->icap) return -1;\n    unsigned long long mask = (unsigned long long)(s->icap - 1);\n    unsigned long long h = ax_set_hash_" + tok + "(x) & mask;\n    for (;;) {\n        long long e = s->idx[h];\n        if (!e) return -1;\n        " + vt + "* a = s->items;\n        if (" + eq + ") return e - 1;\n        h = (h + 1) & mask;\n    }\n}\n"
+        g.types_text = g.types_text + "static long long ax_set_add_" + tok + "(struct " + sname + "* s, " + vt + " x) {\n    if (ax_set_find_" + tok + "(s, x) >= 0) return 0;\n    if (s->len == s->cap) {\n        long long ncap = s->cap ? s->cap * 2 : 4;\n        s->items = (" + vt + "*)__builtin_realloc(s->items, (unsigned long long)ncap * (unsigned long long)sizeof(" + vt + "));\n        s->cap = ncap;\n    }\n    if (!s->icap || (s->len + 1) * 2 > s->icap) ax_set_reindex_" + tok + "(s, s->len + 1);\n    s->items[s->len] = x;\n    s->len = s->len + 1;\n    unsigned long long mask = (unsigned long long)(s->icap - 1);\n    unsigned long long h = ax_set_hash_" + tok + "(x) & mask;\n    while (s->idx[h]) h = (h + 1) & mask;\n    s->idx[h] = s->len;\n    return 1;\n}\n"
+        g.types_text = g.types_text + "static long long ax_set_has_" + tok + "(struct " + sname + "* s, " + vt + " x) { return ax_set_find_" + tok + "(s, x) >= 0; }\n"
+        g.types_text = g.types_text + "static long long ax_set_del_" + tok + "(struct " + sname + "* s, " + vt + " x) {\n    long long i = ax_set_find_" + tok + "(s, x);\n    if (i < 0) return 0;\n    s->len = s->len - 1;\n    for (long long j = i; j < s->len; j++) s->items[j] = s->items[j + 1];\n    if (s->icap) ax_set_reindex_" + tok + "(s, s->len);\n    return 1;\n}\n"
+        g.types_text = g.types_text + "static void ax_set_clear_" + tok + "(struct " + sname + "* s) {\n    s->len = 0;\n    for (long long i = 0; i < s->icap; i++) s->idx[i] = 0;\n}\n"
+        g.types_text = g.types_text + "static struct " + sname + "* ax_set_union_" + tok + "(struct " + sname + "* a, struct " + sname + "* b) {\n    struct " + sname + "* r = ax_set_new_" + tok + "();\n    for (long long i = 0; i < a->len; i++) ax_set_add_" + tok + "(r, a->items[i]);\n    for (long long i = 0; i < b->len; i++) ax_set_add_" + tok + "(r, b->items[i]);\n    return r;\n}\n"
+        g.types_text = g.types_text + "static struct " + sname + "* ax_set_intersect_" + tok + "(struct " + sname + "* a, struct " + sname + "* b) {\n    struct " + sname + "* r = ax_set_new_" + tok + "();\n    for (long long i = 0; i < a->len; i++) if (ax_set_has_" + tok + "(b, a->items[i])) ax_set_add_" + tok + "(r, a->items[i]);\n    return r;\n}\n"
+        g.types_text = g.types_text + "static struct " + sname + "* ax_set_diff_" + tok + "(struct " + sname + "* a, struct " + sname + "* b) {\n    struct " + sname + "* r = ax_set_new_" + tok + "();\n    for (long long i = 0; i < a->len; i++) if (!ax_set_has_" + tok + "(b, a->items[i])) ax_set_add_" + tok + "(r, a->items[i]);\n    return r;\n}\n\n"
+        return g
     if starts_with(id, "o:") == 1:
         name = str_sub(id, 2, len(id))
         idx = opt_idx(g, name)
@@ -3063,10 +6007,44 @@ def ensure_root(g: Gen, id: string) -> Gen:
         decl = c_decl_name(g, inner, "value")
         g.types_text = g.types_text + "struct " + name + " {\n    " + decl + ";\n    int has;\n};\n"
         return g
+    if starts_with(id, "x:") == 1:
+        tname = str_sub(id, 2, len(id))
+        idx = tup_idx(g, tname)
+        if idx == -1:
+            return gerr(g, "codegen: unregistered tuple type '" + tname + "'")
+        tel = vec_get(g.tup_ty, idx)
+        g.td_done = vec_push(g.td_done, as_ptr(id))
+        k = 0
+        while k < ty_tuple_n(g.c, tel):
+            g = ensure_ty(g, ty_tuple_elem(g.c, tel, k))
+            if g.err == 1:
+                return g
+            k = k + 1
+        g.types_text = g.types_text + "typedef struct {\n"
+        k = 0
+        while k < ty_tuple_n(g.c, tel):
+            decl = c_decl_name(g, ty_tuple_elem(g.c, tel, k), "_" + str(k))
+            g.types_text = g.types_text + "    " + decl + ";\n"
+            k = k + 1
+        g.types_text = g.types_text + "} " + tname + ";\n"
+        return g
     if starts_with(id, "s:") == 1:
         sname = str_sub(id, 2, len(id))
+        if g_enum_known(g, sname) == 1:
+            g.td_done = vec_push(g.td_done, as_ptr(id))
+            # mirrors the Rust emitter: an enum name sits in the struct table
+            # with zero fields, so type_defs_text writes an empty stub before
+            # the aggregate typedef/struct that references the enum; the real
+            # tagged-union definition goes to enum_defs_text.
+            g.types_text = g.types_text + "struct " + c_ident(g, sname) + " {\n};\n"
+            return g
         g.td_done = vec_push(g.td_done, as_ptr(id))
         return ensure_struct(g, sname)
+    if starts_with(id, "e:") == 1:
+        # real tagged-union definitions are written by emit_all_enums after the
+        # struct/typedef DFS; this id is kept for completeness only.
+        g.td_done = vec_push(g.td_done, as_ptr(id))
+        return g
     if starts_with(id, "t:") == 1:
         name = str_sub(id, 2, len(id))
         idx = typedef_idx(g, name)
@@ -3109,7 +6087,12 @@ def type_defs_text(g: Gen) -> Gen:
         if as_string(vec_get(g.c.sf_name, j)) != "":
             g = reg_type(g, vec_get(g.c.sf_ty, j))
         j = j + 1
-    # roots sorted by the same "d:/o:/s:/t:" ids the Rust emitter sorts;
+    j = 0
+    while j < g.c.en_name.len:
+        if as_string(vec_get(g.c.en_fname, j)) != "":
+            g = reg_type(g, vec_get(g.c.en_fty, j))
+        j = j + 1
+    # roots sorted by the same "d:/e:/o:/s:/t:" ids the Rust emitter sorts;
     # dependencies still emitted first
     ids = vec_new()
     names = struct_names(g)
@@ -3129,11 +6112,124 @@ def type_defs_text(g: Gen) -> Gen:
     while i < g.dict_name.len:
         ids = vec_push(ids, as_ptr("d:" + as_string(vec_get(g.dict_name, i))))
         i = i + 1
+    i = 0
+    while i < g.tup_name.len:
+        ids = vec_push(ids, as_ptr("x:" + as_string(vec_get(g.tup_name, i))))
+        i = i + 1
+    i = 0
+    while i < g.set_name.len:
+        ids = vec_push(ids, as_ptr("e:" + as_string(vec_get(g.set_name, i))))
+        i = i + 1
     order = sorted_name_indices(ids)
     i = 0
     while i < order.len and g.err == 0:
         g = ensure_root(g, as_string(vec_get(ids, vec_get(order, i))))
         i = i + 1
+    g = emit_all_enums(g)
+    return g
+
+# ---- traits / interfaces (C4 residual) runtime definitions ----
+
+def trait_defs_text(g: Gen) -> Gen:
+    out = ""
+    ti = 0
+    while ti < g.c.tr_name.len:
+        tname = as_string(vec_get(g.c.tr_name, ti))
+        tc = c_ident(g, tname)
+        rows = vec_new()
+        mi = 0
+        while mi < g.c.trm_trait.len:
+            if vec_get(g.c.trm_trait, mi) == ti:
+                rows = vec_push(rows, mi)
+            mi = mi + 1
+        slots = ""
+        k = 0
+        while k < rows.len:
+            row = vec_get(rows, k)
+            mname = as_string(vec_get(g.c.trm_name, row))
+            mc = c_ident(g, mname)
+            rt = c_type_name(g, trait_method_ret(g.c, row))
+            ps = "struct ax_trait_" + tc + "* ax_self"
+            pj = 0
+            while pj < trait_method_pn(g.c, row):
+                ps = ps + ", " + c_type_name(g, trait_method_param(g.c, row, pj)) + " ax_a" + str(pj)
+                pj = pj + 1
+            if k > 0:
+                slots = slots + "\n"
+            slots = slots + "    " + rt + " (*" + mc + ")(" + ps + ");"
+            k = k + 1
+        out = out + "struct ax_vt_" + tc + " {\n" + slots + "\n};\n"
+        out = out + "struct ax_trait_" + tc + " { struct ax_vt_" + tc + "* vt; };\n"
+        k = 0
+        while k < rows.len:
+            row = vec_get(rows, k)
+            mname = as_string(vec_get(g.c.trm_name, row))
+            mc = c_ident(g, mname)
+            rt = c_type_name(g, trait_method_ret(g.c, row))
+            ps = "struct ax_trait_" + tc + "* ax_self"
+            call_args = "ax_self"
+            pj = 0
+            while pj < trait_method_pn(g.c, row):
+                ps = ps + ", " + c_type_name(g, trait_method_param(g.c, row, pj)) + " ax_a" + str(pj)
+                call_args = call_args + ", ax_a" + str(pj)
+                pj = pj + 1
+            call = "ax_self->vt->" + mc + "(" + call_args + ")"
+            if ty_tag(g.c, trait_method_ret(g.c, row)) == TY_VOID():
+                body = "    " + call + ";\n"
+            else:
+                body = "    return " + call + ";\n"
+            out = out + "static " + rt + " ax_call_" + tc + "_" + mc + "(" + ps + ") {\n" + body + "}\n"
+            k = k + 1
+        out = out + "\n"
+        ti = ti + 1
+    ii = 0
+    while ii < g.c.imp_trait.len:
+        tname = as_string(vec_get(g.c.imp_trait, ii))
+        sname = as_string(vec_get(g.c.imp_struct, ii))
+        ti2 = trait_index(g.c, tname)
+        tc = c_ident(g, tname)
+        sc = c_ident(g, sname)
+        value_ty = "struct " + c_ident(g, sname)
+        out = out + "struct ax_box_" + tc + "_" + sc + " { struct ax_vt_" + tc + "* vt; " + value_ty + " value; };\n"
+        shims = vec_new()
+        mi = 0
+        while mi < g.c.trm_trait.len:
+            if vec_get(g.c.trm_trait, mi) == ti2:
+                mname = as_string(vec_get(g.c.trm_name, mi))
+                mc = c_ident(g, mname)
+                fni = sig_index(g.c, sname + "." + mname)
+                if fni == -1:
+                    g = gerr(g, "internal error: trait impl method '" + sname + "." + mname + "' missing at codegen")
+                    g.text = out
+                    return g
+                c_fn = as_string(vec_get(g.sig_cname, fni))
+                rt = c_type_name(g, trait_method_ret(g.c, mi))
+                ps = "struct ax_trait_" + tc + "* ax_self"
+                call_args = "ax_b->value"
+                pj = 0
+                while pj < trait_method_pn(g.c, mi):
+                    ps = ps + ", " + c_type_name(g, trait_method_param(g.c, mi, pj)) + " ax_a" + str(pj)
+                    call_args = call_args + ", ax_a" + str(pj)
+                    pj = pj + 1
+                call = c_fn + "(" + call_args + ")"
+                if ty_tag(g.c, trait_method_ret(g.c, mi)) == TY_VOID():
+                    body = "    " + call + ";\n"
+                else:
+                    body = "    return " + call + ";\n"
+                out = out + "static " + rt + " ax_shim_" + tc + "_" + sc + "_" + mc + "(" + ps + ") {\n    struct ax_box_" + tc + "_" + sc + "* ax_b = (struct ax_box_" + tc + "_" + sc + "*)ax_self;\n" + body + "}\n"
+                shims = vec_push(shims, as_ptr("ax_shim_" + tc + "_" + sc + "_" + mc))
+            mi = mi + 1
+        vslots = ""
+        k = 0
+        while k < shims.len:
+            if k > 0:
+                vslots = vslots + ", "
+            vslots = vslots + as_string(vec_get(shims, k))
+            k = k + 1
+        out = out + "static struct ax_vt_" + tc + " ax_vt_" + tc + "_" + sc + " = { " + vslots + " };\n"
+        out = out + "static struct ax_trait_" + tc + "* ax_box_" + tc + "_" + sc + "(" + value_ty + " ax_v) {\n    struct ax_box_" + tc + "_" + sc + "* ax_b = (struct ax_box_" + tc + "_" + sc + "*)__builtin_malloc(sizeof(struct ax_box_" + tc + "_" + sc + "));\n    ax_b->vt = &ax_vt_" + tc + "_" + sc + ";\n    ax_b->value = ax_v;\n    return (struct ax_trait_" + tc + "*)ax_b;\n}\n\n"
+        ii = ii + 1
+    g.text = out
     return g
 
 def reg_all_types(g: Gen) -> Gen:
@@ -3141,6 +6237,11 @@ def reg_all_types(g: Gen) -> Gen:
     while j < g.c.sf_struct.len:
         if as_string(vec_get(g.c.sf_name, j)) != "":
             g = reg_type(g, vec_get(g.c.sf_ty, j))
+        j = j + 1
+    j = 0
+    while j < g.c.en_name.len:
+        if as_string(vec_get(g.c.en_fname, j)) != "":
+            g = reg_type(g, vec_get(g.c.en_fty, j))
         j = j + 1
     i = 0
     while i < g.c.fn_name.len:
@@ -3201,9 +6302,592 @@ def gen_program(g: Gen) -> Gen:
     g = assemble(g, main_fni)
     return g
 
+# ---- runtime reflection metadata + runtime helpers (language-gaps A4) ----
+
+def rf_field_count(g: Gen, ty: int) -> int:
+    sname = ty_sname(g.c, ty)
+    n = 0
+    j = 0
+    while j < g.c.sf_struct.len:
+        if as_string(vec_get(g.c.sf_struct, j)) == sname and as_string(vec_get(g.c.sf_name, j)) != "":
+            n = n + 1
+        j = j + 1
+    return n
+
+def rf_emit_field_table(g: Gen, id: int) -> Gen:
+    ty = vec_get(g.rf_list, id)
+    if ty_tag(g.c, ty) != TY_STRUCT():
+        return g
+    sname = ty_sname(g.c, ty)
+    if g_enum_known(g, sname) == 1:
+        return g
+    if rf_field_count(g, ty) == 0:
+        return g
+    parts = ""
+    first = 1
+    j = 0
+    while j < g.c.sf_struct.len:
+        if as_string(vec_get(g.c.sf_struct, j)) == sname and as_string(vec_get(g.c.sf_name, j)) != "":
+            fname = as_string(vec_get(g.c.sf_name, j))
+            fty = vec_get(g.c.sf_ty, j)
+            g2 = reflect_register(g, fty)
+            g = g2
+            fid = g.rf_id
+            if first == 0:
+                parts = parts + ", "
+            first = 0
+            parts = parts + "{ " + c_string_lit(fname) + ", &ax_ti_" + str(fid) + ", __builtin_offsetof(struct " + c_ident(g, sname) + ", " + c_ident(g, fname) + ") }"
+        j = j + 1
+    g.rf_text = g.rf_text + "static const struct ax_fieldinfo ax_fi_" + str(id) + "[] = { " + parts + " };\n"
+    return g
+
+def rf_emit_enum_tables(g: Gen, id: int) -> Gen:
+    ty = vec_get(g.rf_list, id)
+    if ty_tag(g.c, ty) != TY_STRUCT():
+        return g
+    sname = ty_sname(g.c, ty)
+    if g_enum_known(g, sname) == 0:
+        return g
+    cn = c_ident(g, sname)
+    vs = g_enum_variants(g, sname)
+    vi = 0
+    while vi < vs.len:
+        vname = as_string(vec_get(vs, vi))
+        nf = g_enum_field_count(g, sname, vname)
+        if nf > 0:
+            parts = ""
+            f = 0
+            while f < nf:
+                fty = g_enum_field_ty(g, sname, vname, f)
+                g2 = reflect_register(g, fty)
+                g = g2
+                fid = g.rf_id
+                if f > 0:
+                    parts = parts + ", "
+                parts = parts + "{ " + c_string_lit(g_enum_field_name(g, sname, vname, f)) + ", &ax_ti_" + str(fid) + ", __builtin_offsetof(struct ax_enum_" + cn + ", ax_u.v" + str(vi) + ".f" + str(f) + ") }"
+                f = f + 1
+            g.rf_text = g.rf_text + "static const struct ax_fieldinfo ax_fi_" + str(id) + "_v" + str(vi) + "[] = { " + parts + " };\n"
+        vi = vi + 1
+    ventries = ""
+    vi = 0
+    while vi < vs.len:
+        vname = as_string(vec_get(vs, vi))
+        nf = g_enum_field_count(g, sname, vname)
+        if vi > 0:
+            ventries = ventries + ", "
+        if nf == 0:
+            ventries = ventries + "{ " + c_string_lit(vname) + ", 0, 0 }"
+        else:
+            ventries = ventries + "{ " + c_string_lit(vname) + ", " + str(nf) + ", ax_fi_" + str(id) + "_v" + str(vi) + " }"
+        vi = vi + 1
+    g.rf_text = g.rf_text + "static const struct ax_variantinfo ax_vi_" + str(id) + "[] = { " + ventries + " };\n"
+    return g
+
+def rf_emit_tuple_table(g: Gen, id: int) -> Gen:
+    ty = vec_get(g.rf_list, id)
+    if ty_tag(g.c, ty) != TY_TUPL():
+        return g
+    tn = ty_tuple_n(g.c, ty)
+    if tn == 0:
+        return g
+    pents = ""
+    oents = ""
+    k = 0
+    while k < tn:
+        g2 = reflect_register(g, ty_tuple_elem(g.c, ty, k))
+        g = g2
+        if k > 0:
+            pents = pents + ", "
+            oents = oents + ", "
+        pents = pents + "&ax_ti_" + str(g.rf_id)
+        oents = oents + "__builtin_offsetof(ax_tuple_" + type_token(g, ty) + ", _" + str(k) + ")"
+        k = k + 1
+    g.rf_text = g.rf_text + "static const struct ax_typeinfo* const ax_te_" + str(id) + "[] = { " + pents + " };\n"
+    g.rf_text = g.rf_text + "static const long long ax_to_" + str(id) + "[] = { " + oents + " };\n"
+    return g
+
+def rf_emit_fn_table(g: Gen, id: int) -> Gen:
+    ty = vec_get(g.rf_list, id)
+    t = ty_tag(g.c, ty)
+    if t != TY_FN() and t != TY_CLOSURE():
+        return g
+    pc = ty_fn_n(g.c, ty)
+    if pc == 0:
+        return g
+    parts = ""
+    k = 0
+    while k < pc:
+        g2 = reflect_register(g, ty_fn_param(g.c, ty, k))
+        g = g2
+        if k > 0:
+            parts = parts + ", "
+        parts = parts + "&ax_ti_" + str(g.rf_id)
+        k = k + 1
+    g.rf_text = g.rf_text + "static const struct ax_typeinfo* ax_fp_" + str(id) + "[] = { " + parts + " };\n"
+    return g
+
+def rf_emit_one(g: Gen, id: int) -> Gen:
+    ty = vec_get(g.rf_list, id)
+    t = ty_tag(g.c, ty)
+    name = c_string_lit(reflect_name(g, ty))
+    kind = c_string_lit(reflect_kind_str(g, ty))
+    size = reflect_size_expr(g, ty)
+    fcount = 0
+    fields = "0"
+    vcount = 0
+    variants = "0"
+    elem = "0"
+    alen = "0"
+    tlen = 0
+    telems = "0"
+    toff = "0"
+    pc = 0
+    ptypes = "0"
+    ret = "0"
+    tagoff = "0"
+    if t == TY_STRUCT():
+        sname = ty_sname(g.c, ty)
+        if g_enum_known(g, sname) == 1:
+            vcount = g_enum_variants(g, sname).len
+            variants = "ax_vi_" + str(id)
+        else:
+            fcount = rf_field_count(g, ty)
+            if fcount > 0:
+                fields = "ax_fi_" + str(id)
+    elif t == TY_ARRAY():
+        g2 = reflect_register(g, ty_elem(g.c, ty))
+        g = g2
+        elem = "&ax_ti_" + str(g.rf_id)
+        alen = str(ty_len(g.c, ty))
+    elif t == TY_DICT() or t == TY_SET():
+        g2 = reflect_register(g, ty_elem(g.c, ty))
+        g = g2
+        elem = "&ax_ti_" + str(g.rf_id)
+    elif t == TY_OPT():
+        g2 = reflect_register(g, ty_elem(g.c, ty))
+        g = g2
+        elem = "&ax_ti_" + str(g.rf_id)
+        tagoff = "__builtin_offsetof(struct ax_opt_" + type_token(g, ty_elem(g.c, ty)) + ", has)"
+    elif t == TY_TUPL():
+        tlen = ty_tuple_n(g.c, ty)
+        if tlen > 0:
+            telems = "ax_te_" + str(id)
+            toff = "ax_to_" + str(id)
+    elif t == TY_FN() or t == TY_CLOSURE():
+        g2 = reflect_register(g, ty_fn_ret(g.c, ty))
+        g = g2
+        ret = "&ax_ti_" + str(g.rf_id)
+        pc = ty_fn_n(g.c, ty)
+        if pc > 0:
+            ptypes = "ax_fp_" + str(id)
+        k = 0
+        while k < pc:
+            g2 = reflect_register(g, ty_fn_param(g.c, ty, k))
+            g = g2
+            k = k + 1
+    g.rf_text = g.rf_text + "static const struct ax_typeinfo ax_ti_" + str(id) + " = { " + name + ", " + kind + ", " + size + ", " + str(fcount) + ", " + fields + ", " + str(vcount) + ", " + variants + ", " + elem + ", " + alen + ", " + str(tlen) + ", " + telems + ", " + toff + ", " + str(pc) + ", " + ptypes + ", " + ret + ", " + tagoff + " };\n"
+    return g
+
+def reflect_defs_text(g: Gen) -> Gen:
+    if g.used_reflect == 0:
+        return g
+    g.rf_text = g.rf_text + "struct ax_typeinfo;\nstruct ax_fieldinfo;\nstruct ax_variantinfo;\n"
+    g.rf_text = g.rf_text + "struct ax_fieldinfo { char* name; const struct ax_typeinfo* type; long long offset; };\n"
+    g.rf_text = g.rf_text + "struct ax_variantinfo { char* name; long long field_count; const struct ax_fieldinfo* fields; };\n"
+    g.rf_text = g.rf_text + "struct ax_typeinfo {\n    char* name; char* kind; long long size;\n    long long field_count; const struct ax_fieldinfo* fields;\n    long long variant_count; const struct ax_variantinfo* variants;\n    const struct ax_typeinfo* elem; long long array_len;\n    long long tuple_len; const struct ax_typeinfo* const* tuple_elems;\n    const long long* tuple_offsets;\n    long long param_count; const struct ax_typeinfo* const* param_types;\n    const struct ax_typeinfo* ret; long long tag_offset;\n};\n"
+    g.rf_text = g.rf_text + "struct ax_reflect { const struct ax_typeinfo* ti; void* data; };\n"
+    i = 0
+    while i < g.rf_list.len:
+        g.rf_text = g.rf_text + "static const struct ax_typeinfo ax_ti_" + str(i) + ";\n"
+        i = i + 1
+    g.rf_text = g.rf_text + "\n"
+    i = 0
+    while i < g.rf_list.len:
+        g = rf_emit_field_table(g, i)
+        i = i + 1
+    i = 0
+    while i < g.rf_list.len:
+        g = rf_emit_enum_tables(g, i)
+        i = i + 1
+    i = 0
+    while i < g.rf_list.len:
+        g = rf_emit_tuple_table(g, i)
+        i = i + 1
+    i = 0
+    while i < g.rf_list.len:
+        g = rf_emit_fn_table(g, i)
+        i = i + 1
+    i = 0
+    while i < g.rf_list.len:
+        g = rf_emit_one(g, i)
+        i = i + 1
+    return g
+
+def reflect_helpers_text() -> string:
+    s = ""
+    s = s + "/* runtime reflection helpers: descriptors -> answers. */\n"
+    s = s + "static void ax_reflect_err(const char* msg) { if (!ax_err_pending) { ax_err_msg = (char*)msg; ax_err_pending = 1; } }\n"
+    s = s + "static void ax_reflect_err2(const char* a, const char* b, const char* c) {\n"
+    s = s + "    if (ax_err_pending) return;\n"
+    s = s + "    unsigned long long la = (unsigned long long)__builtin_strlen(a);\n"
+    s = s + "    unsigned long long lb = (unsigned long long)__builtin_strlen(b);\n"
+    s = s + "    unsigned long long lc = (unsigned long long)__builtin_strlen(c);\n"
+    s = s + "    char* buf = (char*)__builtin_malloc(la + lb + lc + 1);\n"
+    s = s + "    __builtin_memcpy(buf, a, la);\n"
+    s = s + "    __builtin_memcpy(buf + la, b, lb);\n"
+    s = s + "    __builtin_memcpy(buf + la + lb, c, lc);\n"
+    s = s + "    buf[la + lb + lc] = 0;\n"
+    s = s + "    ax_err_msg = buf; ax_err_pending = 1;\n"
+    s = s + "}\n"
+    s = s + "static void ax_reflect_err_index(const char* what, long long i, const struct ax_typeinfo* t) {\n"
+    s = s + "    if (ax_err_pending) return;\n"
+    s = s + "    char* buf = (char*)__builtin_malloc(192);\n"
+    s = s + "    __builtin_snprintf(buf, 192, \"reflection: %s index %lld is out of range for type %s\", what, i, t->name);\n"
+    s = s + "    ax_err_msg = buf; ax_err_pending = 1;\n"
+    s = s + "}\n"
+    s = s + "static void ax_reflect_err_field(const char* name, const struct ax_typeinfo* t) {\n"
+    s = s + "    if (ax_err_pending) return;\n"
+    s = s + "    char* buf = (char*)__builtin_malloc(256);\n"
+    s = s + "    __builtin_snprintf(buf, 256, \"reflection: no field '%s' on type %s\", name, t->name);\n"
+    s = s + "    ax_err_msg = buf; ax_err_pending = 1;\n"
+    s = s + "}\n"
+    s = s + "static void ax_reflect_err_kind(const char* what, const char* want, const char* got) {\n"
+    s = s + "    if (ax_err_pending) return;\n"
+    s = s + "    char* buf = (char*)__builtin_malloc(256);\n"
+    s = s + "    __builtin_snprintf(buf, 256, \"reflection: %s requires a field of kind '%s', found '%s'\", what, want, got);\n"
+    s = s + "    ax_err_msg = buf; ax_err_pending = 1;\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_fieldinfo* ax_ti_field_by_name(const struct ax_typeinfo* t, char* name) {\n"
+    s = s + "    for (long long i = 0; i < t->field_count; i++)\n"
+    s = s + "        if (__builtin_strcmp(t->fields[i].name, name) == 0) return &t->fields[i];\n"
+    s = s + "    return 0;\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_fieldinfo* ax_ti_field_at(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    if (i < 0 || i >= t->field_count) { ax_reflect_err_index(\"field\", i, t); return 0; }\n"
+    s = s + "    return &t->fields[i];\n"
+    s = s + "}\n"
+    s = s + "static char* ax_ti_name(const struct ax_typeinfo* t) { return t->name; }\n"
+    s = s + "static char* ax_ti_kind(const struct ax_typeinfo* t) { return t->kind; }\n"
+    s = s + "static long long ax_ti_size(const struct ax_typeinfo* t) { return t->size; }\n"
+    s = s + "static long long ax_ti_field_count(const struct ax_typeinfo* t) { return t->field_count; }\n"
+    s = s + "static char* ax_ti_field_name(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);\n"
+    s = s + "    return f ? f->name : \"\";\n"
+    s = s + "}\n"
+    s = s + "static char* ax_ti_field_kind(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);\n"
+    s = s + "    return f ? f->type->kind : \"\";\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_typeinfo* ax_ti_field_type(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    const struct ax_fieldinfo* f = ax_ti_field_at(t, i);\n"
+    s = s + "    return f ? f->type : t;\n"
+    s = s + "}\n"
+    s = s + "static long long ax_ti_field_index(const struct ax_typeinfo* t, char* name) {\n"
+    s = s + "    const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);\n"
+    s = s + "    return f ? (long long)(f - t->fields) : -1;\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_variantinfo* ax_ti_variant_at(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    if (i < 0 || i >= t->variant_count) { ax_reflect_err_index(\"variant\", i, t); return 0; }\n"
+    s = s + "    return &t->variants[i];\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_fieldinfo* ax_ti_variant_field_at(const struct ax_typeinfo* t, long long vi, long long fi) {\n"
+    s = s + "    const struct ax_variantinfo* v = ax_ti_variant_at(t, vi);\n"
+    s = s + "    if (!v) return 0;\n"
+    s = s + "    if (fi < 0 || fi >= v->field_count) { ax_reflect_err_index(\"variant field\", fi, t); return 0; }\n"
+    s = s + "    return &v->fields[fi];\n"
+    s = s + "}\n"
+    s = s + "static long long ax_ti_variant_count(const struct ax_typeinfo* t) { return t->variant_count; }\n"
+    s = s + "static char* ax_ti_variant_name(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    const struct ax_variantinfo* v = ax_ti_variant_at(t, i);\n"
+    s = s + "    return v ? v->name : \"\";\n"
+    s = s + "}\n"
+    s = s + "static long long ax_ti_variant_arity(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    const struct ax_variantinfo* v = ax_ti_variant_at(t, i);\n"
+    s = s + "    return v ? v->field_count : 0;\n"
+    s = s + "}\n"
+    s = s + "static char* ax_ti_variant_field_name(const struct ax_typeinfo* t, long long vi, long long fi) {\n"
+    s = s + "    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);\n"
+    s = s + "    return f ? f->name : \"\";\n"
+    s = s + "}\n"
+    s = s + "static char* ax_ti_variant_field_kind(const struct ax_typeinfo* t, long long vi, long long fi) {\n"
+    s = s + "    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);\n"
+    s = s + "    return f ? f->type->kind : \"\";\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_typeinfo* ax_ti_variant_field_type(const struct ax_typeinfo* t, long long vi, long long fi) {\n"
+    s = s + "    const struct ax_fieldinfo* f = ax_ti_variant_field_at(t, vi, fi);\n"
+    s = s + "    return f ? f->type : t;\n"
+    s = s + "}\n"
+    s = s + "static long long ax_ti_variant_index(const struct ax_typeinfo* t, char* name) {\n"
+    s = s + "    for (long long i = 0; i < t->variant_count; i++)\n"
+    s = s + "        if (__builtin_strcmp(t->variants[i].name, name) == 0) return i;\n"
+    s = s + "    return -1;\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_typeinfo* ax_ti_elem_type(const struct ax_typeinfo* t) {\n"
+    s = s + "    if (!t->elem) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: elem_type requires an array, dict, set or nullable, found kind '\", t->kind, \"'\");\n"
+    s = s + "        return t;\n"
+    s = s + "    }\n"
+    s = s + "    return t->elem;\n"
+    s = s + "}\n"
+    s = s + "static long long ax_ti_array_len(const struct ax_typeinfo* t) { return t->array_len; }\n"
+    s = s + "static long long ax_ti_tuple_len(const struct ax_typeinfo* t) { return t->tuple_len; }\n"
+    s = s + "static const struct ax_typeinfo* ax_ti_tuple_type(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    if (i < 0 || i >= t->tuple_len) {\n"
+    s = s + "        if (t->tuple_len == 0) ax_reflect_err2(\"reflection: tuple_type requires a tuple, found kind '\", t->kind, \"'\");\n"
+    s = s + "        else ax_reflect_err_index(\"tuple element\", i, t);\n"
+    s = s + "        return t;\n"
+    s = s + "    }\n"
+    s = s + "    return t->tuple_elems[i];\n"
+    s = s + "}\n"
+    s = s + "static long long ax_ti_fn_param_count(const struct ax_typeinfo* t) { return t->param_count; }\n"
+    s = s + "static const struct ax_typeinfo* ax_ti_fn_param_type(const struct ax_typeinfo* t, long long i) {\n"
+    s = s + "    if (i < 0 || i >= t->param_count) {\n"
+    s = s + "        if (t->param_count == 0 && !t->ret) ax_reflect_err2(\"reflection: fn_param_type requires a function type, found kind '\", t->kind, \"'\");\n"
+    s = s + "        else ax_reflect_err_index(\"function parameter\", i, t);\n"
+    s = s + "        return t;\n"
+    s = s + "    }\n"
+    s = s + "    return t->param_types[i];\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_typeinfo* ax_ti_fn_ret_type(const struct ax_typeinfo* t) {\n"
+    s = s + "    if (!t->ret) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: fn_ret_type requires a function type, found kind '\", t->kind, \"'\");\n"
+    s = s + "        return t;\n"
+    s = s + "    }\n"
+    s = s + "    return t->ret;\n"
+    s = s + "}\n"
+    s = s + "static void* ax_ti_field_addr(const struct ax_typeinfo* t, void* base, char* name, const char* what, const char* want_kind) {\n"
+    s = s + "    const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);\n"
+    s = s + "    if (!f) { ax_reflect_err_field(name, t); return 0; }\n"
+    s = s + "    if (__builtin_strcmp(f->type->kind, want_kind) != 0) { ax_reflect_err_kind(what, want_kind, f->type->kind); return 0; }\n"
+    s = s + "    return (void*)((char*)base + f->offset);\n"
+    s = s + "}\n"
+    s = s + "static long long ax_ti_get_int(const struct ax_typeinfo* t, void* base, char* name, const char* what) {\n"
+    s = s + "    void* p = ax_ti_field_addr(t, base, name, what, \"int\");\n"
+    s = s + "    return p ? *(long long*)p : 0;\n"
+    s = s + "}\n"
+    s = s + "static double ax_ti_get_float(const struct ax_typeinfo* t, void* base, char* name, const char* what) {\n"
+    s = s + "    void* p = ax_ti_field_addr(t, base, name, what, \"float\");\n"
+    s = s + "    return p ? *(double*)p : 0.0;\n"
+    s = s + "}\n"
+    s = s + "static long long ax_ti_get_bool(const struct ax_typeinfo* t, void* base, char* name, const char* what) {\n"
+    s = s + "    void* p = ax_ti_field_addr(t, base, name, what, \"bool\");\n"
+    s = s + "    return p ? (long long)(*(int*)p) : 0;\n"
+    s = s + "}\n"
+    s = s + "static char* ax_ti_get_str(const struct ax_typeinfo* t, void* base, char* name, const char* what) {\n"
+    s = s + "    void* p = ax_ti_field_addr(t, base, name, what, \"string\");\n"
+    s = s + "    return p ? *(char**)p : \"\";\n"
+    s = s + "}\n"
+    s = s + "static void ax_ti_set_int(const struct ax_typeinfo* t, void* base, char* name, long long v) {\n"
+    s = s + "    void* p = ax_ti_field_addr(t, base, name, \"set_field_int\", \"int\");\n"
+    s = s + "    if (p) *(long long*)p = v;\n"
+    s = s + "}\n"
+    s = s + "static void ax_ti_set_float(const struct ax_typeinfo* t, void* base, char* name, double v) {\n"
+    s = s + "    void* p = ax_ti_field_addr(t, base, name, \"set_field_float\", \"float\");\n"
+    s = s + "    if (p) *(double*)p = v;\n"
+    s = s + "}\n"
+    s = s + "static void ax_ti_set_bool(const struct ax_typeinfo* t, void* base, char* name, long long v) {\n"
+    s = s + "    void* p = ax_ti_field_addr(t, base, name, \"set_field_bool\", \"bool\");\n"
+    s = s + "    if (p) *(int*)p = (int)v;\n"
+    s = s + "}\n"
+    s = s + "static void ax_ti_set_str(const struct ax_typeinfo* t, void* base, char* name, char* v) {\n"
+    s = s + "    void* p = ax_ti_field_addr(t, base, name, \"set_field_str\", \"string\");\n"
+    s = s + "    if (p) *(char**)p = v;\n"
+    s = s + "}\n"
+    s = s + "static struct ax_reflect* ax_reflect_box(const struct ax_typeinfo* ti, void* src) {\n"
+    s = s + "    struct ax_reflect* r = (struct ax_reflect*)__builtin_malloc(sizeof(struct ax_reflect));\n"
+    s = s + "    r->ti = ti;\n"
+    s = s + "    long long sz = ti->size;\n"
+    s = s + "    r->data = __builtin_malloc((unsigned long long)(sz > 0 ? sz : 1));\n"
+    s = s + "    if (sz > 0) __builtin_memcpy(r->data, src, (unsigned long long)sz);\n"
+    s = s + "    return r;\n"
+    s = s + "}\n"
+    s = s + "static const struct ax_typeinfo* ax_reflect_type(struct ax_reflect* r) { return r->ti; }\n"
+    s = s + "static char* ax_reflect_kind(struct ax_reflect* r) { return r->ti->kind; }\n"
+    s = s + "static long long ax_reflect_int(struct ax_reflect* r) {\n"
+    s = s + "    if (__builtin_strcmp(r->ti->kind, \"int\") != 0) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_int requires an int value, found kind '\", r->ti->kind, \"'\");\n"
+    s = s + "        return 0;\n"
+    s = s + "    }\n"
+    s = s + "    return *(long long*)r->data;\n"
+    s = s + "}\n"
+    s = s + "static double ax_reflect_float(struct ax_reflect* r) {\n"
+    s = s + "    if (__builtin_strcmp(r->ti->kind, \"float\") != 0) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_float requires a float value, found kind '\", r->ti->kind, \"'\");\n"
+    s = s + "        return 0.0;\n"
+    s = s + "    }\n"
+    s = s + "    return *(double*)r->data;\n"
+    s = s + "}\n"
+    s = s + "static long long ax_reflect_bool(struct ax_reflect* r) {\n"
+    s = s + "    if (__builtin_strcmp(r->ti->kind, \"bool\") != 0) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_bool requires a bool value, found kind '\", r->ti->kind, \"'\");\n"
+    s = s + "        return 0;\n"
+    s = s + "    }\n"
+    s = s + "    return (long long)(*(int*)r->data);\n"
+    s = s + "}\n"
+    s = s + "static char* ax_reflect_str(struct ax_reflect* r) {\n"
+    s = s + "    if (__builtin_strcmp(r->ti->kind, \"string\") != 0) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_str requires a string value, found kind '\", r->ti->kind, \"'\");\n"
+    s = s + "        return \"\";\n"
+    s = s + "    }\n"
+    s = s + "    return *(char**)r->data;\n"
+    s = s + "}\n"
+    s = s + "static long long ax_reflect_len(struct ax_reflect* r) {\n"
+    s = s + "    const struct ax_typeinfo* t = r->ti;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"array\") == 0) return t->array_len;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"tuple\") == 0) return t->tuple_len;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"string\") == 0) return (long long)__builtin_strlen(*(char**)r->data);\n"
+    s = s + "    ax_reflect_err2(\"reflection: reflect_len requires an array, tuple or string, found kind '\", t->kind, \"'\");\n"
+    s = s + "    return 0;\n"
+    s = s + "}\n"
+    s = s + "static long long ax_reflect_variant_index(struct ax_reflect* r) {\n"
+    s = s + "    if (__builtin_strcmp(r->ti->kind, \"enum\") != 0) return -1;\n"
+    s = s + "    return *(long long*)(*(void**)r->data);\n"
+    s = s + "}\n"
+    s = s + "static char* ax_reflect_variant_name(struct ax_reflect* r) {\n"
+    s = s + "    const struct ax_typeinfo* t = r->ti;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"enum\") != 0) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_variant_name requires an enum, found kind '\", t->kind, \"'\");\n"
+    s = s + "        return \"\";\n"
+    s = s + "    }\n"
+    s = s + "    long long tag = *(long long*)(*(void**)r->data);\n"
+    s = s + "    if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index(\"variant\", tag, t); return \"\"; }\n"
+    s = s + "    return t->variants[tag].name;\n"
+    s = s + "}\n"
+    s = s + "static long long ax_reflect_is_none(struct ax_reflect* r) {\n"
+    s = s + "    if (__builtin_strcmp(r->ti->kind, \"nullable\") != 0) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_is_none requires a nullable, found kind '\", r->ti->kind, \"'\");\n"
+    s = s + "        return 0;\n"
+    s = s + "    }\n"
+    s = s + "    return (*(int*)((char*)r->data + r->ti->tag_offset) == 0) ? 1 : 0;\n"
+    s = s + "}\n"
+    s = s + "static struct ax_reflect* ax_reflect_unwrap(struct ax_reflect* r) {\n"
+    s = s + "    if (__builtin_strcmp(r->ti->kind, \"nullable\") != 0) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_unwrap requires a nullable, found kind '\", r->ti->kind, \"'\");\n"
+    s = s + "        return r;\n"
+    s = s + "    }\n"
+    s = s + "    if (*(int*)((char*)r->data + r->ti->tag_offset) == 0) {\n"
+    s = s + "        ax_reflect_err(\"reflection: unwrap of None\");\n"
+    s = s + "        return r;\n"
+    s = s + "    }\n"
+    s = s + "    return ax_reflect_box(r->ti->elem, r->data);\n"
+    s = s + "}\n"
+    s = s + "static struct ax_reflect* ax_reflect_field(struct ax_reflect* r, char* name) {\n"
+    s = s + "    const struct ax_typeinfo* t = r->ti;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"struct\") == 0) {\n"
+    s = s + "        const struct ax_fieldinfo* f = ax_ti_field_by_name(t, name);\n"
+    s = s + "        if (!f) { ax_reflect_err_field(name, t); return r; }\n"
+    s = s + "        return ax_reflect_box(f->type, (char*)r->data + f->offset);\n"
+    s = s + "    }\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"enum\") == 0) {\n"
+    s = s + "        void* e = *(void**)r->data;\n"
+    s = s + "        long long tag = *(long long*)e;\n"
+    s = s + "        if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index(\"variant\", tag, t); return r; }\n"
+    s = s + "        const struct ax_variantinfo* v = &t->variants[tag];\n"
+    s = s + "        for (long long i = 0; i < v->field_count; i++)\n"
+    s = s + "            if (__builtin_strcmp(v->fields[i].name, name) == 0)\n"
+    s = s + "                return ax_reflect_box(v->fields[i].type, (char*)e + v->fields[i].offset);\n"
+    s = s + "        ax_reflect_err_field(name, t);\n"
+    s = s + "        return r;\n"
+    s = s + "    }\n"
+    s = s + "    ax_reflect_err2(\"reflection: reflect_field requires a struct or enum, found kind '\", t->kind, \"'\");\n"
+    s = s + "    return r;\n"
+    s = s + "}\n"
+    s = s + "static struct ax_reflect* ax_reflect_elem(struct ax_reflect* r, long long i) {\n"
+    s = s + "    const struct ax_typeinfo* t = r->ti;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"array\") == 0) {\n"
+    s = s + "        if (i < 0 || i >= t->array_len) { ax_reflect_err_index(\"array element\", i, t); return r; }\n"
+    s = s + "        return ax_reflect_box(t->elem, (char*)r->data + i * t->elem->size);\n"
+    s = s + "    }\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"tuple\") == 0) {\n"
+    s = s + "        if (i < 0 || i >= t->tuple_len) { ax_reflect_err_index(\"tuple element\", i, t); return r; }\n"
+    s = s + "        return ax_reflect_box(t->tuple_elems[i], (char*)r->data + t->tuple_offsets[i]);\n"
+    s = s + "    }\n"
+    s = s + "    ax_reflect_err2(\"reflection: reflect_elem requires an array or tuple, found kind '\", t->kind, \"'\");\n"
+    s = s + "    return r;\n"
+    s = s + "}\n"
+    s = s + "static struct ax_reflect* ax_reflect_variant_field(struct ax_reflect* r, long long i) {\n"
+    s = s + "    const struct ax_typeinfo* t = r->ti;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"enum\") != 0) {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_variant_field requires an enum, found kind '\", t->kind, \"'\");\n"
+    s = s + "        return r;\n"
+    s = s + "    }\n"
+    s = s + "    void* e = *(void**)r->data;\n"
+    s = s + "    long long tag = *(long long*)e;\n"
+    s = s + "    if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index(\"variant\", tag, t); return r; }\n"
+    s = s + "    const struct ax_variantinfo* v = &t->variants[tag];\n"
+    s = s + "    if (i < 0 || i >= v->field_count) { ax_reflect_err_index(\"variant field\", i, t); return r; }\n"
+    s = s + "    return ax_reflect_box(v->fields[i].type, (char*)e + v->fields[i].offset);\n"
+    s = s + "}\n"
+    s = s + "static long long ax_reflect_has_field(struct ax_reflect* r, char* name) {\n"
+    s = s + "    const struct ax_typeinfo* t = r->ti;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"struct\") == 0) return ax_ti_field_by_name(t, name) != 0;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"enum\") == 0) {\n"
+    s = s + "        void* e = *(void**)r->data;\n"
+    s = s + "        long long tag = *(long long*)e;\n"
+    s = s + "        if (tag < 0 || tag >= t->variant_count) return 0;\n"
+    s = s + "        const struct ax_variantinfo* v = &t->variants[tag];\n"
+    s = s + "        for (long long i = 0; i < v->field_count; i++)\n"
+    s = s + "            if (__builtin_strcmp(v->fields[i].name, name) == 0) return 1;\n"
+    s = s + "    }\n"
+    s = s + "    return 0;\n"
+    s = s + "}\n"
+    s = s + "static void ax_reflect_set_field(struct ax_reflect* r, char* name, struct ax_reflect* v) {\n"
+    s = s + "    const struct ax_typeinfo* t = r->ti;\n"
+    s = s + "    const struct ax_fieldinfo* f = 0;\n"
+    s = s + "    void* base = 0;\n"
+    s = s + "    if (__builtin_strcmp(t->kind, \"struct\") == 0) {\n"
+    s = s + "        f = ax_ti_field_by_name(t, name);\n"
+    s = s + "        base = (void*)r->data;\n"
+    s = s + "    } else if (__builtin_strcmp(t->kind, \"enum\") == 0) {\n"
+    s = s + "        void* e = *(void**)r->data;\n"
+    s = s + "        long long tag = *(long long*)e;\n"
+    s = s + "        if (tag < 0 || tag >= t->variant_count) { ax_reflect_err_index(\"variant\", tag, t); return; }\n"
+    s = s + "        const struct ax_variantinfo* var = &t->variants[tag];\n"
+    s = s + "        for (long long i = 0; i < var->field_count; i++)\n"
+    s = s + "            if (__builtin_strcmp(var->fields[i].name, name) == 0) f = &var->fields[i];\n"
+    s = s + "        base = e;\n"
+    s = s + "    } else {\n"
+    s = s + "        ax_reflect_err2(\"reflection: reflect_set_field requires a struct or enum, found kind '\", t->kind, \"'\");\n"
+    s = s + "        return;\n"
+    s = s + "    }\n"
+    s = s + "    if (!f) { ax_reflect_err_field(name, t); return; }\n"
+    s = s + "    if (f->type != v->ti) { ax_reflect_err(\"reflection: reflect_set_field value has a different type than the field\"); return; }\n"
+    s = s + "    __builtin_memcpy((char*)base + f->offset, v->data, (unsigned long long)f->type->size);\n"
+    s = s + "}\n"
+    return s
+
+
+def reflect_shims_text(g: Gen) -> string:
+    if g.used_reflect == 0:
+        return ""
+    s = ""
+    i = 0
+    while i < g.rf_boxed.len:
+        id = vec_get(g.rf_boxed, i)
+        ty = vec_get(g.rf_list, id)
+        ct = c_type_name(g, ty)
+        s = s + "static struct ax_reflect* ax_reflect_make_" + str(id) + "(" + ct + " v) {\n"
+        s = s + "    return ax_reflect_box(&ax_ti_" + str(id) + ", (void*)&v);\n"
+        s = s + "}\n"
+        i = i + 1
+    i = 0
+    while i < g.rf_getters.len:
+        id = vec_get(g.rf_getters, i)
+        ty = vec_get(g.rf_list, id)
+        ct = c_type_name(g, ty)
+        s = s + "static long long ax_reflect_get_int_" + str(id) + "(" + ct + " v, char* name) { return ax_ti_get_int(&ax_ti_" + str(id) + ", (void*)&v, name, \"get_field_int\"); }\n"
+        s = s + "static double ax_reflect_get_float_" + str(id) + "(" + ct + " v, char* name) { return ax_ti_get_float(&ax_ti_" + str(id) + ", (void*)&v, name, \"get_field_float\"); }\n"
+        s = s + "static long long ax_reflect_get_bool_" + str(id) + "(" + ct + " v, char* name) { return ax_ti_get_bool(&ax_ti_" + str(id) + ", (void*)&v, name, \"get_field_bool\"); }\n"
+        s = s + "static char* ax_reflect_get_str_" + str(id) + "(" + ct + " v, char* name) { return ax_ti_get_str(&ax_ti_" + str(id) + ", (void*)&v, name, \"get_field_str\"); }\n"
+        i = i + 1
+    return s
+
 def assemble(g: Gen, main_fni: int) -> Gen:
     # checked division borrows the error slot (unreleased, gap D3)
     if g.used_div == 1:
+        g.used_err = 1
+    # Any inspectors raise through the error slot on a tag mismatch
+    if g.used_any == 1:
         g.used_err = 1
     s = "/* Generated by the Aoxn C backend. Do not edit.\n"
     s = s + "   No C standard headers: the runtime surface uses __builtin_* forms\n"
@@ -3221,10 +6905,48 @@ def assemble(g: Gen, main_fni: int) -> Gen:
     # including the generated dict helpers
     if g.used_err == 1:
         s = s + "static long long ax_err_pending = 0;\nstatic char* ax_err_msg = 0;\n\n"
+    if g.used_closure == 1:
+        s = s + "struct ax_closure { void (*fn)(void); void* env; };\n\n"
+    if g.used_gen == 1:
+        s = s + "typedef struct ax_gen ax_gen;\nstruct ax_gen { int (*ax_step)(ax_gen* ax_self, void* ax_out); int ax_state; };\nstatic int ax_gen_step(ax_gen* ax_g, void* ax_out) { return ax_g->ax_step(ax_g, ax_out); }\n\n"
+    # forward-declare trait handle/vtable structs so function prototypes (which
+    # reference trait handles) bind to the file-scope types defined later
+    fi = 0
+    while fi < g.c.tr_name.len:
+        tc = c_ident(g, as_string(vec_get(g.c.tr_name, fi)))
+        s = s + "struct ax_trait_" + tc + ";\nstruct ax_vt_" + tc + ";\n"
+        fi = fi + 1
+    if g.c.tr_name.len > 0:
+        s = s + "\n"
     g = type_defs_text(g)
     if g.err == 1:
         return g
+    g = reflect_defs_text(g)
+    if g.err == 1:
+        return g
     s = s + g.types_text + "\n"
+    i = 0
+    while i < g.gen_defs.len:
+        s = s + as_string(vec_get(g.gen_defs, i))
+        i = i + 1
+    if g.gen_defs.len > 0:
+        s = s + "\n"
+    if g.enum_text != "":
+        s = s + g.enum_text + "\n"
+    if g.rf_text != "":
+        s = s + g.rf_text + "\n"
+    if g.used_any == 1:
+        s = s + "struct ax_any { long long ax_tag; union { long long i; double f; int b; char* s; } ax_v; };\n"
+        s = s + "static struct ax_any* ax_any_new(long long tag) {\n    struct ax_any* a = (struct ax_any*)__builtin_malloc(sizeof(struct ax_any));\n    a->ax_tag = tag; a->ax_v.i = 0;\n    return a;\n}\n"
+        s = s + "static struct ax_any* ax_any_wrap_i(long long x) { struct ax_any* a = ax_any_new(1); a->ax_v.i = x; return a; }\n"
+        s = s + "static struct ax_any* ax_any_wrap_f(double x) { struct ax_any* a = ax_any_new(2); a->ax_v.f = x; return a; }\n"
+        s = s + "static struct ax_any* ax_any_wrap_b(long long x) { struct ax_any* a = ax_any_new(3); a->ax_v.b = (int)x; return a; }\n"
+        s = s + "static struct ax_any* ax_any_wrap_s(char* x) { struct ax_any* a = ax_any_new(4); a->ax_v.s = x; return a; }\n"
+        s = s + "static char* ax_any_tag(struct ax_any* a) {\n    if (a->ax_tag == 1) return \"int\";\n    if (a->ax_tag == 2) return \"float\";\n    if (a->ax_tag == 3) return \"bool\";\n    if (a->ax_tag == 4) return \"string\";\n    return \"unknown\";\n}\n"
+        s = s + "static long long ax_any_int(struct ax_any* a) {\n    if (a->ax_tag != 1) { ax_err_msg = ax_any_tag(a); ax_err_pending = 1; return 0; }\n    return a->ax_v.i;\n}\n"
+        s = s + "static double ax_any_float(struct ax_any* a) {\n    if (a->ax_tag != 2) { ax_err_msg = ax_any_tag(a); ax_err_pending = 1; return 0.0; }\n    return a->ax_v.f;\n}\n"
+        s = s + "static long long ax_any_bool(struct ax_any* a) {\n    if (a->ax_tag != 3) { ax_err_msg = ax_any_tag(a); ax_err_pending = 1; return 0; }\n    return (long long)a->ax_v.b;\n}\n"
+        s = s + "static char* ax_any_str(struct ax_any* a) {\n    if (a->ax_tag != 4) { ax_err_msg = ax_any_tag(a); ax_err_pending = 1; return \"\"; }\n    return a->ax_v.s;\n}\n\n"
     if g.used_concat == 1:
         s = s + "static char* ax_concat(const char* a, const char* b) {\n    long long la = (long long)__builtin_strlen(a);\n    long long lb = (long long)__builtin_strlen(b);\n    char* buf = (char*)__builtin_malloc((unsigned long long)(la + lb + 1));\n    __builtin_memcpy(buf, a, (unsigned long long)la);\n    __builtin_memcpy(buf + la, b, (unsigned long long)lb);\n    buf[la + lb] = 0;\n    return buf;\n}\n\n"
     if g.used_str_i == 1:
@@ -3237,6 +6959,14 @@ def assemble(g: Gen, main_fni: int) -> Gen:
         s = s + "static long long ax_idiv(long long a, long long b) {\n    if (b == 0) { ax_err_msg = \"division by zero\"; ax_err_pending = 1; return 0; }\n    if (a == (-9223372036854775807LL - 1) && b == -1) return a;\n    return a / b;\n}\nstatic long long ax_imod(long long a, long long b) {\n    if (b == 0) { ax_err_msg = \"modulo by zero\"; ax_err_pending = 1; return 0; }\n    if (a == (-9223372036854775807LL - 1) && b == -1) return 0;\n    return a % b;\n}\n\n"
     if g.used_fdiv == 1:
         s = s + "static double ax_fdiv(double a, double b) {\n    if (b == 0.0) {\n        if (a != a) return a;\n        if (a == 0.0) return __builtin_nan(\"\");\n        int neg = (__builtin_signbit(a) != 0) != (__builtin_signbit(b) != 0);\n        return neg ? -__builtin_inf() : __builtin_inf();\n    }\n    return a / b;\n}\n\n"
+    if g.used_bit_pun == 1:
+        s = s + "static long long ax_f2bits(double v) {\n    union { double d; long long i; } u;\n    u.d = v;\n    return u.i;\n}\nstatic double ax_bits2f(long long v) {\n    union { double d; long long i; } u;\n    u.i = v;\n    return u.d;\n}\n\n"
+    if g.used_str_seq == 1:
+        s = s + "#define AX_NOLO (-9223372036854775807LL - 1)\n#define AX_NOHI (-9223372036854775807LL)\nstatic char* ax_str_at(const char* s, long long i) {\n    long long n = (long long)__builtin_strlen(s);\n    if (i < 0) i = i + n;\n    if (i < 0 || i >= n) { char* e = (char*)__builtin_malloc(1); e[0] = 0; return e; }\n    char* buf = (char*)__builtin_malloc(2);\n    buf[0] = s[i];\n    buf[1] = 0;\n    return buf;\n}\nstatic char* ax_str_slice(const char* s, long long lo, long long hi) {\n    long long n = (long long)__builtin_strlen(s);\n    if (lo == AX_NOLO) lo = 0;\n    if (hi == AX_NOHI) hi = n;\n    if (lo < 0) lo = lo + n;\n    if (hi < 0) hi = hi + n;\n    if (lo < 0) lo = 0;\n    if (hi > n) hi = n;\n    if (hi < lo) hi = lo;\n    char* buf = (char*)__builtin_malloc((unsigned long long)(hi - lo + 1));\n    __builtin_memcpy(buf, s + lo, (unsigned long long)(hi - lo));\n    buf[hi - lo] = 0;\n    return buf;\n}\nstatic long long ax_str_in(const char* h, const char* n) {\n    long long lh = (long long)__builtin_strlen(h);\n    long long ln = (long long)__builtin_strlen(n);\n    if (ln == 0) return 1;\n    if (ln > lh) return 0;\n    for (long long i = 0; i + ln <= lh; i++) {\n        long long j = 0;\n        while (j < ln && h[i + j] == n[j]) j++;\n        if (j == ln) return 1;\n    }\n    return 0;\n}\n\n"
+    i = 0
+    while i < g.in_body.len:
+        s = s + as_string(vec_get(g.in_body, i))
+        i = i + 1
     # f-string format helpers: DEFINITIONS in sorted key order (like the
     # Rust emitter's BTreeMap); the names inside them stay first-use ordered
     order = vec_new()
@@ -3271,6 +7001,9 @@ def assemble(g: Gen, main_fni: int) -> Gen:
         i = i + 1
     if g.rep_text.len > 0:
         s = s + "\n"
+    if g.used_reflect == 1:
+        s = s + reflect_helpers_text() + "\n"
+        s = s + reflect_shims_text(g) + "\n"
     if g.used_exit == 1:
         s = s + "void exit(int);\nstatic void ax_exit(long long code) { exit((int)code); }\n\n"
     if g.used_argv == 1:
@@ -3279,7 +7012,53 @@ def assemble(g: Gen, main_fni: int) -> Gen:
     while i < g.protos.len:
         s = s + as_string(vec_get(g.protos, i)) + ";\n"
         i = i + 1
+    i = 0
+    while i < g.raw_proto.len:
+        s = s + as_string(vec_get(g.raw_proto, i)) + "\n"
+        i = i + 1
+    i = 0
+    while i < g.lam_proto.len:
+        s = s + as_string(vec_get(g.lam_proto, i)) + "\n"
+        i = i + 1
+    # comprehension helper prototypes go before their bodies (like Rust): a
+    # nested comprehension may name an outer helper, and every body calls
+    # user functions whose prototypes are in g.protos above.
+    i = 0
+    while i < g.comp_proto.len:
+        s = s + as_string(vec_get(g.comp_proto, i)) + ";\n"
+        i = i + 1
+    if g.comp_proto.len > 0:
+        s = s + "\n"
+    i = 0
+    while i < g.comp_text.len:
+        s = s + as_string(vec_get(g.comp_text, i)) + "\n"
+        i = i + 1
+    if g.comp_text.len > 0:
+        s = s + "\n"
     s = s + "\n"
+    # lambda helpers are emitted after all prototypes so their bodies can call
+    # the surrounding named functions without an implicit declaration
+    i = 0
+    while i < g.raw_text.len:
+        s = s + as_string(vec_get(g.raw_text, i)) + "\n"
+        i = i + 1
+    i = 0
+    while i < g.lam_text.len:
+        s = s + as_string(vec_get(g.lam_text, i)) + "\n"
+        i = i + 1
+    if g.raw_text.len > 0 or g.lam_text.len > 0:
+        s = s + "\n"
+    i = 0
+    while i < g.gen_next_text.len:
+        s = s + as_string(vec_get(g.gen_next_text, i)) + "\n"
+        i = i + 1
+    if g.gen_next_text.len > 0:
+        s = s + "\n"
+    g = trait_defs_text(g)
+    if g.err == 1:
+        return g
+    if len(g.text) > 0:
+        s = s + g.text + "\n"
     i = 0
     while i < g.bodies.len:
         s = s + as_string(vec_get(g.bodies, i)) + "\n"
@@ -3395,6 +7174,14 @@ def gen_emit_object(g: Gen, obj_path: string) -> Gen:
             return gerr(g, "codegen: unsupported clang argument '" + a + "'")
         args = vec_push(args, as_ptr(a))
         i = i + 1
+    # automatic GC: inject the runtime header into this C compile (the emitted
+    # C text is unchanged). Skipped entirely when AOXN_NO_GC=1 or no header
+    # can be located, matching the Rust compiler's fallback.
+    if gc_enabled() == 1:
+        hdr = gc_header_path()
+        if hdr != "":
+            args = vec_push(args, as_ptr("-include"))
+            args = vec_push(args, as_ptr(hdr))
     if g.cpu != "":
         flag = clang_cpu_flag(g.cpu)
         if not clang_arg_safe(flag):

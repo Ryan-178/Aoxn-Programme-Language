@@ -1071,8 +1071,7 @@ fn reflection_c_is_emitted_only_when_used_and_is_deterministic() {
 }
 
 // ===========================================================================
-// 10. stage-2 selfhost boundary: the Rust-only reflection surface is refused
-//    BY NAME by selfhost/parser.ax
+// 10. stage-2 selfhost parity: reflection is implemented by the selfhost too
 // ===========================================================================
 
 struct Ctx {
@@ -1100,18 +1099,16 @@ fn status_code(out: &Output) -> Option<i32> {
     out.status.code()
 }
 
-/// `selfhost/parser.ax` has no reflection: it refuses the two type names
-/// (`TypeInfo`, `ReflectValue`) in a type position and every reflection
-/// builtin call BY NAME, before the generic grammar could read them as
-/// unknown types or an unknown call. The pins are claimed to be VALID Aoxn
-/// for the Rust compiler (so the refusal is a boundary, not a coincidence),
-/// and an ordinary program still compiles through the same stage-2 CLI.
+/// The Aoxn-written compiler implements the reflection surface: every case
+/// below checks cleanly through the real stage-2 CLI and its emitted C is
+/// byte-identical to the Rust reference emitter, and an ordinary program
+/// still compiles through the same stage-2 CLI.
 ///
 /// This test bootstraps the real stage-2 CLI from `selfhost/cli.ax` exactly
 /// like `tests/selfhost_cli.rs` does (stage 1 = Rust-built selfhost CLI;
 /// stage 2 = selfhost CLI built by stage 1).
 #[test]
-fn selfhost_stage2_refuses_reflection_by_name() {
+fn selfhost_stage2_supports_reflection() {
     let Some(clang) = aoxn::find_clang() else {
         assert!(
             std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
@@ -1151,10 +1148,8 @@ fn selfhost_stage2_refuses_reflection_by_name() {
     let stage2 = dir.join(&stage2_name);
     assert!(stage2.is_file(), "stage-2 selfhost CLI was not produced");
 
-    let needle = "runtime reflection (`type_of` / `reflect` / `TypeInfo` / `ReflectValue`) is not supported by the self-hosted compiler";
-    // Every case is a COMPLETE, valid program for the Rust compiler; stage 2
-    // must refuse it by name at the parser (not later as an unknown type /
-    // unknown function in its checker).
+    // Every case is a COMPLETE program that both compilers must accept, and
+    // stage 2's emitted C must equal the Rust reference emitter's output.
     let cases: &[(&str, &str)] = &[
         (
             "typeinfo_ty.ax",
@@ -1193,13 +1188,25 @@ fn selfhost_stage2_refuses_reflection_by_name() {
         let out = ctx.invoke(&stage2, &["check", file]);
         assert_eq!(
             status_code(&out),
-            Some(1),
-            "stage2 check {file} should refuse:\nstdout: {}\nstderr: {}",
+            Some(0),
+            "stage2 check {file} should pass:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(text.contains(needle), "stage2 check {file}: expected the by-name refusal, got: {text}");
+        let stage_run = ctx.invoke(&stage2, &["run", file]);
+        let rust_run = ctx.invoke(&PathBuf::from(env!("CARGO_BIN_EXE_aoxn")), &["run", file]);
+        assert_eq!(status_code(&rust_run), Some(0), "rust run {file}: {}", String::from_utf8_lossy(&rust_run.stderr));
+        assert_eq!(
+            status_code(&stage_run),
+            Some(0),
+            "stage2 run {file}: {}",
+            String::from_utf8_lossy(&stage_run.stderr)
+        );
+        assert_eq!(
+            stage_run.stdout,
+            rust_run.stdout,
+            "stage2 run {file} stdout must match the Rust compiler"
+        );
     }
     // ... and a program without reflection still checks cleanly through stage 2
     std::fs::write(

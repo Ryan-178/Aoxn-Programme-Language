@@ -522,6 +522,8 @@ static, which is what makes the typed getters' return types possible).
 
 ## 6. Stage-2 selfhost boundary
 
+> **Update (2026-12-31):** runtime reflection is now implemented in the selfhost compiler and exercised by `tests/reflection.rs` (stage-1/stage-2 parity). The earlier by-name refusal notes below are historical.
+
 Reflection is **Rust-compiler-only**, like `enum`/`match`/`Any`, tuples,
 comprehensions, `ref`, `with`, sets and the other unreleased gaps.
 `selfhost/parser.ax` refuses it **by name** at the parser, so the stage-2

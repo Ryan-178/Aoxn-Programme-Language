@@ -232,6 +232,31 @@ def TK_LBRACE() -> int:
 def TK_RBRACE() -> int:
     return 75
 
+# keywords added for the full self-host port (unreleased language features)
+def TK_ENUM() -> int:
+    return 76
+
+def TK_MATCH() -> int:
+    return 77
+
+def TK_CASE() -> int:
+    return 78
+
+def TK_YIELD() -> int:
+    return 79
+
+def TK_TRAIT() -> int:
+    return 80
+
+def TK_IMPL() -> int:
+    return 81
+
+def TK_LAMBDA() -> int:
+    return 82
+
+def TK_WITH() -> int:
+    return 83
+
 # ---- helpers ----
 
 def chr_str(c: int) -> string:
@@ -442,6 +467,22 @@ def keyword_kind(word: string) -> int:
         return TK_TRY()
     if word == "except":
         return TK_EXCEPT()
+    if word == "enum":
+        return TK_ENUM()
+    if word == "match":
+        return TK_MATCH()
+    if word == "case":
+        return TK_CASE()
+    if word == "yield":
+        return TK_YIELD()
+    if word == "trait":
+        return TK_TRAIT()
+    if word == "impl":
+        return TK_IMPL()
+    if word == "lambda":
+        return TK_LAMBDA()
+    if word == "with":
+        return TK_WITH()
     return -1
 
 # ---- the main lexer loop ----
@@ -547,6 +588,9 @@ def lex_all(st0: LexState) -> LexState:
                 raw = str_slice(st.src, fstart, st.pos - fstart)
                 st = bump(st)
                 st = emit(st, TK_FSTR(), 0, raw)
+                continue
+            if word == "inf" or word == "nan":
+                st = emit(st, TK_FLOAT(), 0, word)
                 continue
             kw = keyword_kind(word)
             if kw == -1:
