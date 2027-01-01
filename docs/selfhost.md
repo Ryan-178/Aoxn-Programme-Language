@@ -85,6 +85,8 @@ aligned with the Rust CLI. `symbols` records per-file line positions.
   from the Rust compiler; comprehension loop variables may emit an extra
   W001 unused-variable warning; module-alias imports keep bare member names
   visible alongside `alias.member` rewriting.
+- Default parameter values (`def f(a: int, b: int = 3)`) are not parsed by
+  the self-hosted parser; the self-hosted stage reports a parse error.
 - Generators: `generator[ref T]` is type-rejected (runtime ref-generators
   untested), tuple/enum/2-D container generators inherit existing selfhost
   element-type edges, and a few generator diagnostics differ by wording or
