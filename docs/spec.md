@@ -120,7 +120,7 @@ print("apple" < "banana")      # true (byte-wise lexicographic)
   results are heap-allocated. In a GC-enabled build (`aoxn run`/`build`/`test`;
   see [Memory management](#memory-management-unreleased-language-gaps-a3))
   unreachable string blocks are reclaimed conservatively; in GC-free builds
-  (`aoxn c` + manual clang, the selfhost CLI/driver, `AOXN_NO_GC=1`) they are
+  (`aoxn c` + manual clang, or `AOXN_NO_GC=1` on either driver) they are
   never freed. Immutability makes sharing/aliasing sound either way.
 - Strings may appear in struct fields, array elements, parameters, and
   returns; copies share the underlying bytes (safe: immutability).
@@ -233,8 +233,9 @@ zip_sum([1, 2], [3, 4, 5])   # N = 2, M = 3 -> 5
   [References](#references-unreleased)) unifies `T` with the **object** type:
   `def swap[T](a: ref T, b: ref T)` is one body for every type. `T` itself
   never binds to a reference — `id(ref x)` for `def id[T](x: T)` is an error.
-- Stage 2 refuses a second array length parameter and any `where` clause
-  **by name** (Rust-compiler-only; `tests/selfhost_cli.rs`).
+- Multiple array-length parameters and `where` constraints are mirrored in the
+  self-hosted compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`);
+  residual element-type edges are listed in [selfhost notes](selfhost.md).
 
 ## Value semantics (arrays and structs)
 
@@ -396,10 +397,12 @@ def main() -> int:
   the crate must be a **single file** (`mod name;` and `include!` are
   rejected). rustc is an optional toolchain located via `AOXN_RUSTC` -> PATH
   -> `~/.cargo/bin`. Errors report stage `parse` (scan) or `cc` (rustc).
-- Like CSS assets, the bindings are ordinary externs by codegen time, so
-  there is no self-host mirror obligation; the self-hosted CLI does not
-  resolve `.rs` imports. See [`rust-interop.md`](rust-interop.md) for the full
-  reference (ABI table, linking, the native-static-libs note, caching).
+- `.rs` bridge imports are resolved by both compilers: the loader scans the
+  file and synthesizes one extern per export. The self-hosted CLI builds the
+  rustc staticlib on `build`/`run` with the documented edges — the staticlib
+  cache is keyed by source path, native-static-libs `-l` extraction and some
+  duplicate-extern/type-mapping edges are not diagnosed. See
+  [`rust-interop.md`](rust-interop.md) and [selfhost notes](selfhost.md).
 
 ## Bindings
 
@@ -474,8 +477,9 @@ def fib(n: int) -> int:
 - **Default parameter values (v0.51.0)** — `def f(a: int, b: int = 3)`. The
   default is **materialized by the call site**: the C prototype keeps every
   parameter, and a call that omits a trailing one emits its default in its
-  place. A program that spells no default therefore emits byte-identical C,
-  which is why the feature needed no `selfhost/` mirror.
+  place. Default parameters are still a self-host edge: the self-hosted
+  compiler does not parse them (see [selfhost notes](selfhost.md)); a program
+  that spells no default therefore emits byte-identical C on both stages.
   - A defaulted parameter may not be followed by a plain one (Python's rule,
     and the only way "which argument am I?" has one answer).
   - A default may not name a parameter: it is written into the call, where
@@ -630,10 +634,9 @@ spellings are literals; `Inf`/`NaN` stay ordinary identifiers (the stdlib
 defines functions under those names), and no program in the repository used
 `inf`/`nan` as a variable. Together with `to_bits`/`from_bits` (see Builtins)
 these are the missing primitives the numeric libraries needed: the language
-now builds and inspects any IEEE-754 value without an `extern def`. The
-self-hosted compiler refuses both words **by name** (`NONFINITE_UNSUPPORTED`
-in `selfhost/parser.ax`), so stage 2 never disagrees with stage 1 about what
-they mean.
+now builds and inspects any IEEE-754 value without an `extern def`.
+`inf`/`nan` are lexed as float literals and mirrored in the self-hosted
+compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`).
 
 - `and`/`or`/`not` and `&&`/`||`/`!` are synonyms. `and`/`or` short-circuit.
 - `True`/`False` and `true`/`false` are synonyms.
@@ -778,8 +781,8 @@ integer can be reclaimed; pin it (`ax_gc_pin_ll`) or register it
 (`ax_gc_root_add_ll`), or keep a scanned reference. Unaligned pointer copies in
 scanned memory are found by byte-stride scanning, but the GC cannot tell a
 pointer from an integer that merely looks like one (conservative retention).
-GC-free builds (`aoxn c` + manual clang, selfhost, `AOXN_NO_GC=1`) have no
-collector and keep the old never-freed behaviour. See
+GC-free builds (`aoxn c` + manual clang, or `AOXN_NO_GC=1` on either driver)
+have no collector and keep the old never-freed behaviour. See
 [Memory management](#memory-management-unreleased-language-gaps-a3).
 
 ## Error channel (v0.39.0)
@@ -889,9 +892,9 @@ items uses the heap instead, and the stdlib ships what that needs:
   growth.
 
 `Vec` stays the slot container: it is what `bisect`, `heapq`, `collections`
-and `itertools` are built on, and what the self-hosted compiler can compile.
-`TVec` is Rust-compiler-only — it is written with `sizeof`, `addr_of` and
-`ref`.
+and `itertools` are built on. `TVec` (`sizeof`, `addr_of`, `ref`) is mirrored
+in the self-hosted compiler; generics-instantiated concrete `ref` paths and a
+few other edges are documented in [selfhost notes](selfhost.md).
 
 Indexing into any of these is unchecked, exactly like array indexing in the
 language (`tvec_to_array` copies exactly N elements, so the vector must hold
@@ -1134,9 +1137,10 @@ def main() -> int:
   runtime type `struct ax_closure { void (*fn)(void); void* env; }` is emitted
   only when a program mentions a closure, so closure-free programs emit
   byte-identical C. The text is reproducible across processes.
-- Rust-compiler-only: `selfhost/parser.ax` refuses `lambda` and
-  `closure(...) -> ...` **by name**; stage 2 never parses them as ordinary
-  identifiers.
+- Closures and lambdas are mirrored in the self-hosted compiler; residual
+  edges are deep Any unwrapping, set-index iteration, untyped-lambda
+  inference, and closure combos with `| None`/tuples/generics
+  (`tests/closures.rs`, `tests/selfhost_cli.rs`; [selfhost notes](selfhost.md)).
 
 ## Dictionaries (v0.40.0)
 
@@ -1214,9 +1218,9 @@ def area(s: Shape) -> float:
 - Representation: `struct ax_enum_<Name>*` with a tag word and a union of
   per-variant payload structs; one generated factory `ax_enum_<Name>_<Var>`
   per variant. The tags are the declaration-order indices.
-- Stage 2 has no `enum`/`match`/`case` keywords and refuses all three
-  **by name** (`tests/selfhost_cli.rs`). A program without enums emits
-  byte-identical C.
+- `enum`/`match`/`case` are mirrored in the self-hosted compiler
+  (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`). A program without
+  enums emits byte-identical C.
 
 ## `Any`: a runtime-tagged box (unreleased)
 
@@ -1238,7 +1242,8 @@ print(any_int(a))            # unboxes; a wrong tag raises (catchable)
   struct field; it is a handle like every other heap value.
 - Representation: `struct ax_any*` (tag + union payload); the helpers are
   emitted only when an `Any` appears, so a program without `Any` emits
-  byte-identical C. Stage 2 refuses the `Any` type **by name**.
+  byte-identical C. `Any` is mirrored in the self-hosted compiler; deep Any
+  unwrapping is a documented residual edge.
 
 ## Reflection (unreleased, language-gaps A4)
 
@@ -1303,9 +1308,10 @@ Limits: no dynamic construction from metadata (`new_instance`), no global type
 enumeration, no locals/parameter-name/default/closure-capture reflection, no
 field-offset builtin, no downcast/type test beyond `type_kind` and descriptor
 equality; `get_field_*`/`set_field_*` cover plain struct scalar fields only.
-Rust-compiler-only: stage 2 refuses `TypeInfo`/`ReflectValue` types and all
-reflection builtin calls **by name** (`selfhost/parser.ax`,
-`tests/reflection.rs`). Metadata tables/helpers are emitted only when
+Reflection is mirrored in the self-hosted compiler (`tests/reflection.rs`,
+`tests/selfhost_cli.rs`); the residual edge is positional aggregate
+initializers (C uses them in place of designated initializers; same field
+order and runtime behavior). Metadata tables/helpers are emitted only when
 reflection is used, so reflection-free programs emit byte-identical C. See
 `docs/reflection-notes.md` for the complete API and boundaries.
 
@@ -1343,8 +1349,9 @@ d = set_diff(a, b)           # new set {10}; all three keep insertion order
   handle shares the set. Lookup is O(1) average through a per-type
   open-addressing index; insertion order is the iteration order.
 - Every runtime helper (`ax_set_*`) is emitted only when a set appears, so a
-  program without one emits byte-identical C. The self-hosted compiler
-  refuses `set[` and set literals **by name**.
+  program without one emits byte-identical C. `set[T]` and set literals are
+  mirrored in the self-hosted compiler (`tests/selfhost_cli.rs`,
+  `tests/c_emitter_parity.rs`).
 
 ## Tuples (unreleased)
 
@@ -1380,9 +1387,10 @@ def main() -> int:
 - Representation: a generated C struct whose name derives from the element
   type tokens (e.g. `ax_tuple_ui_s` for `(int, string)`), so copy semantics
   and the aggregate ABI are C's own and the emitted text is deterministic.
-- The self-hosted compiler does not parse tuple syntax (its stage-2 parser
-  reports a clean parse error); tuple-free programs emit unchanged C, so the
-  fixed point is unaffected.
+- Tuples and multiple assignment are mirrored in the self-hosted compiler
+  (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`); tuple/enum/2-D-container
+  generators inherit the documented element-type edges. Tuple-free programs
+  emit unchanged C, so the fixed point is unaffected.
 
 ## Comprehensions (unreleased)
 
@@ -1422,9 +1430,11 @@ ks = {k: 1 for k in d}                    # a dict iterates its KEYS
   enclosing statement's check hops to the handler.
 - The helper names derive from a counter and captured locals are sorted by
   name, so the C text is reproducible across processes (no addresses).
-- The self-hosted compiler does not parse `for` inside a display and reports
-  a clean parse error; programs without comprehensions emit unchanged C, so the
-  fixed point is unaffected.
+- List/dict comprehensions are mirrored in the self-hosted compiler
+  (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`); comprehension loop
+  variables may emit an extra W001 unused-variable warning on stage 2.
+  Programs without comprehensions emit unchanged C, so the fixed point is
+  unaffected.
 
 ## Generators (unreleased, language-gaps C3)
 
@@ -1489,8 +1499,11 @@ def main() -> int:
   locals + persistent loop state), step function `ax_gen_step_<c>` with
   `switch(state)`/`goto resume_k`, entry point kept as the factory returning
   `ax_gen*`; loop state lives in the frame. Runtime helpers are emitted only
-  when generators exist, so non-generator C is byte-identical. Rust-only:
-  stage 2 refuses `generator[` and `yield` by name. Boundaries: no `send()`,
+  when generators exist, so non-generator C is byte-identical. Generators are
+  mirrored in the self-hosted compiler (`tests/generators.rs`,
+  `tests/selfhost_cli.rs`); residual edges: `generator[ref T]` is type-rejected,
+  tuple/enum/2-D-container generators inherit element-type edges, and a few
+  diagnostics differ by wording or one column. Boundaries: no `send()`,
   `yield from`, generator expressions, comprehensions over generators or
   explicit `close`; an unreachable frame is reclaimable by the automatic GC in
   GC-enabled builds (never in GC-free builds), but there is no finalizer to run
@@ -1603,13 +1616,10 @@ def main() -> int:
   pointer, every use of a reference is `(*r)`, and a `ref` argument is `&obj`.
   There is no runtime and no generated identifier, so a program that does not
   use `ref` emits byte-identical C.
-- **The self-hosted compiler refuses references by name** (they are
-  Rust-compiler-only, like tuples and comprehensions). `ref` is
-  identifier-led, so a generic parse error would miss the one program that
-  also declares a variable called `ref` (`r = ref x` would read as `r = ref`
-  plus a stray `x`); the stage-2 parser rejects `ref T` and `ref x` with
-  their own message instead. `tests/selfhost_cli.rs` pins the refusal in both
-  stages, and a program that merely uses the word as a name compiles to the
+- References are mirrored in the self-hosted compiler (`tests/selfhost_cli.rs`,
+  `tests/c_emitter_parity.rs`); generics-instantiated concrete `ref` paths and a
+  few other edges are documented in [selfhost notes](selfhost.md). `ref` is
+  identifier-led: a program that merely uses the word as a name compiles to the
   same C in both compilers.
 
 ## Methods (unreleased)
@@ -1662,9 +1672,8 @@ def main() -> int:
   emits an ordinary call with the receiver as argument 0 (coerced, `ref`
   eligible, omitted trailing defaults filled). No new runtime, no helper, and a
   program without methods emits byte-identical C.
-- The selfhost parser refuses `def Type.name` and `p.name(...)` **by name**
-  (stage 2 has no method layer; `tests/selfhost_cli.rs` pins both refusals and
-  that Rust accepts the same source).
+- Struct methods are mirrored in the self-hosted compiler
+  (`tests/classes_traits.rs`, `tests/selfhost_cli.rs`).
 
 ## Traits and interfaces (unreleased, language-gaps C4)
 
@@ -1734,10 +1743,10 @@ def main() -> int:
   is never freed), like other handles. See
   [Memory management](#memory-management-unreleased-language-gaps-a3).
 - C vtable/box/shim/dispatch helpers are emitted only when traits/impls are
-  declared, so programs without traits emit byte-identical C. Rust-only:
-  `selfhost/parser.ax` refuses `trait`/`impl` by name (and `where` by its
-  existing refusal). Tests: `tests/classes_traits.rs` (13, incl. real stage-2
-  refusals and a no-trait-machinery C pin). Boundaries: no classes,
+  declared, so programs without traits emit byte-identical C. Traits/impl are
+  mirrored in the self-hosted compiler, with static `where` and dynamic
+  vtable dispatch (`tests/classes_traits.rs`, `tests/selfhost_cli.rs`,
+  `tests/c_emitter_parity.rs`). Boundaries: no classes,
   inheritance, default method bodies, downcasts, trait subtyping, generic
   trait methods, associated types, or traits for enums/scalars. See
   `docs/classes-traits-notes.md`.
@@ -1794,8 +1803,8 @@ def main() -> int:
   `call_map`). `compute_fn_raises` records a `#op_<name>` wildcard for every
   overloaded operator so a raising implementation still propagates; a program
   that uses no overload emits byte-identical C.
-- Stage 2 refuses operator methods by name (they are dotted `def` methods,
-  same refusal as Methods).
+- Operator overloading is mirrored in the self-hosted compiler alongside
+  struct methods (`tests/classes_traits.rs`, `tests/selfhost_cli.rs`).
 
 ## `with` statements (unreleased)
 
@@ -1841,8 +1850,8 @@ def main() -> int:
   contributes that verdict to the enclosing function's all-paths-return /
   unreachable-statement checks. No runtime helper; a program without `with`
   emits byte-identical C.
-- Stage 2 has no `with` keyword (its lexer keeps `with` an identifier) and
-  refuses a statement that begins with `with` **by name** (`tests/selfhost_cli.rs`).
+- `with` cleanup is mirrored in the self-hosted compiler
+  (`tests/selfhost_cli.rs`, `tests/pipeline.rs`).
 
 ## Platform query
 
@@ -1862,10 +1871,62 @@ stays byte-identical by construction.
 
 ## Memory management (unreleased, language-gaps A3)
 
+### Value copy vs shared handles
+
+Assignment, parameter passing and returns **copy** the value by default; there
+is no default reference semantics. The split is:
+
+- **Copied by value (no shared heap):** `int`, `float`, `bool`, `string`
+  (immutable bytes; copies share the underlying bytes safely), fixed arrays
+  `[T; N]`, structs, tuples, nullables `T | None`, raw function pointers
+  `fn(...) -> ...`, and `ref T` bindings/parameters.
+- **Shared heap handles (copies the handle, aliases the payload):** `dict[V]`,
+  `set[T]`, `enum` tagged unions, `Any` scalar boxes, closure environments,
+  generator frames, trait-typed boxes (`vtable* + copied value`), and
+  `ReflectValue` boxes. `Vec`/`TVec`/`StrBuf` buffers are handles too: an inner
+  vector read out of an outer one is a copy of its handle, and the caller
+  writes the handle back after a mutation that can reallocate.
+
+A copied struct or array never aliases the original; two copies of a handle
+do. `b = a` on a handle still shares the block; the only deliberate ways to
+reach an existing object are `addr_of(x)` (raw address for the load/store
+builtins) and a `ref T` parameter or binding.
+
+### References: no borrow checker, non-escaping and initialized
+
+`ref` is an explicit, non-escaping alias to one live object. There is **no
+borrow checker, no ownership system and no move semantics**: a `ref` is not
+tracked for aliasing or lifetime beyond its scope. The checker guarantees only
+two things: the reference cannot escape the call it was passed into or the
+function it was bound in (it cannot be stored, returned, or held by a
+closure), and every use is definitely preceded by binding (the bound set is
+tracked through `if`/`else`, loops and `try`). Indexing through a reference is
+unchecked; `addr_of` performs no lifetime check. See [References](#references-unreleased).
+
+### Unchecked memory and defined edge cases
+
+- **Arrays and raw memory are unchecked.** Out-of-bounds array indexing, and
+  the raw-memory load/store builtins (`as_ptr`, `store_i64`, `store_u8`, ...)
+  on a bad address, are undefined behaviour, exactly as in C. There are no
+  runtime bounds checks.
+- **Strings are bounds-clamped.** `s[i]` out of range returns the empty string;
+  slices clamp to the bounds and may have open ends. Strings are immutable
+  NUL-terminated byte buffers; this clamping applies to the string builtins
+  only, not to raw addresses.
+- **Integers wrap.** Signed integer overflow wraps two's-complement (clang
+  `-fwrapv`); it is specified behavior, not undefined. Division by zero and
+  modulo by zero raise through the ordinary error slot; `MIN / -1` wraps to
+  `MIN` and `MIN % -1` is 0.
+- `TVec` element addresses expire on the next growth; `std/arena` pointers
+  used after reset/close are undefined.
+
+### Automatic GC (default, conservative mark-sweep)
+
 Aoxn has **automatic memory reclamation** for ordinary programs built by the
-Rust compiler. `aoxn run`, `aoxn build` and `aoxn test` compile the generated C
-with a header-only conservative mark-sweep GC runtime (`runtime/aoxn_gc.h`)
-injected through clang `-include`; the emitted C text is unchanged. The runtime
+Rust or selfhost driver with the header injected. `aoxn run`, `aoxn build` and
+`aoxn test` compile the generated C with a header-only conservative mark-sweep
+GC runtime (`runtime/aoxn_gc.h`) injected through clang `-include`; the emitted
+C text is unchanged. The runtime
 redirects generated-code and stdlib `malloc`/`realloc`/`free`/`calloc` sites to
 the collector, so strings (`+`, f-strings, `str()`, `s[i]`, slices, ...),
 `dict`/`set`/enum/`Any` handles, closure environments, generator frames, trait
@@ -1905,11 +1966,23 @@ automatic at `max(2 × live bytes, 1 MiB)` and may be requested explicitly with
 - **No finalizers or weak references.** `with`, `Arena.close`, `vec_free`,
   `tvec_free` and other explicit cleanup still run. A dropped generator handle
   can have its frame reclaimed without pending `with` cleanup running.
-- **Build paths without GC.** `aoxn c` output compiled manually, binaries built
-  by the selfhost CLI/driver, and `AOXN_NO_GC=1` builds do not inject the
-  header and retain the old malloc/free (never-freed) behaviour. The emitted C
-  text is identical across all paths, so emitter parity and the selfhost fixed
-  point are unaffected.
+
+### GC-free build paths
+
+The header injection is mirrored by both compiler drivers: the Rust CLI and the
+selfhost CLI/driver (`selfhost/codegen.ax`) inject the same header by default.
+A build is GC-free only on one of the explicit paths:
+
+- `aoxn c` output compiled by hand with clang (the printed C carries no
+  header);
+- `AOXN_NO_GC=1`, on either the Rust or the selfhost driver;
+- a selfhost-built binary only when it was built with that opt-out (the
+  selfhost default build injects the header, like the Rust CLI).
+
+GC-free builds retain the old malloc/free (never-freed) behaviour. The emitted C
+text is identical across all paths, so emitter parity and the selfhost fixed
+point are unaffected.
+
 - **Not a memory-safety guarantee.** Use-after-free, double-free, freeing or
   reallocating an interior pointer, wrong FFI declarations, out-of-bounds array
   indexing and unchecked raw memory remain undefined behaviour. The GC is
@@ -1917,16 +1990,28 @@ automatic at `max(2 × live bytes, 1 MiB)` and may be requested explicitly with
   Linux before glibc 2.34 weak pthread symbols may be unavailable and the
   collector declines to sweep (it still allocates but never collects);
   unsupported targets likewise degrade to never collecting.
-- **Arena remains opt-in.** `stdlib/arena` is a deterministic region allocator
-  with `with arena_new() as a:` / `arena_reset`; it is unchanged and remains
-  useful for known-boundary memory and GC-free builds. GC never makes a pointer
-  used after `arena_reset`/`Arena.close` valid.
 
-This closes language-gaps A3 for ordinary single-threaded Rust-built programs
-**with these boundaries**, not as a claim that all memory is fully managed.
+### Arena
+
+`stdlib/arena` remains an opt-in deterministic region allocator with
+`with arena_new() as a:` / `arena_reset`; it is unchanged and remains useful
+for known-boundary memory and GC-free builds. GC never makes a pointer used
+after `arena_reset`/`Arena.close` valid.
+
+This closes language-gaps A3 for ordinary single-threaded programs built by
+either driver **with these boundaries**, not as a claim that all memory is
+fully managed.
 See [gc notes](gc-notes.md) for the design and test evidence.
 
 ## Tooling contract (AI-native)
+
+This section states the CLI as a verifiable machine contract: the report
+schema, the identifiers a caller may rely on, the determinism guarantees, and
+the exit codes. Each commitment cites the existing entry point or test that
+pins it; `tests/tooling_contract.rs` drives the compiled `aoxn` binary
+(`CARGO_BIN_EXE_aoxn`) for the black-box pins.
+
+### Commands (file-driven, non-interactive)
 
 - `Aoxn build file.ax [-o out] [--O0|--O1|--O2|--O3]` — native executable
   (O3 default: the level selects the clang `-O` used to compile the generated C).
@@ -1944,16 +2029,138 @@ See [gc notes](gc-notes.md) for the design and test evidence.
   `SUMMARY files=N failed_suites=M`; a suite that will not compile stops the
   run. Discovery reads the AST only — `check`-like, no clang needed; the
   entry is imported by absolute path, so the file may also declare `main`.
-  Rust CLI only: the selfhost loader does not resolve selective imports.
-- `Aoxn c file.ax` — print the generated C text (v0.29.0: the C-emitting
-  backend is the only backend; `Aoxn ir` is kept as a deprecated alias). The
-  printed text does not contain the injected GC runtime header and compiling it
-  by hand stays GC-free.
+  Evidence: `src/testcmd.rs`, `tests/pipeline.rs`.
+- `Aoxn check <file.ax> [--json]` — run the pipeline through codegen and discard
+  the C text; the product is the diagnostics and the exit code. Never invokes
+  clang or rustc. Evidence: `src/main.rs::cmd_check`, `tests/tooling_contract.rs`.
+- `Aoxn c <file.ax> [--json]` — print the generated C text (v0.29.0: the
+  C-emitting backend is the only backend; `Aoxn ir` is kept as a deprecated
+  alias). The printed text does not contain the injected GC runtime header and
+  compiling it by hand stays GC-free. Evidence: `src/main.rs::cmd_c`,
+  `tests/c_emitter_parity.rs`, `tests/tooling_contract.rs`.
+- `Aoxn symbols <file.ax> [--json]` — list top-level declarations, signatures,
+  positions and imports; runs the loader and parser only, no typecheck, no
+  codegen, no clang. Evidence: `src/symbols.rs`, `tests/symbols.rs`,
+  `tests/tooling_contract.rs`.
 - `Aoxn doctor [--json] [--no-smoke]` (v0.30.0) — report the install root,
   the stdlib, the resolved clang and its version, then compile and run a
   one-line program that imports the stdlib; exit code 0 means the toolchain
-  works. `--json` is the machine-readable form.
+  works. `--json` is the machine-readable form. Evidence: `src/doctor.rs`.
 - `Aoxn version` — the compiler version.
+
+The compiler never reads source from stdin and never prompts; every input is a
+file argument. A closed/empty stdin is the normal batch mode. Evidence:
+`tests/tooling_contract.rs` (check/c/symbols run with an empty piped stdin).
+
+### Diagnostic JSON report schema
+
+With `--json`, every command that can report diagnostics emits one report
+document on **stderr**:
+
+```text
+{"ok": <bool>, "errors": [<Diag>], "warnings": [<Diag>]}
+```
+
+Each `<Diag>` object has exactly these fields:
+
+| Field | Type | Value |
+|---|---|---|
+| `stage` | string | One of the stable tokens: `lex`, `parse`, `type`, `internal`, `link`, `io`, `asset`, `cc`. |
+| `severity` | string | `"error"` or `"warning"`. |
+| `code` | string or `null` | Stable machine-readable tag for the diagnostic (e.g. `"W001"` for an unused binding); `null` when the diagnostic is unclassified. |
+| `file` | string | Source file path as registered in the compilation; `""` for positionless compiler/link/cc-stage diagnostics. |
+| `line` | int | 1-based source line; `0` when the diagnostic carries no source position. |
+| `col` | int | 1-based source column; `0` when positionless. |
+| `message` | string | Human-readable description; JSON-escaped. Not a stable machine contract (see below). |
+
+- `ok` is `true` exactly when `errors` is empty; `warnings` never flip it to
+  `false`. The document is printed on success too (with an empty `errors`
+  array), so a caller never has to parse human text to learn the outcome.
+- Stream placement: for `check`, `c`, `build`, `run`, `test` and `doctor`, the
+  report goes to **stderr**; stdout holds the command's product (C text, symbol
+  document, executable path, or the child program's stdout). For `symbols`,
+  the success document (`{"symbols": [...]}`) goes to **stdout**; a failure
+  report still goes to stderr. Evidence: `src/lib.rs::report_to_json`,
+  `src/main.rs`, `tests/symbols.rs`, `tests/selfhost_cli.rs`,
+  `tests/tooling_contract.rs`.
+- `--json` is accepted by `check`, `c`, `symbols`, `build`, `run`, `test` and
+  `doctor`; without the flag the same diagnostics are printed as human text on
+  stderr.
+
+### Stable identifiers vs prose
+
+- Stable across releases and across compiler stages: the eight `stage` tokens,
+  the two `severity` values, and warning `code` tags (`W001` unused binding;
+  new tags are added, not renamed). A tool should match on `stage`,
+  `severity` and `code`, not on message text.
+- Not a stable contract: diagnostic wording, file prefixes, and some column
+  offsets. The self-hosted stage may phrase a few diagnostics differently or
+  report a column off by one for the documented edges (see
+  [selfhost notes](selfhost.md)). Error `code` is `null` for the majority of
+  errors today; callers must tolerate `null`.
+- Evidence: `src/lib.rs::Diag`, `src/typecheck.rs` (W001),
+  `tests/tooling_contract.rs` (schema field presence and `ok` true/false pins).
+
+### Determinism and reproducible C output
+
+- The emitted C text is deterministic: it contains no process addresses,
+  timestamps, random seeds, or hash-map iteration order. Helper, enum and
+  struct names derive from source and first-use order; captured locals are
+  sorted by name; the report and C text do not embed addresses.
+- The same source compiled twice produces byte-identical C, and two separate
+  compiler processes produce the same bytes. The C text is independent of the
+  chosen clang optimization level (the level only selects compiler flags).
+- Evidence: `tests/reflection.rs`
+  (`reflection_c_is_emitted_only_when_used_and_is_deterministic`, in-process
+  byte equality), `tests/c_emitter_parity.rs` (Rust emitter vs self-hosted
+  emitter byte parity on the common subset), `tests/pipeline.rs` (ordered
+  helpers and iteration pins), and `tests/tooling_contract.rs` (two CLI
+  processes, `c` stdout byte-for-byte identical).
+
+### `symbols` JSON structure
+
+`aoxn symbols <file> --json` emits one document on stdout:
+
+```text
+{"symbols": [<Symbol>]}
+```
+
+Each `<Symbol>` object:
+
+| Field | Type | Value |
+|---|---|---|
+| `kind` | string | `"function"` or `"struct"`. |
+| `name` | string | Declaration name (struct or function). |
+| `signature` | string | Source-text signature, e.g. `def f(a: int) -> int`. |
+| `file` | string | File the declaration lives in (an import reports its own file). |
+| `line` | int | 1-based definition line. |
+| `column` | int | 1-based definition column. |
+| `end_line` | int | Last line of the declaration; equals `line` for one-liners. |
+| `ret` | string | Declared return type, including `"void"`; empty for structs. |
+| `extern` | bool | `true` for `extern def`; declared here, implemented in C. |
+| `params` | array | `[{"name": <string>, "type": <string>}]`; empty for structs. |
+| `fields` | array | `[{"name": <string>, "type": <string>}]`; empty for functions. |
+
+A file with no top-level declarations emits `{"symbols":[]}`. Evidence:
+`src/symbols.rs`, `tests/symbols.rs`, `tests/tooling_contract.rs` (required
+fields present on a function and a struct).
+
+### Exit codes and batch behavior
+
+| Code | Meaning |
+|---|---|
+| `0` | Success. Warnings are allowed; the JSON report has `ok: true`. |
+| `1` | A diagnostic stopped the pipeline (`lex`/`parse`/`type`/`io`/`asset`/`cc`/`link`); the report has `ok: false`. A test suite that fails, or a test directory with no `test_*.ax`, also exits 1. |
+| `2` | Usage error: missing input file, unknown command or flag, more than one source path, or a malformed option. Reported as prose on stderr, without a JSON report document. |
+
+- `Aoxn test` walks a directory byte-sorted, continues past failing suites,
+  and exits 1 if any suite failed; `SUMMARY files=N failed_suites=M` is the
+  batch verdict.
+- Evidence: `tests/symbols.rs` (0/1/2 pins), `tests/selfhost_cli.rs` (usage
+  exit 2), `tests/tooling_contract.rs` (exit code per command).
+
+### Build cache and compile options
+
 - Optimization levels: `--O3` (default), `--O2`, `--O1`, `--O0` select the
   clang `-O` level used to compile the generated C. The **C text itself is
   level-independent** - the level only picks compiler flags. `--O1` roughly
@@ -1975,10 +2182,6 @@ See [gc notes](gc-notes.md) for the design and test evidence.
   compile and link (`run` executes the cached exe; `build` copies it to the
   `-o` destination). Any source or option change is a miss; output is
   identical to a fresh compile either way.
-- `--json` - the machine-readable report:
-  `{"ok":true|false,"errors":[{"stage","severity","code","file","line","col","message"}],"warnings":[…]`.
-  Printed on success too (with an empty `errors` array), so a caller never has
-  to parse human text to learn the outcome.
 - `--clang-arg <flag>` (repeatable, v0.42.0) - forward a flag verbatim to
   **every** clang invocation, compile and link alike: `-g` for debug info,
   `-fsanitize=undefined` for the UB the language leaves unchecked,
@@ -1998,9 +2201,6 @@ See [gc notes](gc-notes.md) for the design and test evidence.
   `AOXN_NO_GC=1` - opt out of GC runtime injection; `AOXN_GC_RUNTIME=<path>` -
   use an alternate GC runtime header (development).
 
-Diagnostics stages: `lex`, `parse`, `type`, `internal`, `link`, `io`, `asset`,
-`cc`.
-
 ## C interoperability and verification
 
 The C backend is not a C source importer or a general C header binding generator.
@@ -2012,14 +2212,19 @@ calls are not a public promise of arbitrary C aggregate interoperability.
 
 Direct Rust-emitter/self-hosted-emitter C-text comparison and the cross-stage
 self-host fixed point test different things. Exact parity is limited to the
-explicitly tested common subset; selfhost does not yet emit dict, None, function
-pointers or exceptions, nor implement parameter defaults or namespace bindings.
+explicitly tested common subset (`tests/c_emitter_parity.rs`). The self-hosted
+compiler mirrors `None`/nullable, `dict`, function pointers, exceptions,
+namespace/selective/aliased imports and the other features listed in
+[selfhost notes](selfhost.md); the remaining selfhost gaps are package-manager
+commands, CSS assets/`--emit-assets`/`--tailwind`, single-source CLI
+invocation, and the `.rs`/reflection/generator/diagnostic edges listed there.
+Parameter defaults are not parsed by the self-hosted stage.
 See [C compatibility and emitter parity](c-compatibility.md) for the mapping,
 intentional semantic differences, tests and limits. This does not change the
 language's existing unsafe-memory or FFI contract.
-The Rust compiler injects the GC runtime header at compile time (`-include`),
-not into the emitted C; `aoxn c`/manual-clang and selfhost-built binaries are
-GC-free, and the FFI ownership/rooting rules are in
+The GC runtime header is injected at compile time (`-include`), not into the
+emitted C, by both the Rust and selfhost drivers; `aoxn c`/manual-clang and
+`AOXN_NO_GC=1` builds are GC-free, and the FFI ownership/rooting rules are in
 [Memory management](#memory-management-unreleased-language-gaps-a3).
 
 ## Platform support
@@ -2085,18 +2290,17 @@ Ordered by how much they cost the language's Python parity.
    selfhost compiler with byte-identical C. Raw newlines are accepted inside
    string literals, so multi-line f-strings work in both front ends.
 6. ~~Memory~~ — **automatic conservative mark-sweep GC shipped (unreleased,
-   language-gaps A3)** for ordinary single-threaded programs built by the Rust
-   compiler (`aoxn run`/`build`/`test`); `AOXN_NO_GC=1` opts out, and
+   language-gaps A3)** for ordinary single-threaded programs built by either
+   compiler driver (`aoxn run`/`build`/`test`); `AOXN_NO_GC=1` opts out, and
    `stdlib/arena` remains an opt-in deterministic region allocator. GC-free
-   builds (`aoxn c` + manual clang, selfhost) keep the old never-freed
-   behaviour, and the documented conservative/thread/FFI boundaries apply (see
-   §Memory management). String interning is not part of this.
+   builds (`aoxn c` + manual clang, or `AOXN_NO_GC=1` on either driver) keep the
+   old never-freed behaviour, and the documented conservative/thread/FFI
+   boundaries apply (see §Memory management). String interning is not part of this.
 7. Standard library expansion: containers, IO, crypto — the module-by-module
    plan (all 31 Python stdlib modules, batched and feasibility-rated, plus the
    15 third-party libraries in §5) is in `docs/stdlib-todo.md`; its §5 lists the
    language-level constraints each module runs into (the self-host critical
-   path, argv, the int-only `Vec`, the absence of `enum`/tagged unions, and the
-   missing `inf`/`nan` literals). **`docs/language-gaps.md` is the companion**:
+   path, argv, and the int-only `Vec`). **`docs/language-gaps.md` is the companion**:
    it maps every gap in this roadmap to the libraries it blocks, the files a
    change would touch, its cost, and a ranked order for closing them.
    **The first 13 modules landed in v0.44.0** (math, time, datetime, calendar,
@@ -2121,6 +2325,6 @@ Ordered by how much they cost the language's Python parity.
    `for`/`next`), **traits/interfaces** (unreleased, C4 residual: `trait` +
    `impl`, static `where` and dynamic dispatch) and **automatic GC**
    (unreleased, A3: injected conservative mark-sweep for ordinary
-   single-threaded Rust-built programs; see §Memory management). Decorators,
+   single-threaded programs built by either driver; see §Memory management). Decorators,
    classes/inheritance/default trait methods, a precise/moving GC and
    multi-threaded automatic collection remain open.
