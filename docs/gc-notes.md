@@ -7,8 +7,8 @@ conservative mark-sweep GC (`runtime/aoxn_gc.h`) injected via clang
 `-include`, so unreachable strings, containers and cycles are reclaimed
 automatically; `AOXN_NO_GC=1` opts out. The collector is conservative and
 non-moving, scans only the owner thread's stack/registers and other declared
-roots, and does not cover `aoxn c` + manual clang, selfhost-built binaries or
-multi-threaded automatic collection. `stdlib/arena` remains available as an
+roots, and does not cover `aoxn c` + manual clang and `AOXN_NO_GC=1` builds,
+or multi-threaded automatic collection. `stdlib/arena` remains available as an
 opt-in deterministic region allocator (§4). "A3 closed" is **not** a claim that
 every byte is fully managed.
 
@@ -28,25 +28,25 @@ stay byte-exact.
 
 ## 1. Automatic GC: how it is wired in
 
-### Compile-time injection (Rust compiler only)
+### Compile-time injection
 
 `runtime/aoxn_gc.h` is embedded in the compiler binary (`src/gc_runtime.rs`,
 `include_str!`), written to a content-addressed file in the OS temp directory
 (`aoxn-gc-runtime/aoxn_gc_<fnv64>.h`, written to a private temp file and
 renamed), and passed to clang in `src/codegen_c.rs::generate_to_object` as
 `-include <path>`. An installed compiler therefore needs no runtime sidecar
-file, and a rebuilt runtime gets a new hash/path.
+file, and a rebuilt runtime gets a new hash/path. The selfhost CLI/driver
+mirrors the same injection in `selfhost/codegen.ax`.
 
 - `aoxn run`, `aoxn build` and `aoxn test` (everything that compiles through
-  the Rust compiler's clang call) get GC by default.
+  either compiler's clang call) get GC by default.
 - `AOXN_NO_GC=1` disables injection and restores the old malloc/free behaviour.
   `AOXN_GC_RUNTIME=<path>` uses an alternate existing header (development).
   Both raw env values are hashed into the executable cache key
   (`src/main.rs::cache_key`), so changing either misses the cache.
 - `aoxn c` only prints the generated C, and a manual `clang` invocation on that
-  C has no header; the selfhost CLI/driver emits and compiles its own C and
-  does not inject it either. Those builds stay GC-free and fixed-point
-  compatible.
+  C has no header; those builds stay GC-free. The selfhost CLI/driver injects
+  the same header, and its fixed-point C/object comparisons stay byte-exact.
 - The header needs no C standard headers; it uses compiler builtins
   (`__builtin_malloc` etc.) plus libc symbols the generated C already links
   (`_setjmp`, etc.). The macro block is at the END of the header and rewrites
@@ -227,12 +227,13 @@ not a memory-safety guarantee.
   switching are not supported; a thread created through a wrapper does not
   automatically update the cooperative count (join workers or bracket them
   with `ax_gc_threads_enter/leave`). See §2.
-- **Build paths without GC.** `aoxn c` + manual clang, binaries built by the
-  selfhost CLI/driver, and `AOXN_NO_GC=1` builds never inject the header and
-  keep the old never-freed allocator behaviour. The header injection is a
-  compiler build flag, not a change to the emitted C; C text parity and the
-  selfhost fixed point are unchanged. `AOXN_GC_RUNTIME` is a development
-  override — an alternate header must provide the expected API.
+- **Build paths without GC.** `aoxn c` + manual clang and `AOXN_NO_GC=1`
+  builds never inject the header and keep the old never-freed allocator
+  behaviour; the selfhost CLI/driver mirrors the same injection as the Rust
+  CLI. The header injection is a compiler build flag, not a change to the
+  emitted C; C text parity and the selfhost fixed point are unchanged.
+  `AOXN_GC_RUNTIME` is a development override — an alternate header must
+  provide the expected API.
 - **No finalizers / weak references.** `with`, `Arena.close`, `vec_free`,
   `tvec_free` and other explicit cleanup still run as before. A dropped
   generator handle's frame can now be reclaimed, but its pending `with` cleanup
@@ -381,8 +382,8 @@ arena chunks themselves. GC is conservative: a stale pointer may delay
 collection, and GC does not run inside `arena_reset` / `arena_close` — those
 stay deterministic.
 
-**Still not reclaimed — in GC-free builds** (`aoxn c` + manual clang, the
-selfhost CLI/driver, `AOXN_NO_GC=1`) all of the "Also reclaimed" list keeps the
+**Still not reclaimed — in GC-free builds** (`aoxn c` + manual clang,
+`AOXN_NO_GC=1`) all of the "Also reclaimed" list keeps the
 old never-freed behaviour, except what the arena module explicitly frees.
 Passing an ordinary string to `arena_str` copies it into the arena but does
 not free the source; with GC enabled that source becomes collectable when
@@ -425,12 +426,10 @@ def serve(reqs: Vec) -> int:
   `malloc`/`free`/`memcpy`/`fill_zero`. (The compiler changes in this batch
   are the automatic-GC injection and cache key, not arena syntax.)
 - **Selfhost:** this module is not on the selfhost critical path (selfhost
-  tests only load `stdlib` and their own imports). A stage-2 program that
-  imports `stdlib/arena` is refused by the existing stage-2 refusals: the
-  dotted `def Arena.close` declaration is refused by name (C4), and any
-  `with` statement is refused by name (C6). No new refusal pin was added
-  because no new syntax was introduced. The selfhost CLI/driver also does not
-  inject the GC runtime header, so binaries it builds stay GC-free (§3).
+  tests only load `stdlib` and their own imports). Its `with` cleanup and
+  dotted method declarations follow the constructs now mirrored in the
+  selfhost compiler, and the selfhost CLI/driver mirrors the automatic-GC
+  runtime header injection; `AOXN_NO_GC=1` opts out on either side (§3).
 - **Threading:** an arena is not synchronised; use one per thread. The
   `stdlib/threading` runtime is untouched. A program that creates a thread
   through the wrapped `CreateThread`/`pthread_create` also gets automatic GC
@@ -546,7 +545,7 @@ automatic GC's bounds; the automatic-GC evidence is the new
 The remaining items are the documented boundaries of §3, not a second gap
 ticket: precise/moving GC or compaction; finalizers and weak references;
 automatic collection for multi-threaded programs (the latch is deliberate);
-GC for `aoxn c` + manual clang and selfhost-built binaries; scanning pointers
+GC for `aoxn c` + manual clang and `AOXN_NO_GC=1` builds; scanning pointers
 hidden in foreign memory or encoded form; ASan fake-stack support; fibers /
 user-level stack switching. The arena remains the explicit deterministic
 alternative, not a fallback required for ordinary programs.

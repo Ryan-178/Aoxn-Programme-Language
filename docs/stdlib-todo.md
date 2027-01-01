@@ -352,7 +352,7 @@ stdlib/re.ax ──────► lxml(10), beautifulsoup4(9)
    测试好写（对拍已知向量）。
 4. ✅ **`stdlib/glob.ax` + `os` 遍历**（v0.44.0）—— 第一次碰 Win32 目录枚举。
 5. ✅ **`Vec[T]` 堆容器基座**（v0.44.0 以槽位视图纪律解决，见 §0.3）—— P2 的入场券。
-   结构体容器 `TVec` 于 unreleased 落地（`stdlib/tvec.ax`，Rust 编译器专有）。
+   结构体容器 `TVec` 于 unreleased 落地（`stdlib/tvec.ax`，自举编译器亦覆盖）。
 6. ✅ **把 `stdlib/net/json.ax` 提升为 `stdlib/json.ax`**（v0.44.0，含文件 I/O）—— 已有实现，是最快的一块 P1。
 
 第三方清单接在后面（依赖齐了才动）：

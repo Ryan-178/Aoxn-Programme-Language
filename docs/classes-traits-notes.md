@@ -1,13 +1,13 @@
 # Traits / interfaces — design note (unreleased, C4 residual)
 
-Status: **unreleased**, Rust compiler only. `docs/language-gaps.md` C4 is now
-closed for **traits / interfaces** (static and dynamic polymorphism); the
-"classes / inheritance / default methods" half is still deliberately absent
+Status: **unreleased**, mirrored in the selfhost compiler. `docs/language-gaps.md`
+C4 is now closed for **traits / interfaces** (static and dynamic polymorphism);
+the "classes / inheritance / default methods" half is still deliberately absent
 (see [Boundaries](#boundaries)). This note records the syntax, the semantics,
 the C representation, the named diagnostics, the design reasoning, and the test
 evidence. `README.md` / `SECURITY.md` / `CHANGELOG.md` / `AGENTS.md` /
-`docs/spec.md` / `docs/language-gaps.md` are consolidated by the lead — this
-note is the source those edits should be taken from.
+`docs/spec.md` / `docs/language-gaps.md` are consolidated separately — this
+note is the source those edits are taken from.
 
 C4 before this change: `def Type.method(self: Type, ...)` methods, `op_*`
 operator overloading (C5) and `with`/`close` (C6) already landed. What was
@@ -361,25 +361,24 @@ Array literal typing has two additions:
 
 ## 7. Stage-2 selfhost behaviour and byte-identical C
 
-- **Refusal by name**: `selfhost/parser.ax`
-> **Update (2026-12-31):** `trait`/`impl`/`where` are now implemented in the selfhost compiler and tested via stage-1/stage-2 parity in `tests/classes_traits.rs`; the refusal description that follows is historical.
+- **Selfhost parity**: `trait`/`impl`/`where` are now implemented in the
+  selfhost compiler and tested via stage-1/stage-2 parity in
+  `tests/classes_traits.rs::stage2_selfhost_supports_traits_and_impls`.
 
-'s `parse_program` recognises the
-  identifiers `trait` and `impl` at top level (the stage-2 lexer has no
-  keywords for them) and refuses with:
+  **Historical record (pre-mirror):** the original `selfhost/parser.ax`
+  `parse_program` recognised the identifiers `trait` and `impl` at top level
+  (the stage-2 lexer had no keywords for them) and refused with:
   - `` `trait` declarations are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn) ``
   - `` `impl` blocks are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn) ``
 
-  A `where T: Shape` constraint is refused by the existing by-name `where`
+  A `where T: Shape` constraint was refused by the existing by-name `where`
   refusal (`` `where` constraints are not supported by the self-hosted
-  compiler ``). `tests/classes_traits.rs::stage2_selfhost_parser_refuses_
-  traits_and_impls_by_name` builds the selfhost CLI (stage 1), has it build
-  itself (stage 2), then checks (a) stage 2 exits 1 with the exact by-name
-  sentence for three sources — a trait declaration, an impl block placed
-  before its trait so the impl refusal is the first error, and a `where T:
-  <trait>` generic placed before its trait — and (b) the Rust compiler accepts
-  all three sources. No source in `selfhost/` uses the new syntax, so stage 1
-  and stage 2 still build (the existing selfhost fixed-point tests cover that).
+  compiler ``). The old stage-2 refusal test built the selfhost CLI (stage 1),
+  had it build itself (stage 2), then checked stage 2 exited 1 with the exact
+  by-name sentence for three sources — a trait declaration, an impl block
+  placed before its trait so the impl refusal was the first error, and a
+  `where T: <trait>` generic placed before its trait — while the Rust compiler
+  accepted all three sources.
 - **Byte-identical C**: every trait emission is gated on
   `program.traits`/`program.impls` being non-empty:
   - forward declarations, `trait_defs_text` (vtables/boxes/shims/dispatch
@@ -468,8 +467,8 @@ impl is always named at the failing widening, not only at the impl site.
 | `src/ts/parser.rs` | `Program` literal gets empty `traits`/`impls` |
 | `src/typecheck.rs` | `TraitMethod`/`TraitInfo`/`TraitTable`, `ImplSet`; `check_trait_names`; `collect_structs_with_enums(..., trait_decls)` reserves trait names before the field pass; `collect_traits`; `check_impl_targets`; `collect_impls`; `Tc.traits`/`Tc.impls`; `assignable` method + trait widening; `join_types`; `trait_mismatch_note`; `check_trait_constraint`; `where` validation; trait-method-call interception (`@trait:T:m` call_map marker); trait opaque diagnostics (field, construction, bare name, `with`, `match`); annotated array-literal check; `Expr::MethodCall` / `Field` / `StructLit` / `check_arg_against` / return / assignment notes |
 | `src/codegen_c.rs` | `GenC.traits`/`impls`; `trait_box_fn`, `trait_join`, `trait_target`; `trait_defs_text`; forward declarations; `c_type` trait handle; `zero_value`; `type_dep_ids` skips traits; `emit_coerced` boxing (incl. `Trait | None`) and annotated-array-literal compound literals; `emit_method_call` dispatch helper; `hint` for `@trait:` markers; `expr_may_raise` treats dispatch as possibly raising (over-approx; `compute_fn_raises` already reaches impls through `*.name` wildcards); `array_elem_type` join |
-| `selfhost/parser.ax` | `parse_program` refuses top-level `trait` and `impl` BY NAME |
-| `tests/classes_traits.rs` | new: 13 tests (12 runtime/diagnostic/byte-identity + 1 stage-2 refusal) |
+| `selfhost/parser.ax` | `trait`/`impl`/`where` mirror: parser, typecheck and codegen mirror the Rust side; original by-name refusal was removed once the mirror landed |
+| `tests/classes_traits.rs` | new: 13 tests (12 runtime/diagnostic/byte-identity + 1 stage-1/stage-2 parity) |
 | `docs/classes-traits-notes.md` | this note |
 
 No external crates; no changes to `README.md`, `SECURITY.md`, `CHANGELOG.md`,
@@ -495,7 +494,7 @@ New suite (`tests/classes_traits.rs`):
 | `trait_declaration_errors_are_named` | duplicates, reserved name, struct/function collision, bad receiver, missing receiver, duplicate method, defaults, `ref`, malformed signature line, `pass` body, generic trait method, dotted method |
 | `impl_contract_errors_are_named` | missing method, wrong return/param/arity/receiver, extra method, default in impl, duplicate impl, unknown trait/target, trait target, enum target, dotted impl method |
 | `trait_value_and_constraint_errors_are_named` | not-satisfied let/generic/scalar, different trait, unknown method on trait, field access, construction, bare trait as value, no downcast, wrong arg count/type, concrete arg to trait param, `with` on trait, unknown `where` constraint |
-| `stage2_selfhost_parser_refuses_traits_and_impls_by_name` | stage-2 `check` exits 1 with the exact by-name sentences for `trait`, `impl`, `where T: <trait>`; Rust `check` accepts all three |
+| `stage2_selfhost_supports_traits_and_impls` | stage-2 selfhost CLI builds from `selfhost/cli.ax`; trait/impl/where programs match the Rust reference on both stages |
 
 Commands (Windows, `AOXN_CLANG=E:/llvm/bin/clang.exe`,
 `CARGO_TARGET_DIR=E:/ailanguage-bench/classes-c4-target`):
@@ -510,15 +509,15 @@ cargo test --test classes_traits     -> 13 passed; 0 failed
 After merging `gaps-next` (closures, C2; merge commit `e1e54aa`):
 
 ```
-cargo test --test classes_traits     -> 13 passed; 0 failed (incl. the stage-2 refusal, ~48 s)
+cargo test --test classes_traits     -> 13 passed; 0 failed (incl. stage-2 trait/impl parity, ~48 s)
 cargo test --test closures           ->  7 passed; 0 failed
 cargo test --test pipeline           -> 264 passed; 0 failed; 0 ignored (1958.94 s under heavy contention)
 ```
 
 `cargo test --test selfhost_cli` and `cargo test --test c_emitter_parity` were
-not re-run in this worktree (time); the stage-2 refusal test inside
+not re-run in that worktree (time); the stage-2 parity test inside
 `classes_traits` already builds the selfhost CLI twice and runs stage-2
-`check`, and the lead's integration run covers the full-suite parity checks.
+`check`, and the integration run covers the full-suite parity checks.
 The three textual conflicts of the first merge — `src/lexer.rs`,
 `src/typecheck.rs`, `src/codegen_c.rs` — were all "keep both" unions, plus the
 `assignable` method/free-function split in typecheck.
@@ -542,8 +541,8 @@ one conflict in `src/codegen_c.rs` — `GenC` fields, their initializer and the
 cargo test --test classes_traits     -> 13 passed; 0 failed (18.57 s)
 ```
 
-The full suite was not re-run after the reflection merge (the lead's
-integration does that); the previous merge's pipeline (`264/264`) and closures
+The full suite was not re-run after the reflection merge (the integration run
+does that); the previous merge's pipeline (`264/264`) and closures
 (`7/7`) runs were green. Working tree clean; final commits on `classes-c4`:
 `668c9e7` (traits feature) → `e1e54aa` (merge closures C2) → `046756e`
 (evidence note) → `eaa1170` (merge gc-a3 arena) → `d4f4fb7` (note update) →

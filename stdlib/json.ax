@@ -4,12 +4,17 @@
 # SDKs import this exact file at its new home). The v0.44.0 promotion added
 # the file-I/O pair (j_read_file / j_write_file) at the bottom.
 #
-# Aoxn has no dict, no `None`, no `sizeof`, and no address-of-struct. A general
-# JSON DOM therefore cannot live in a `Vec` of `JVal` structs (Vec moves 8-byte
-# slots, not structs). The design here is the same one the UI's shared heap
-# block uses: every value is a fixed 40-byte node record laid out in one slab,
-# and an array/object value holds pointers to parallel buffers of child node
-# indices.
+# The DOM keeps a fixed 40-byte tagged slab rather than a vector of one struct
+# type. A JSON value is heterogeneous (null / bool / int / float / string /
+# array / object) and has no single struct shape that holds all of them; a
+# `Vec` holds 8-byte slots and a struct element would move by value on growth.
+# Each value is instead one fixed node record in a contiguous slab, and an
+# array/object holds pointers to parallel buffers of child node indices. Slab
+# indices stay valid when the slab grows (they are not pointers into the
+# buffer), and the parse loops build plain `Vec`s and adopt their buffers. The
+# design predates `enum`/`Any`/`TVec` and is retained for emitter parity and
+# the simple write-back discipline below; it is a deliberate representation,
+# not a language limitation.
 #
 #   node = 40 bytes (5 x i64) at slab + i*40:
 #     +0  kind   0=null 1=bool 2=int 3=float 4=str 5=arr 6=obj
@@ -25,16 +30,19 @@
 #
 # Strings never round-trip through the slab: a STR node's pointer aliases
 # either an escaped-copy made by the parser or a string handed to the
-# constructor. Both leak by the language's design (strings are immutable and
-# shared); there is no free list — a response DOM is dropped whole.
+# constructor. Strings are immutable and shared; the slab has no free list, so
+# a response DOM is dropped whole. In GC-enabled builds unreachable strings
+# become collectable once their node is unreachable; in GC-free builds they
+# keep the old never-freed behaviour.
 #
 # The parser is recursive descent with WRITE-BACK: every helper takes the
 # `JParse` state by value and returns the updated one (`p = jp_value(p)`);
 # extra results travel in fields (`p.res`, `dom.last`). Never nest a mutating
 # call as an argument — assign each step (the self-hosting discipline).
 #
-# Feature budget: plain Aoxn only (no dict/None/fn-ptr/raise) so the self-
-# hosted compiler can compile this file too.
+# Feature budget: this file deliberately stays in plain Aoxn (no dict/None/
+# fn-ptr/raise), so it compiles under both the Rust and self-hosted emitters
+# and stays off the self-host critical path.
 
 import * from "stdlib.ax"
 import * from "./net/codec.ax"

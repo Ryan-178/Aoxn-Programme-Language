@@ -18,7 +18,7 @@
 |---|---|---|
 | **A1** ~~没有引用类型~~ —— **unreleased 已落地**（显式、不可逃逸的 `ref` 参数/绑定；值语义仍是默认） | 全值语义，没有 `&T` | 一切「共享可变对象」的**非句柄**形态、push 后递归的 `Vec` 助手、swap/out 参数 |
 | **A2** ~~没有 `sizeof`、不能取结构体地址~~ —— **unreleased 已落地**（`sizeof(T)` + `addr_of(x)` + `stdlib/tvec` 的 `TVec`） | 容器只能装 8 字节槽 | 所有非槽位类型的容器（结构体 / 元组 / 嵌套列表） |
-| **A3** ~~没有 GC，拼接与 dict 泄漏~~ —— **unreleased 已闭合（Rust 构建的普通单线程程序）**：`aoxn run/build/test` 默认注入 header-only 保守 mark-sweep GC（`runtime/aoxn_gc.h`）；普通 `+`/f-string/`dict`/`Vec` 等不可达即回收（含环）；`aoxn c`/手动 clang/自举/`AOXN_NO_GC=1` 仍无 GC，线程程序关闭自动 GC，边界见 §A3 | 自动回收（有文档化边界） | 长驻进程与通用 web 框架不再默认泄漏；保守非移动、扫描根、FFI/pin 与线程 latch 仍需遵守（`docs/gc-notes.md`） |
+| **A3** ~~没有 GC，拼接与 dict 泄漏~~ —— **unreleased 已闭合（普通单线程编译构建）**：`aoxn run/build/test` 默认注入 header-only 保守 mark-sweep GC（`runtime/aoxn_gc.h`，Rust CLI 与自举 CLI/driver 都注入）；普通 `+`/f-string/`dict`/`Vec` 等不可达即回收（含环）；`aoxn c`/手动 clang/`AOXN_NO_GC=1` 构建仍无 GC，线程程序关闭自动 GC，边界见 §A3 | 自动回收（有文档化边界） | 长驻进程与通用 web 框架不再默认泄漏；保守非移动、扫描根、FFI/pin 与线程 latch 仍需遵守（`docs/gc-notes.md`） |
 | **A4** ~~没有反射~~ —— **unreleased 已落地**（`TypeInfo` / `ReflectValue` 运行时描述符 + 49 个内建，字段/变体/函数签名查询、运行期字段读写、通用序列化） | 无法在运行期问「这是什么」 | pickle、ORM、fixture 注入；通用 JSON 序列化/对象映射 |
 | **B1** ~~没有 `enum` / 可标记联合 / `Any`~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | 唯一联合是 `T \| None` | pandas、所有 ORM、numpy dtype |
 | **B2** ~~`dict[V]` 单值类型 + **O(n) 查找**~~ —— **unreleased 已落地**（每类型开放寻址索引；单值类型不变） | 「一个设置表，不是一个数据库」 | 大规模映射（会话、路由表、词表） |
@@ -27,8 +27,8 @@
 | **B5** ~~泛型只按 (类型, 长度) 单态化，无约束~~ —— **unreleased 已落地**（多长度参数 `[T; N]`/`[T; M]` + `where T: Ord` 约束） | 长度是类型的一部分 | 通用容器、numpy 分发 |
 | **C1** ~~extern 拒绝 fn-ptr 参数~~ —— **unreleased 已闭合**（`fn(...) -> ...` 参数就是真正的 C 函数指针） | ~~但有逃生口（见 §3）~~ | ~~线程~~ ——实际不挡；`qsort` 等回调 C API 直接可调 |
 | **C2** ~~没有闭包 / lambda~~ —— **unreleased 已落地**（`closure(...) -> ...` + `lambda` 表达式，按值捕获；`fn` 仍是裸 C 函数指针） | 函数指针只指顶层函数 | 回调生态、携带上下文的高阶函数；装饰器仍未做 |
-| **C3** ~~没有 `yield` / 生成器~~ —— **unreleased 已落地**（`generator[T]` + `yield` + `for` / `next(g)`，真正的可恢复惰性帧；Rust 编译器专有） | | itertools 惰性、游标、惰性解析器 |
-| **C4** ~~没有类 / 方法 / 接口~~ —— **unreleased 落地了 struct 方法 + `trait`/`impl` 接口**（静态 `where T: Trait` 与动态 vtable 分派）；类/继承/默认方法未做（Rust 编译器专有） | | unittest fixture、ORM 实体、多态；接口已可写 |
+| **C3** ~~没有 `yield` / 生成器~~ —— **unreleased 已落地**（`generator[T]` + `yield` + `for` / `next(g)`，真正的可恢复惰性帧；自举编译器亦实现） | | itertools 惰性、游标、惰性解析器 |
+| **C4** ~~没有类 / 方法 / 接口~~ —— **unreleased 落地了 struct 方法 + `trait`/`impl` 接口**（静态 `where T: Trait` 与动态 vtable 分派）；类/继承/默认方法未做（自举编译器已实现方法与接口） | | unittest fixture、ORM 实体、多态；接口已可写 |
 | **C5** ~~没有运算符重载~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | | `a + b` 的形状语法、BigInt |
 | **C6** ~~没有 `with`~~ —— **unreleased 已落地**（`with <res> as <name>:` + `def T.close(self: T)`，每条出口都 release） | | 确定性资源释放 |
 | **D1** ~~argv 缺失~~ **v0.42.0 已闭合** | `argc()` / `arg(i)`，`main` 签名校验 | sys、argparse、CLI（pytest 还差一个运行器，见 stdlib-todo §0.7） |
@@ -106,10 +106,11 @@ def main() -> int:
 
 表示：对象表示的 C 指针（`long long*`、`struct Point*`、`char**`）。参数按指针传，
 每次使用是 `(*r)`，`ref` 实参是 `&obj`。没有运行时、没有新生成的标识符，所以
-**不用 `ref` 的程序 C 逐字节不变**。**自举边界**：Rust 编译器专有；stage-2
-解析器**点名拒绝** `ref T` 与 `ref x`（`ref` 是 identifier-led，通用的解析错误会
-漏掉「同时还声明了一个叫 `ref` 的变量」的程序），`tests/selfhost_cli.rs` 在两个
-阶段都钉住了拒绝，而只把 `ref` 当名字用的程序在两个编译器下 C 相同。
+**不用 `ref` 的程序 C 逐字节不变**。**自举现状**：`ref` 参数、绑定与 `ref x`
+表达式已由自举编译器实现（`selfhost/parser.ax` / `typecheck.ax` / `codegen.ax`），
+与 Rust 参考在 `tests/selfhost_cli.rs` 的 `ref_ty` / `ref_call` / `ref_binding` /
+`ref_expr` / `named` / `ref_name` 用例上逐阶段对齐；只把 `ref` 当名字用的程序在
+两个编译器下 C 相同。
 
 **它直接解决的问题**　下面「别名悬垂」那条点名的 v0.39.2 崩溃：一个函数往 `Vec`
 里 push **然后递归**，以前没法把活句柄交回去，只能返回 `int`。现在写成
@@ -148,7 +149,7 @@ pointers yet」。赋值、传参、返回全部按值拷贝（memcpy）。
 
 **实际动到的**　`src/ast.rs`、`src/parser.rs`、`src/typecheck.rs`、
 `src/codegen_c.rs`、`src/resolve.rs`、`src/ts/parser.rs`（仅让 match 保持完备）、
-`selfhost/parser.ax`（只有拒绝，没有镜像）、`docs/spec.md`、
+`selfhost/parser.ax`（最初只有拒绝，引用解析/检查/发射镜像后补）、`docs/spec.md`、
 `tests/pipeline.rs`、`tests/selfhost_cli.rs`。没有用 `&` 做前缀：`&` 已经是
 中缀位运算符，而 `==` 比 `&` 结合更紧，再让它当前缀会在同一层里纠缠；
 `ref` 是一个新词，没有歧义。
@@ -209,14 +210,13 @@ int/float/bool/结构体/数组——连 `string` 都收不了，引用变量也
 写还要置 tag，「它的地址」没有唯一含义；收窄会原地改写 scopes，声明类型在
 `self.narrowed` 里，「此刻是否收窄」= 声明为 nullable 而 scopes 里显示的不是）。
 
-**自举边界**：`sizeof` / `addr_of` / `ref` 三者 stage-2 都点名拒绝，
-`stdlib/tvec` 整个模块因此是 Rust 编译器专有——一个只 `import` 它、自己
-一个字都不写的程序，在两个自举阶段也都是拒绝，不会静默错编（
-`tests/selfhost_cli.rs`）。不用这些的程序 C 逐字节不变，不动点无需镜像
-（v0.51.0 先例）。测试：`tests/tvec.rs` 三条（全部元素类型 + 扩容 / 数组
-互转 / 容量；两个排序的稳定性与 1000 个元素；引用、结构体字段、dict、
-嵌套、递归），`tests/pipeline.rs` 的 `sizeof_*` / `addr_of_*`，示例
-`examples/tvec_demo.ax`。
+**自举现状**：`sizeof` / `addr_of` / `ref` 三者已由自举编译器实现，
+`stdlib/tvec` 也在自举覆盖范围内（`tests/selfhost_cli.rs` 的 `tvec_use.ax`
+用例在两个阶段与 Rust 参考对齐）。不用这些的程序 C 逐字节不变，不动点
+无需镜像（v0.51.0 先例）。测试：`tests/tvec.rs` 三条（全部元素类型 +
+扩容 / 数组互转 / 容量；两个排序的稳定性与 1000 个元素；引用、结构体
+字段、dict、嵌套、递归），`tests/pipeline.rs` 的 `sizeof_*` / `addr_of_*`，
+示例 `examples/tvec_demo.ax`。
 
 **它直接解决的问题**　「`Point` 的列表」就是 `TVec`，不再是 x 槽 + y 槽，
 也不必拆成逐个分配的记录；「结构体列表的列表」是 `TVec` 套 `TVec`；按字段
@@ -252,9 +252,10 @@ only).」
 系统临时目录的 content-addressed 文件，再在
 `src/codegen_c.rs::generate_to_object` 给 clang 加 `-include <header>`。
 **生成的 C 文本不变**，所以 `aoxn c`、`c_emitter_parity` 与自举固定点的 C/对象
-比较保持逐字节一致。`aoxn run/build/test` 因此默认启用 GC；`AOXN_NO_GC=1`
-退回旧分配器，`AOXN_GC_RUNTIME=<path>` 可换 header（开发用）；两者都进可执行
-文件缓存键。
+比较保持逐字节一致。`aoxn run/build/test` 因此默认启用 GC；自举 CLI/driver
+在 `selfhost/codegen.ax` 镜像同一注入（`AOXN_NO_GC=1` / `AOXN_GC_RUNTIME`
+同样生效）；`AOXN_NO_GC=1` 退回旧分配器，`AOXN_GC_RUNTIME=<path>` 可换
+header（开发用）；两者都进可执行文件缓存键。
 
 - **重定向所有分配点**：header 末尾的宏块把生成 C 里的 `malloc`/`realloc`/
   `free`/`calloc` 与 `__builtin_malloc`/`__builtin_realloc`/`__builtin_free`
@@ -290,8 +291,9 @@ only).」
   指针）；Rust 桥的 libc 分配（macOS HTTP `leak_bytes`）不回收；无 finalizer
   （`with`/arena 显式清理照常；丢弃的生成器帧会被回收但不跑清理）；
   double-free/UAF 仍是 UB；无 ASan fake-stack，fibers/栈切换不支持；Linux
-  pre-2.34 弱 pthread 可能降级为不收集；`aoxn c` + 手动 clang、selfhost
-  CLI/driver 构建的二进制仍是 GC-free（旧行为），`AOXN_NO_GC=1` 也一样。
+  pre-2.34 弱 pthread 可能降级为不收集；`aoxn c` + 手动 clang 与
+  `AOXN_NO_GC=1` 构建仍是 GC-free（旧行为）；selfhost CLI/driver 也镜像
+  注入同一 header（见下）。
 - **arena 仍是 opt-in**：`stdlib/arena.ax` 不变，`with arena_new() as a:` /
   `arena_reset` 仍提供确定性区域回收（以及 GC-free 构建里的有界内存）；GC 构建
   里 arena chunks 与 `arena_keep` 拷贝也会被追踪回收，但 reset/close 仍即时
@@ -306,11 +308,12 @@ def render(n: int) -> string:
         return arena_keep(arena_concat3(a, "item-", id, ":ok"))
 ```
 
-**结论**　A3 对**普通、单线程、由 Rust 编译器构建的程序**（`aoxn run`/`build`/
-`test`）已闭合：普通 `+`、f-string、`str()`、切片、dict/set/enum/Any、Vec/TVec、
-闭包/生成器/trait/反射等不可达分配（含环）自动回收，不再需要 arena 才能控制
-内存。这不是「所有内存都已完全托管」：边界如上（保守/非移动、扫描根、线程
-latch、`aoxn c`/手动 clang/自举 GC-free、FFI、无 finalizer、UB 依旧）。
+**结论**　A3 对**普通、单线程、经编译器 `aoxn run`/`build`/`test` 构建的程序**
+（Rust CLI 与自举 CLI/driver 都注入同一 header）已闭合：普通 `+`、f-string、
+`str()`、切片、dict/set/enum/Any、Vec/TVec、闭包/生成器/trait/反射等不可达
+分配（含环）自动回收，不再需要 arena 才能控制内存。这不是「所有内存都已
+完全托管」：边界如上（保守/非移动、扫描根、线程 latch、`aoxn c`/手动 clang/
+`AOXN_NO_GC=1` 构建 GC-free、FFI、无 finalizer、UB 依旧）。
 测试：`tests/gc_auto.rs`（自动 GC 证据；**8 条通过、0 失败**，完整套件中
 15.38 s）与 `tests/gc.rs`（arena 5 条不变，完整套件中 5 通过、0 失败、6.09 s；
 历史证据与本次边界见 `docs/gc-notes.md` §5）。2026-12-27 Windows x86_64 /
@@ -376,10 +379,10 @@ latch 绕开。
   `set`/`Any` 在 `ReflectValue` 里不透明；`ReflectValue` 对 struct 字段取出的是
   独立盒子（写回用 `reflect_set_field` 或 typed `set_field_*`）。完整边界见
   `docs/reflection-notes.md` §5。
-- **自举边界**：`selfhost/parser.ax` 按名拒绝 `TypeInfo`/`ReflectValue` 类型和
-  所有 49 个反射内建调用；`tests/reflection.rs` 的
-  `selfhost_stage2_refuses_reflection_by_name` 用真实 stage-2 CLI 钉住拒绝 +
-  Rust 接受同一源码。测试共 10 条（`tests/reflection.rs`）。
+- **自举现状**：`TypeInfo`/`ReflectValue` 类型与 49 个反射内建调用已由自举
+  编译器实现；`tests/reflection.rs` 的 `selfhost_stage2_supports_reflection`
+  用真实 stage-2 CLI 钉住自举与 Rust 参考的逐阶段对齐。测试共 10 条
+  （`tests/reflection.rs`）。
 
 **缺什么**　没有任何运行期类型查询：这个值是什么类型、有哪些字段、
 这个函数签名是什么。
@@ -422,10 +425,9 @@ pytest 的 fixture 按参数名注入、任何「把对象转成 JSON」或
   标签不匹配时通过普通错误槽 raise（可 `try/except` 捕获）。`Any` 是句柄，
   可以放进数组 `[Any; N]`、字典 `dict[Any]`、结构体字段。数组/字典/结构体
   值本身不能装进 `Any`（只装标量）。
-- **自举边界**：stage-2 的词法器没有 `enum`/`match`/`case` 关键字（它们作为
-  标识符保留给旧程序），解析器在出现这三个词时**按名拒绝**；`Any` 同样按名
-  拒绝（`selfhost/parser.ax`，`tests/selfhost_cli.rs` 钉住三处拒绝且 Rust 接受
-  同一源码）。不用这些的程序 C 逐字节不变。
+- **自举现状**：`enum` 声明、`match` 语句与 `Any` 类型已由自举编译器实现，
+  `tests/selfhost_cli.rs` 的 `enum_decl` / `match_stmt` / `any_ty` 用例在两个
+  阶段与 Rust 参考对齐；不用这些的程序 C 逐字节不变。
 
 **原缺口记录（历史）**　v0.40.0 的唯一联合形式是 `T | None`，且 `dict[V]` 的
 **值类型只有一个**。
@@ -447,7 +449,7 @@ pytest 的 fixture 按参数名注入、任何「把对象转成 JSON」或
 自举镜像三件套、`docs/spec.md`。—— 实际改动：`EnumDecl`/`EnumVariant`/
 `Stmt::Match`/`Type::Any` 加进 AST，enum 表在 checker 和 emitter 各一份，
 `match` 的穷尽性在检查器里；**没有**做「tag 分支收窄」——`enum` 的检查走
-穷尽 match 而不是 `is Variant` 窄化。自举镜像没有做（按名拒绝）。
+穷尽 match 而不是 `is Variant` 窄化。自举镜像已落地（解析/检查/发射三件套）。
 
 ### B2 `dict[V]` 是单值类型，且查找是**线性扫描** —— **unreleased 已落地（哈希索引）**
 
@@ -480,9 +482,10 @@ Rust 发射器与 `selfhost/codegen.ax` 逐字节一致（`tests/c_emitter_parit
 （`t[0]`，`t[-1]` 为末元素），不支持动态下标、相等比较、`print`、
 迭代、切片、逐元素赋值与单元素元组 `(1,)`——每一条都是具名诊断。
 C 表示是名字由元素类型令牌派生的 typedef 结构体（`ax_tuple_ui_s`），
-沿用既有聚合 sret ABI，跨进程逐字节确定；不用元组的程序 C 不变，
-selfhost 稳点不受影响（stage-2 parser 干净拒绝元组语法）。
-钉在 `tests/pipeline.rs` 的七个用例里。
+沿用既有聚合 sret ABI，跨进程逐字节确定；不用元组的程序 C 不变。
+元组类型、解构与多返回值已由自举编译器实现，钉在 `tests/pipeline.rs`
+的七个用例里，并在 `tests/selfhost_cli.rs` / `tests/c_emitter_parity.rs`
+的对照语料上与 Rust 发射器对齐。
 
 **曾经的缺什么**　函数返回一个值（`docs/spec.md:183`）。
 `def f() -> int` 就是整数，没有 `(int, int)`。`raise`/`try` 也只能传
@@ -542,9 +545,9 @@ stdlib 每加一个模块都在给未来的自己挖坑**。
 天然成立。`import m` + `m.f()` 让两个同名函数共存，手写前缀从此可选。
 
 **没做的部分**（有意留下）：模块对象不是运行时值（`x = m` 是错误）；
-`from x import *` 不按 Python 那样跳过下划线私有名（跳过会破坏既有代码）；
-stage-2 自举编译器只有语法镜像、没有绑定层——选择性导入在 stage-2 **报错**
-而不是静默合并，见 `selfhost/parser.ax` 的注释。
+`from x import *` 不按 Python 那样跳过下划线私有名（跳过会破坏既有代码）。
+自举编译器已实现 `import *`、选择性导入、别名导入与模块限定（`m.f()`），
+绑定层在 `selfhost/load.ax`，可见性规则与 Rust 侧对齐。
 
 ### B5 泛型只按 (类型, 长度) 单态化，且无约束 —— **unreleased 已落地多长度参数 + `where` 约束**
 
@@ -566,9 +569,9 @@ stage-2 自举编译器只有语法镜像、没有绑定层——选择性导入
   `op_mod`）、`Print`（int/float/bool/string）。不满足是 `type` 错误并点名
   约束、参数与类型。约束是**调用方承诺**，不改变 body 内的运算符解析；body
   仍由自己的检查逐实例验证。
-- **自举边界**：stage-2 解析器按名拒绝「第二个不同的数组长度参数」与
-  `where` 约束（`selfhost/parser.ax`，`tests/selfhost_cli.rs` 钉住拒绝且
-  Rust 接受同一源码）。
+- **自举现状**：多个数组长度参数与 `where` 约束已由自举编译器实现，
+  `tests/selfhost_cli.rs` 的 `multilen` / `where_clause` 用例在两个阶段与
+  Rust 参考对齐。
 
 **原缺口记录（历史）**　`docs/spec.md:158` 的「At most one length parameter
 per function」；长度是类型的一部分、泛型按 (类型, 长度) 各编一份；长度参数
@@ -633,10 +636,11 @@ per function」；长度是类型的一部分、泛型按 (类型, 长度) 各�
 `(void* env, args...)`、可选的环境 struct（捕获按名字排序）和一个工厂（分配并
 填充环境）。无捕获闭包不分配。统一的 `struct ax_closure { void (*fn)(void);
 void* env; }` 只在程序确实使用闭包时发射，所以不用闭包的程序 C 逐字节不变；
-helper 编号/名字与进程无关，可复现。stage-2 按名拒绝 `lambda` 和 `closure(...)`
-。测试：`tests/closures.rs` 六条（值捕获/dict 共享、一等值与泛型参数、收窄/ref/
-数组副本捕获、raise 传播、具名错误、C 只在使用时发射且稳定）+
-`tests/selfhost_cli.rs` 两条 stage-2 拒绝。
+helper 编号/名字与进程无关，可复现。**自举现状**：`lambda` 表达式与
+`closure(...) -> ...` 类型已由自举编译器实现，`tests/selfhost_cli.rs` 的
+`closure_ty` / `lambda_expr` 用例在两个阶段与 Rust 参考对齐。测试：
+`tests/closures.rs` 七条（值捕获/dict 共享、一等值与泛型参数、收窄/ref/
+数组副本捕获、raise 传播、具名错误、C 只在使用时发射且稳定）。
 
 **仍然没做的**　装饰器（`@decorator` 语法）、lambda 的语句体/局部变量、按引用
 捕获（late binding）。这些都不影响 C2 作为「能携带上下文的回调值」闭合。
@@ -713,10 +717,14 @@ def main() -> int:
 - 降级：每个生成器函数一个堆帧 `ax_gen_frame_<c>`（参数 + 全部局部 + 循环/with
   状态），步骤函数 `ax_gen_step_<c>` 用 `switch(state)` → `goto resume_k` 恢复；
   入口点保持原 C 名/签名并返回 `ax_gen*` 工厂。运行时只在存在生成器时发射，
-  非生成器程序 C 逐字节不变；`selfhost/parser.ax` 按名拒绝 `generator[` 与
-  `yield`。测试 `tests/generators.rs` 11 条（惰性/恢复、next 耗尽、break 后
-  继续、with/try/early return、元素类型与迭代源、句柄/泛型/方法、与闭包组合、
-  raise 传播、错误诊断、非生成器 C、stage-2 拒绝）。
+  非生成器程序 C 逐字节不变。**自举现状**：`generator[T]`、`yield`、`next`
+  与生成器 `for` 已由自举编译器实现，`tests/generators.rs` 的
+  `selfhost_compiler_accepts_and_matches_generator_reference` 用真实 stage-2
+  CLI 钉住与 Rust 参考的逐阶段对齐。测试 `tests/generators.rs` 11 条（惰性/
+  恢复、next 耗尽、break 后继续、with/try/early return、元素类型与迭代源、
+  句柄/泛型/方法、与闭包组合、raise 传播、错误诊断、非生成器 C）。真实遗留
+  边界：`generator[ref T]` 仍被类型拒绝，元组/枚举/二维容器生成器继承既有
+  元素类型边界，少数生成器诊断在措辞或列号上有差异（见 `docs/selfhost.md`）。
 
 **不在范围**　`send()` 双向生成器、`yield from`、生成器表达式、对生成器的推导式、
 显式 `close()`；无 finalizer（不可达帧由 GC 回收，但丢弃句柄不跑清理）；`while`
@@ -743,7 +751,9 @@ receiver 作为第 0 个参数照常传值（值语义不变；要改调用方�
 独立泛型函数）。同名方法按类型唯一。`resolve` 把「receiver 是纯模块路径」
 的 `m.f(...)` 仍还原成模块限定调用。下层冗余：checker 把 `<Type>.<name>` 写
 进 call_map，codegen 发射普通调用，无运行时；不用方法的程序 C 逐字节不变。
-stage-2 按名拒绝 `def Type.name` 和 `p.m(...)`（`tests/selfhost_cli.rs`）。
+**自举现状**：结构体方法声明与调用已由自举编译器实现，
+`tests/selfhost_cli.rs` 的 `method_decl` / `method_call` 用例在两个阶段
+与 Rust 参考对齐。
 
 **unreleased 的 trait / 接口**　`trait Shape:` 声明方法签名（只有签名，无函数体、
 无默认值/泛型/`ref` 参数，receiver 必须是 `self: Shape`）；`impl Shape for
@@ -768,9 +778,10 @@ Circle:` 写该 struct 的实现，方法降级为普通的 `Circle.area` 函数
 - 所有错误是具名 `type` 诊断：重复 trait/impl、缺失/多余/签名不符的方法、
   错误 receiver、未知 trait/目标、`where` 不满足、对 trait 值做字段/构造/
   downcast/`with` 等。C 的 vtable/box/shim/`ax_call_*` 只在程序确实声明 trait/
-  impl 时发射；不用 trait 的程序 C 逐字节不变。`trait`/`impl` 是 Rust 关键字，
-  `selfhost/parser.ax` 按名拒绝（`where` 仍由既有的 `where` 拒绝覆盖）；
-  `tests/classes_traits.rs` 13 条（含真实 stage-2 拒绝 pin）。
+  impl 时发射；不用 trait 的程序 C 逐字节不变。**自举现状**：`trait`/`impl`
+  与静态 `where` 约束、动态 vtable 分派已由自举编译器实现，
+  `tests/classes_traits.rs` 的 `stage2_selfhost_supports_traits_and_impls`
+  用真实 stage-2 CLI 钉住与 Rust 参考的对齐；套件共 13 条。
 
 **仍然没有的**（不属于已实现的方法/接口）　**类、继承、默认方法**、downcast/
 运行时类型测试、trait 子类型/泛型 trait 方法/关联类型、enum/标量实现 trait、
@@ -793,7 +804,7 @@ op_ge`（必须返回 `bool`）；一元 `op_neg op_invert op_not`（`op_not` �
 and/or` 永不可重载。checker 把协议方法平坦名写进运算符节点的 call_map，
 codegen 发射普通调用；`compute_fn_raises` 为每个被重载的运算符记一个
 `#op_<name>` 通配，实现里 raise 仍能展开；不用重载的程序 C 逐字节不变。
-stage-2 按名拒绝（方法声明本身就是点号 `def`）。
+**自举现状**：协议方法声明与运算符分派随结构体方法由自举编译器实现。
 
 **原缺口记录（历史）**　`+` 等按语法固定语义；曾担心削弱可验证性——用
 「触发条件严格」而非「放松规则」回应：只有显式声明了协议方法的 struct 才
@@ -810,8 +821,8 @@ stage-2 按名拒绝（方法声明本身就是点号 `def`）。
 不影响 release——发射器在进入时把获得的资源存进隐藏槽、关闭的是那个槽。
 checker 解析并验证 `close`；`with` body 的全路径退出判定参与外周函数的
 all-paths-return / unreachable 检查。无运行时助手；不用 `with` 的程序 C 逐
-字节不变。stage-2 词法器没有 `with` 关键字，遇到以 `with` 开头的语句按名
-拒绝（`tests/selfhost_cli.rs`）。
+字节不变。**自举现状**：`with` 语句与出口清理已由自举编译器实现，
+`tests/selfhost_cli.rs` 的 `with_stmt` 用例在两个阶段与 Rust 参考对齐。
 
 **原缺口记录（历史）**　roadmap 第 9 条，没有 RAII——加了 `raise` 之后异常
 展开期的资源释放是真实泄漏路径；解法是编译器发射清理表。
@@ -843,8 +854,8 @@ def main():
 
 **实现方式**　只在程序**用到** `argc()`/`arg()` 时才发射
 `int main(int argc, char** argv)` 与两个 argv 全局量；其余程序的 C 文本
-逐字节不变，**因此 `selfhost/codegen.ax` 不需要镜像就能保持固定点**
-（自举编译器仍不支持这两个内建，与 v0.40.0 的四个特性同状态）。
+逐字节不变。自举编译器也已实现这两个内建，
+`tests/selfhost_cli.rs` 的 argv 用例在两个阶段与 Rust 参考对齐。
 
 **解锁**　`sys.argv`（§2 #24）、`argparse`（#25）、CLI 工具。`pytest`
 的用例发现还需要一个语言内测试运行器（见下文新增的 G 节）。
@@ -908,12 +919,12 @@ clang 内建：`(__builtin_inf())` / `(__builtin_nan(""))`，`-inf` 即
 pun 助手 `ax_f2bits` / `ax_bits2f`（C99 6.5.2.3p3，无 UB、无头文件），
 NaN/payload 与 `-0.0` 的位都原样往返。配合 `stdlib/math.ax` 已有的
 `fdiv`/`NaN`/`Inf`/`is_nan`/`is_inf`，数值库现在能自己构造和检查任何 IEEE
-值，不再需要 `extern def`。**自举边界**：stage-2 词法器不认这两个字面量，
-`selfhost/parser.ax` 的 `parse_primary` 对 `inf`/`nan` 标识**点名拒绝**
-（`NONFINITE_UNSUPPORTED`），所以不会出现 stage-2 把 `inf` 当变量名接受、
-stage-1 当字面量拒绝的分歧。测试：`tests/pipeline.rs` 的
+值，不再需要 `extern def`。**自举现状**：自举词法器也把 `inf`/`nan`
+词法成浮点字面量，`tests/selfhost_cli.rs` 的 `nonfinite_inf` /
+`nonfinite_nan` 用例在两个阶段与 Rust 参考对齐；`parse_primary` 里保留的
+标识符兜底拒绝分支不被这些用例触及。测试：`tests/pipeline.rs` 的
 `inf_nan_literals_and_float_bit_puns`、`bit_pun_builtins_check_their_argument_type`，
-`tests/math.rs` 的 `inf-nan-literals`，`tests/selfhost_cli.rs` 的两个拒绝用例。
+`tests/math.rs` 的 `inf-nan-literals`。
 
 **原缺口记录（历史）**　`src/lexer.rs:403` 的 `scan_number` 只接受 `数字 [. 数字]`。
 `src/codegen_c.rs:537` 那个 `s.contains("inf")` 是 Rust 侧**打印** f64
@@ -928,7 +939,7 @@ stage-1 当字面量拒绝的分歧。测试：`tests/pipeline.rs` 的
 | `-inf` | `log(0.0)` |
 | `+inf` | `-log(0.0)` |
 
-**代价　小**（已付出：lexer 2 行 + 发射 2 个内建 + selfhost 点名拒绝 + 测试）。
+**代价　小**（已付出：lexer 2 行 + 发射 2 个内建 + 自举词法镜像 + 测试）。
 
 ### D5 float 只能按 `%f` 打印 6 位小数 — **unreleased 已闭合**
 
@@ -956,8 +967,8 @@ roadmap 第 1–5 条已经列了，这里补上它们各自**挡了什么**：
 | **E3** ~~没有条件表达式 `a if c else b`~~ | **v0.51.0 已落地**（两支必须同类型） | — |
 | **E4** ~~没有默认参数值~~ | **v0.51.0 已落地**（由调用点物化） | — |
 | **E5** ~~没有字符串索引 / 迭代~~ | **v0.51.2 已落地**，但**没有 `char` 类型**，也没有计划有 | — |
-| **E6** ~~没有推导式（list/dict comprehension）~~ | **unreleased 已落地**（Rust 编译器；selfhost 干净拒绝 `for`） | — |
-| **E7** ~~没有 set 字面量 / set 类型~~ —— **unreleased 已落地**（`set[T]`、`{a, b}`、`set_add/has/del/len/clear/union/intersect/diff`；Rust 编译器；selfhost 点名拒绝） | ~~去重、集合运算~~ | ~~中~~ |
+| **E6** ~~没有推导式（list/dict comprehension）~~ | **unreleased 已落地**（自举编译器亦实现，见 `selfhost/parser.ax`） | — |
+| **E7** ~~没有 set 字面量 / set 类型~~ —— **unreleased 已落地**（`set[T]`、`{a, b}`、`set_add/has/del/len/clear/union/intersect/diff`；自举编译器亦实现） | ~~去重、集合运算~~ | ~~中~~ |
 | **E8** 数组索引无边界检查 | 与 D3 同源，安全靠纪律 | 语言层的检查会让每个循环变慢 |
 
 ### E7 没有 set 字面量 / set 类型 —— **unreleased 已落地**
@@ -972,11 +983,10 @@ int/float/bool/string（`resolve_set_elem`，检查器具名拒绝其它类型�
 `len(s)`、`set_len(s)`、`set_clear(s)`、`set_union/intersect/diff(a, b)`（都
 返回新集合）。`ref` 拒绝 `set`（它本来就是共享句柄）。C 表示 `struct ax_set_<tok>*`，
 辅助函数只在程序里出现 `set` 时才发射，**不用 set 的程序 C 逐字节不变**。
-**自举边界**：`selfhost/parser.ax` 在 `parse_ty` 对 `set[` 点名拒绝，并对
-无顶层 `:` 的 `{...}`（`brace_has_top_colon`）点名拒绝集合字面量。
-测试：`tests/pipeline.rs` 的 `set_literals_membership_and_operations`、
-`set_works_in_generics_and_as_a_handle`、`set_rules_are_named_type_errors`，
-`tests/selfhost_cli.rs` 的两个拒绝用例。
+**自举现状**：`set[T]` 类型与集合字面量已由自举编译器实现，
+`tests/selfhost_cli.rs` 的 `set_ty` / `set_lit` 用例在两个阶段与 Rust 参考
+对齐。测试：`tests/pipeline.rs` 的 `set_literals_membership_and_operations`、
+`set_works_in_generics_and_as_a_handle`、`set_rules_are_named_type_errors`。
 
 ### E5 的三个结论：`char` 不会有，字节就是单位
 
@@ -1107,11 +1117,11 @@ docs/spec.md  tests/pipeline.rs
 | ~~**1**~~ | ~~命名空间 / 模块限定~~（B4）—— **v0.43.0 已落地** | ~~中～大~~ | 已解锁；手工前缀从此可选 |
 | ~~**2**~~ | ~~**`sizeof` + 结构体取址**（A2）~~ —— **unreleased 已落地** | ~~小~~ | 语言阻塞已解除；结构体容器 `TVec` 同批落地（`stdlib/tvec`），A2 闭合 |
 | ~~**3**~~ | ~~**float 格式说明符 + `%g`**（D5）~~ —— **unreleased 已落地**（含 selfhost 镜像与逐字节 parity 钉） | ~~小~~ | 数值输出；parity corpus 已覆盖 |
-| ~~**4**~~ | ~~**元组 / 多返回值**（B3）~~ —— **unreleased 已落地**（Rust 编译器；selfhost 干净拒绝） | ~~中~~ | `(A, B)` 类型 + `a, b = f()` 解构；库 API 的多结果形态已可用 |
+| ~~**4**~~ | ~~**元组 / 多返回值**（B3）~~ —— **unreleased 已落地**（自举编译器亦实现） | ~~中~~ | `(A, B)` 类型 + `a, b = f()` 解构；库 API 的多结果形态已可用 |
 | ~~**5**~~ | ~~**argv**（D1）~~ **v0.42.0 已闭合** | 小 | `argc()` / `arg(i)` 落地；sys / argparse 解除阻塞（pytest 还差运行器） |
-| ~~**6**~~ | ~~**E6 推导式**~~ —— **unreleased 已落地**（Rust 编译器；selfhost 干净拒绝） | ~~小~~ | 列表/字典推导式；结果类型由源决定（列表保持长度、字典保持键序） |
+| ~~**6**~~ | ~~**E6 推导式**~~ —— **unreleased 已落地**（自举编译器亦实现） | ~~小~~ | 列表/字典推导式；结果类型由源决定（列表保持长度、字典保持键序） |
 | ~~**7**~~ | ~~`dict` 换哈希/排序数组（B2）~~ —— **unreleased 已落地**（每类型开放寻址索引，插入序与删除语义不变） | ~~中~~ | 会话、路由表、词表的规模；5000 键 20 万次读取约 10× |
-| — | ~~**显式引用 `ref T`（A1）**~~ —— **unreleased 已落地**（Rust 编译器；stage-2 点名拒绝） | ~~中~~ | 「同一对象多处可见」的非句柄形态；push 后递归的 `Vec` 助手；`swap` / out 参数。值语义仍是默认 |
+| — | ~~**显式引用 `ref T`（A1）**~~ —— **unreleased 已落地**（自举编译器亦实现） | ~~中~~ | 「同一对象多处可见」的非句柄形态；push 后递归的 `Vec` 助手；`swap` / out 参数。值语义仍是默认 |
 | ~~**8**~~ | ~~**`enum` / 可标记联合**（B1）~~ —— **unreleased 已落地**（`enum` + `match` 穷尽检查 + `Any` 标量盒） | ~~大~~ | pandas、ORM —— 唯一出路 |
 | ~~**9**~~ | ~~运算符重载（C5）~~ —— **unreleased 已落地**（`def T.op_<name>(self: T, other)` 协议方法；仅 struct 左操作数触发） | ~~中~~ | numpy 语法、BigInt |
 | ~~**10**~~ | ~~闭包（C2）~~ **unreleased 已落地**（`closure(...) -> ...` + `lambda`，按值环境；`fn` 仍是裸 C 指针）；~~生成器（C3）~~ **unreleased 已落地**（`generator[T]` + `yield`，惰性可恢复帧）；~~trait 接口（C4）~~ **unreleased 已落地**（`trait` + `impl`，静态 `where` 与动态 vtable 分派）；类/继承/默认方法仍未做 | ~~大~~ | 回调、高阶函数、惰性迭代器、接口多态；装饰器与类/继承仍另算 |

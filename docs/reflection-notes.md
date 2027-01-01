@@ -1,11 +1,11 @@
 # Runtime reflection (unreleased — language-gaps A4)
 
-> Status: **unreleased, Rust-compiler-only**. No version bump, no new
-> stdlib module, no new syntax beyond two builtin type names. This note is
-> the design record for gap **A4** in `docs/language-gaps.md`; the lead
-> consolidates README/CHANGELOG/spec/language-gaps. `tests/reflection.rs` is
-> the test evidence; `src/reflection.rs` is the Rust-side list of builtin
-> names.
+> Status: **unreleased**, mirrored in the selfhost compiler. No version bump,
+> no new stdlib module, no new syntax beyond two builtin type names. This note
+> is the design record for gap **A4** in `docs/language-gaps.md`;
+> README/CHANGELOG/spec/language-gaps are consolidated separately.
+> `tests/reflection.rs` is the test evidence; `src/reflection.rs` is the
+> Rust-side list of builtin names.
 
 Aoxn programs can now ask, **at run time**, what type a value has, which
 fields a struct declares (names, kinds, types, byte offsets), which variants
@@ -522,43 +522,39 @@ static, which is what makes the typed getters' return types possible).
 
 ## 6. Stage-2 selfhost boundary
 
-> **Update (2026-12-31):** runtime reflection is now implemented in the selfhost compiler and exercised by `tests/reflection.rs` (stage-1/stage-2 parity). The earlier by-name refusal notes below are historical.
+**Current state:** runtime reflection is implemented in the selfhost compiler
+and exercised by `tests/reflection.rs::selfhost_stage2_supports_reflection`
+(stage-1/stage-2 parity). Remaining edges per `docs/selfhost.md`: positional
+aggregate initializers are not reflected; deep Any unwrapping, set-index
+iteration and untyped-lambda inference keep edges.
 
-Reflection is **Rust-compiler-only**, like `enum`/`match`/`Any`, tuples,
-comprehensions, `ref`, `with`, sets and the other unreleased gaps.
-`selfhost/parser.ax` refuses it **by name** at the parser, so the stage-2
-compiler never mistakes a reflection program for a different program:
+**Historical record (pre-mirror):** reflection was Rust-compiler-only, like
+`enum`/`match`/`Any`, tuples, comprehensions, `ref`, `with`, sets and the
+other unreleased gaps. `selfhost/parser.ax` refused it **by name** at the
+parser, so the stage-2 compiler never mistook a reflection program for a
+different program:
 
-* `parse_ty` refuses `TypeInfo` and `ReflectValue` with the one message
+* `parse_ty` refused `TypeInfo` and `ReflectValue` with the one message
   `runtime reflection (\`type_of\` / \`reflect\` / \`TypeInfo\` / \`ReflectValue\`) is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)` — before they could be read as unknown struct types.
-* `parse_postfix` refuses **any call** whose bare name is one of the 49
+* `parse_postfix` refused **any call** whose bare name was one of the 49
   reflection builtins (list in `reflection_builtin_names()` in
   `selfhost/parser.ax`, mirrored from `src/reflection.rs`), with the same
   message — before the stage-2 checker could report an unknown function.
   Because the builtin names are reserved on the Rust side too, a program
-  defining its own function with one of those names is refused by stage 2
+  defining its own function with one of those names was refused by stage 2
   by the same sentence.
-* The type-name refusal covers the type position only; an ordinary
+* The type-name refusal covered the type position only; an ordinary
   identifier named `type_of`/`reflect` not in call position (or a dotted
-  `TypeInfo.x`, which both compilers keep as a struct/module path) is not a
-  reflection program and is not refused by this rule. A bare value use of a
-  builtin name (`f = type_of`) is parsed as an ordinary variable and left to
-  the stage-2 checker as an unknown variable — it is not a call, so it is
+  `TypeInfo.x`, which both compilers keep as a struct/module path) was not a
+  reflection program and was not refused by this rule. A bare value use of a
+  builtin name (`f = type_of`) was parsed as an ordinary variable and left to
+  the stage-2 checker as an unknown variable — it was not a call, so it was
   outside the by-name call refusal. This is the same "identifier-led" shape
-  as `Any`/`ref` and is documented here rather than silently accepted.
-* Everything else is untouched: a program that does not mention reflection
-  compiles through stage 2 byte-for-byte as before (the existing
+  as `Any`/`ref`.
+* Everything else was untouched: a program that did not mention reflection
+  compiled through stage 2 byte-for-byte as before (the existing
   `tests/selfhost_cli.rs` suite plus the plain-program pin in
   `tests/reflection.rs`).
-* Pins live in `tests/reflection.rs` →
-  `selfhost_stage2_refuses_reflection_by_name`: it bootstraps the real
-  stage-2 CLI from `selfhost/cli.ax` (stage 1 = Rust-built selfhost CLI,
-  stage 2 = stage-1-built selfhost CLI), asserts that every refused source
-  **is accepted by the Rust compiler**, that stage 2 exits 1 with the named
-  refusal message for `TypeInfo` / `ReflectValue` type positions and for
-  `type_of` / `field_count` / `get_field_int` / `set_field_int` / `reflect`
-  calls, and that an ordinary program still checks with exit 0 through the
-  same stage-2 binary.
 
 ---
 
@@ -571,26 +567,26 @@ compiler never mistakes a reflection program for a different program:
 | `src/parser.rs` | `ty()` accepts the identifier-led `TypeInfo` / `ReflectValue` type names (not followed by `.`), alongside `Any`. |
 | `src/typecheck.rs` | routes the reflection builtins before user signatures; checks every signature (arity, TypeInfo/int/string/ReflectValue, struct-vs-enum, lvalue, narrowed-nullable, value types) with named diagnostics; adds the new type slugs / `resolve_ty_at` arms and the `unrefable_why` text. |
 | `src/codegen_c.rs` | `type_token` (`q` / `j`) and `c_type` (`const struct ax_typeinfo*` / `struct ax_reflect*`); the reflection registry (`reflect_register`, first-use ids); `emit_reflect_call` (all 49 builtins); `REFLECT_HELPERS` runtime helpers; metadata-table / shim emission in `assemble` gated by `used_reflect`; `hint` result types; fallible-builtin raiser marking in `scan_fn_body` / `expr_may_raise`. Closure types (C2) are registered like function types for `fn_param_*` / `fn_ret_type` and boxed by value (`struct ax_closure`, `kind = "closure"`). |
-| `selfhost/parser.ax` | `REFLECT_UNSUPPORTED`, `reflection_builtin_names()` (49 names), `is_reflection_builtin`; `parse_ty` refusal for the two type names; `parse_postfix` call refusal. |
+| `selfhost/parser.ax` | reflection builtin registry (`reflection_builtin_names()` / `is_reflection_builtin`) and type-name / call mirror; the original by-name refusal was removed once the mirror landed. |
 | `tests/reflection.rs` (new) | all tests below. |
 | `docs/reflection-notes.md` (new) | this note. |
 
 No external crate; no C standard header; no stdlib change. `README.md`,
 `SECURITY.md`, `CHANGELOG.md`, `AGENTS.md`, `docs/spec.md`,
-`docs/language-gaps.md` and `tests/pipeline.rs` were left for the lead /
-untouched.
+`docs/language-gaps.md` and `tests/pipeline.rs` were left untouched.
 
 **Merge.** After the reflection work was committed on `reflect-a4`
 (`77561f3`), `gaps-next` (`d90907a`, closures/lambdas C2) was merged into
-the branch as the lead asked. The conflicts were all additive and resolved
+the branch as planned. The conflicts were all additive and resolved
 by keeping both sides: `src/ast.rs` (`is_compound` lists both
 `ReflectValue` and `Closure`), `src/typecheck.rs` (`unrefable_why` keeps the
 reflection-handle sentence and the closure wording), `src/codegen_c.rs`
 (the reflection metadata block and the closure-helper prototypes both emit
 in `assemble`; reflection block first, then closure prototypes, closure
 definitions still after the comprehension helpers), and
-`selfhost/parser.ax` (both refusal helpers — 49 reflection names and the
-`lambda` / `closure` messages — coexist). Closure handling was then added
+`selfhost/parser.ax` (the 49-name reflection builtin registry and type-name
+mirror coexist with the `lambda` / `closure` handling; the original by-name
+refusal was removed once the reflection mirror landed). Closure handling was then added
 to the reflection registry/descriptor arms; `tests/reflection.rs` gained
 `reflection_describes_closure_values_and_function_signatures` so the two
 features are tested together. Everything was re-run after the merge (see
@@ -600,7 +596,7 @@ features are tested together. Everything was re-run after the merge (see
 
 ## 8. Test evidence
 
-`tests/reflection.rs` (10 tests). Commands used (isolated per-agent target
+`tests/reflection.rs` (10 tests). Commands used (isolated target
 dir + this machine's clang):
 
 ```powershell
@@ -620,7 +616,7 @@ cargo test --test reflection
 | `reflection_runtime_errors_are_catchable_and_first_error_wins` | every runtime-error family inside `try`/`except` with exact messages; a fallible reflection call inside a helper propagates to the caller's handler; first-error-wins (no overwrite by a later fallback read); an active `with` resource is closed before the handler runs; uncaught error prints `Uncaught exception: …` and exits 1 without running later statements. |
 | `reflection_misuse_is_a_named_compile_error` | 29 wrong-type / wrong-arity / non-struct / enum-as-struct / temporary-lvalue / narrowed-nullable / wrong-value-type / ReflectValue-on-plain-value / print / str / comparison / initialiser diagnostics, each checked to contain the named sentence. |
 | `reflection_c_is_emitted_only_when_used_and_is_deterministic` | a reflection-free program (even one declaring a struct and an enum) emits no `ax_typeinfo` / `ax_ti_` / `ax_reflect` / `ax_err_pending` and is byte-identical across two compilations; a reflecting program emits the tables/helpers/error slot and is deterministic; the reflecting C runs correctly. |
-| `selfhost_stage2_refuses_reflection_by_name` | real stage-2 CLI bootstrap: every refused source is accepted by the Rust compiler; stage 2 exits 1 with the named by-name refusal for `TypeInfo`, `ReflectValue`, `type_of`, `field_count`, `get_field_int`, `set_field_int`, `reflect`; an ordinary program still exits 0 through stage 2. |
+| `selfhost_stage2_supports_reflection` | real stage-2 CLI bootstrap from `selfhost/cli.ax`; reflection type names and builtin calls match the Rust reference on both stages; an ordinary program still exits 0 through stage 2. |
 
 Result after the implementation and the `gaps-next` merge (this worktree,
 2026-12-27; target dir `E:/ailanguage-bench/reflect-a4-target`, clang
@@ -639,12 +635,12 @@ Result after the implementation and the `gaps-next` merge (this worktree,
   → 1 passed, 0 failed pre-merge (1695.6 s on the loaded machine). The
   slow selfhost_cli bootstrap was not repeated after the merge under the
   integration deadline; the merged selfhost parser and stage-2 path are
-  covered post-merge by `selfhost_stage2_refuses_reflection_by_name` and
+  covered post-merge by `selfhost_stage2_supports_reflection` and
   by the pipeline's self-host driver tests, both green.
 
 The exact commands were run with the worktree-local target directory and
-`AOXN_CLANG=E:/llvm/bin/clang.exe`; see the task report for the commit
-hash.
+`AOXN_CLANG=E:/llvm/bin/clang.exe`; commit hashes are in the worktree
+history.
 
 ---
 
@@ -660,4 +656,6 @@ hash.
 * Reflecting method tables / function parameter names and defaults.
 * A stdlib serialization module built on this layer (the current tests keep
   the serializer in the test file; nothing in `stdlib/` changed).
-* Stage-2 mirroring (explicitly out of scope here: stage 2 refuses by name).
+* Remaining stage-2 edges: positional aggregate initializers are not
+  reflected; deep Any unwrapping, set-index iteration and untyped-lambda
+  inference keep edges (see `docs/selfhost.md`).

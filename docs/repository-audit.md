@@ -1,14 +1,21 @@
 # Repository artifact and documentation audit (P2)
 
-Audit date: 2026-11-01. Bench: `D:/ailanguage-bench/c-parity-abi`,
-base HEAD `8f90aca`. This is an evidence inventory, not a cleanup operation.
-Existing concurrent source/document edits were left alone. This artifact-audit
-subtask added only this report, `tools/check_doc_links.py`, and
-`tools/test_check_doc_links.py`. It did not change CI, README or ignore rules.
-The overall P2 work includes separate CI/documentation changes by the main
-agent; the three-file restriction applies to this subtask, not the whole P2.
-No historical user files were deleted, moved, regenerated or executed by this
-subtask. No commits, pushes or network fetches were performed by this subtask.
+Audit date: 2026-11-01. Working bench: `D:/ailanguage-bench/c-parity-abi`,
+base HEAD `8f90aca`. This document is an evidence inventory, not a cleanup
+operation. Concurrent source/document edits already in the tree were left
+alone. This report, together with `tools/check_doc_links.py` and
+`tools/test_check_doc_links.py`, was the only artifact added by the audit
+pass; CI, README and ignore rules were not changed. The broader P2 work also
+included separate CI/documentation changes outside this inventory. No historical
+user files were deleted, moved, regenerated or executed, and no commits,
+pushes or network fetches were performed as part of this audit.
+
+The stray working-tree files listed below (`tmp_b1convert.py`, `tmp_time.txt`,
+`tmp_time_base.txt`, `axon_stdlib_test.txt`, and the `test/web-bench-*.zip`
+archives) were removed in the follow-up hygiene cleanup (PR #37, 2027-01-01).
+Their provenance and reference notes are retained here as the historical
+record; the Disposition column records this removal rather than an active,
+retained fixture.
 
 ## Evidence method and scope
 
@@ -23,21 +30,22 @@ reference search to avoid counting this inventory as an earlier consumer.
 ZIPs were inspected in memory without extracting. Git provenance means the
 first addition visible in local history, not proof of who originally authored
 or downloaded an artifact. No remote history was fetched. Ignored/untracked
-files in a different worktree are not present automatically in this bench.
+files in a different worktree are not present automatically in this working
+tree.
 
 ## Artifact inventory
 
-| Path | Tracked / ignored / present in this bench | Local provenance and actual references | Disposition |
+| Path | Tracked / ignored / present in this tree | Local provenance and actual references | Disposition |
 | --- | --- | --- | --- |
-| `axon_stdlib_test.txt` | Tracked, not ignored by current rules, present (15 bytes) | Added `9a4f658` (2026-09-06), v0.9 raw memory/stdlib change. Contents `hello from axon`. No exact-name text consumer found. `tests/pipeline.rs` instead writes `AOXN_stdlib_test.txt`, which `.gitignore` explicitly ignores. `axon` versus `AOXN` is a spelling difference, not just case; do not conflate the two. | Preserve as historical tracked test output; not an active fixture proved by references. |
+| `axon_stdlib_test.txt` | Tracked, not ignored by current rules, present (15 bytes) | Added `9a4f658` (2026-09-06), v0.9 raw memory/stdlib change. Contents `hello from axon`. No exact-name text consumer found. `tests/pipeline.rs` instead writes `AOXN_stdlib_test.txt`, which `.gitignore` explicitly ignores. `axon` versus `AOXN` is a spelling difference, not just case; do not conflate the two. | Removed in hygiene cleanup PR #37 (2027-01-01); retained here as a historical tracked test output, not an active fixture proved by references. |
 | `clang_shim.obj` | Not tracked, matches `.gitignore` rule `*.obj`, absent | No addition or other per-path history in local `--all`; no text reference to this name or `clang_shim` found. Object suffix is consistent with a build product, but producer/owner cannot be established from absent bytes/history. | No action. Ignore status does not authorize deleting another worktree's file. |
-| `tmp_b1convert.py` | Tracked, not ignored, present | Added `45c07b5` (2026-09-27), full-tree commit/platform measurements. Source rewrites `Diag { ... }` constructions in `src/typecheck.rs` and `src/parser.rs` into helpers. No caller/reference to the script name found. | Historical one-shot migration helper, **not** a read-only utility; inspected but never run. Preserve. |
-| `test/web-bench-macos-14.zip` | Tracked, not ignored, present | Added `54cb305` (2026-09-27), bilingual wiki commit. One entry: `last-results.json` (4,924 bytes). No archive-name consumer found. | Preserve historical benchmark archive, not evidence of current macOS support. |
-| `test/web-bench-ubuntu-latest.zip` | Tracked, not ignored, present | Same addition; one `last-results.json` (4,965 bytes). No archive-name consumer found. | Preserve. |
-| `test/web-bench-windows-latest(1).zip` | Tracked, not ignored, present | Same addition; one `last-results.json` (4,968 bytes). No archive-name consumer found. | Preserve filename and contents. |
+| `tmp_b1convert.py` | Tracked, not ignored, present | Added `45c07b5` (2026-09-27), full-tree commit/platform measurements. Source rewrites `Diag { ... }` constructions in `src/typecheck.rs` and `src/parser.rs` into helpers. No caller/reference to the script name found. | Removed in hygiene cleanup PR #37 (2027-01-01). Historical one-shot migration helper, **not** a read-only utility; inspected but never run. |
+| `test/web-bench-macos-14.zip` | Tracked, not ignored, present | Added `54cb305` (2026-09-27), bilingual wiki commit. One entry: `last-results.json` (4,924 bytes). No archive-name consumer found. | Removed in hygiene cleanup PR #37 (2027-01-01). Historical benchmark archive; not evidence of current macOS support. |
+| `test/web-bench-ubuntu-latest.zip` | Tracked, not ignored, present | Same addition; one `last-results.json` (4,965 bytes). No archive-name consumer found. | Removed in hygiene cleanup PR #37 (2027-01-01); historical snapshot only. |
+| `test/web-bench-windows-latest(1).zip` | Tracked, not ignored, present | Same addition; one `last-results.json` (4,968 bytes). No archive-name consumer found. | Removed in hygiene cleanup PR #37 (2027-01-01); historical snapshot only. |
 | `web/loadtest/last-results.json` | Tracked, not ignored, present | Added `2fb62eb` (2026-09-27), HTTP server/benchmark suite. `web/loadtest/bench.mjs` writes it; `.github/workflows/web-bench.yml` uploads it; `web/README.md`, `docs/web-benchmark.md`, and `AGENTS.md` reference raw results. Snapshot: Aoxn v0.26.3 / Node 22 / Next 15, 10s, 32 connections, 3 trials. | Keep raw measurement evidence; a later benchmark can overwrite this named output, so it is not an immutable/latest-version guarantee. |
-| `web/loadtest/ci-results/{macos-14,ubuntu-latest,windows-latest}.json` | All three tracked, not ignored, present | Added `54cb305`. `docs/web-benchmark.md` links the directory in two places. Snapshots: same version labels, 5s, 32 connections, 1 trial. Each JSON parses equal to the corresponding ZIP entry; byte strings are **not** equal, so only semantic duplication is established. | Retain alongside archives; not fresh cross-platform certification. |
-| `tmp_time.txt`, `tmp_time_base.txt` | Both tracked, not ignored, present | Added `45c07b5`; no exact-name tracked consumer found. First contains phase timings for `selfhost/driver_self_demo.ax` and old `D:/ailanguage` source paths; second is empty. Exact invocation/toolchain/environment not recorded. | Preserve raw timing evidence; insufficient for a reproducible performance claim. |
+| `web/loadtest/ci-results/{macos-14,ubuntu-latest,windows-latest}.json` | All three tracked, not ignored, present | Added `54cb305`. `docs/web-benchmark.md` links the directory in two places. Snapshots: same version labels, 5s, 32 connections, 1 trial. Each JSON parses equal to the corresponding ZIP entry; byte strings are **not** equal, so only semantic duplication is established. | Retained as raw measurement evidence; the matching ZIP archives were removed as noted above. Not fresh cross-platform certification. |
+| `tmp_time.txt`, `tmp_time_base.txt` | Both tracked, not ignored, present | Added `45c07b5`; no exact-name tracked consumer found. First contains phase timings for `selfhost/driver_self_demo.ax` and old `D:/ailanguage` source paths; second is empty. Exact invocation/toolchain/environment not recorded. | Removed in hygiene cleanup PR #37 (2027-01-01). Raw timing evidence kept as historical record only; insufficient for a reproducible performance claim. |
 
 The seven non-build working-tree reference lines for the requested names/raw
 result locations agree with the tracked scan: `AGENTS.md` (one), workflow
@@ -127,7 +135,7 @@ Validation snapshots (counts depend on which concurrent documents are present):
   paths, 0 historical paths, 23 command hints. Accepting existing
   document-local command paths removed the `web/README.md` `server_win.ax`
   false positive.
-- The main agent independently confirmed **11/11 unittest passes** and a
+- An independent verification run confirmed **11/11 unittest passes** and a
   **25 scanned / 4 allowlisted / 0 missing / 0 historical / 22 command hints**
   snapshot before the final report and README audit link were incorporated.
 - P2's subsequent run with this report present: **26 scanned / 4 allowlisted /
@@ -137,14 +145,15 @@ Validation snapshots (counts depend on which concurrent documents are present):
   The other 22 remain manual-review candidates, not confirmed defects.
 
 These are worktree observations, not a promise of a fixed count across future
-edits. After the README audit link and reports were incorporated, the main
-agent confirmed the final scan: **26 scanned / 4 allowlisted / 0 missing /
-0 historical / 23 command hints**, with **11/11 fixture tests passing**.
+edits. After the README audit link and reports were incorporated, the final
+scan confirmed: **26 scanned / 4 allowlisted / 0 missing / 0 historical /
+23 command hints**, with **11/11 fixture tests passing**.
 No live documentation was rewritten merely to suppress findings.
 
-### Overall P2 validation (main-agent evidence)
+### Overall P2 validation (independent verification)
 
-The main agent independently confirmed the following Windows/local results:
+The following Windows/local results were confirmed by an independent
+verification run:
 
 - Explicit locked root-crate test run passed **349 tests**.
 - Locked package suite passed **104 tests**.
@@ -156,6 +165,6 @@ The main agent independently confirmed the following Windows/local results:
 - No remote operations or release packaging were performed for this validation.
 
 The root command was `cargo test -p aoxn --locked`. Compiler/package and
-syntax results are attributed to the main agent, not to an artifact-audit
-rerun. This subtask only reran the lightweight checker and its fixture tests;
-it did not repeat compiler/package builds or heavy test suites.
+syntax results come from that independent verification, not from an audit
+rerun. The audit pass only reran the lightweight checker and its fixture
+tests; it did not repeat compiler/package builds or heavy test suites.
