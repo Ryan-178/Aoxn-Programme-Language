@@ -50,7 +50,7 @@ if ($LASTEXITCODE -ne 0) { throw "install failed" }   # WRONG
 ```
 
 `& $setup` returns immediately, the install is still running, `$LASTEXITCODE`
-is still unset 鈥?and `$null -ne 0` is **true**, so the gate throws on the spot
+is still unset — and `$null -ne 0` is **true**, so the gate throws on the spot
 while the install carries on in the background. Use:
 
 ```powershell

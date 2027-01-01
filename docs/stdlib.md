@@ -237,7 +237,7 @@ if (((__builtin_strcmp("windows", "windows") == 0))) { ... }
 so a Windows machine can answer a Linux question exactly: rewrite that one
 string literal to `"linux"` and recompile with clang. clang constant-folds
 `__builtin_strcmp` of two literals in the frontend, so the branch that is not
-taken never becomes a call 鈥?the resulting object's undefined-symbol table
+taken never becomes a call — the resulting object's undefined-symbol table
 **is** the Linux link's problem list. This is what
 `tests/stdlib_defect_pins.rs::dual_platform_modules_reference_no_foreign_platform_symbols`
 does for both dual-platform groups.
