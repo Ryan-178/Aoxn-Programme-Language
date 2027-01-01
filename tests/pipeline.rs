@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aoxn::build_exe;
 
-/// platform executable suffix (`.exe` on Windows, empty elsewhere) 閳?keeps the
+/// platform executable suffix (`.exe` on Windows, empty elsewhere) — keeps the
 /// suite portable without hardcoding the extension at every site
 const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
@@ -2233,7 +2233,7 @@ fn selfhost_driver_mirrors_radix_literals_and_escapes() {
 // ---- self-hosting: the Aoxn-written driver compiles a stdlib program ----
 
 /// fixture: a stdlib-importing program exercising generics, arrays, Vec and
-/// short-circuit logic 閳?the shared target for the self-hosting driver tests.
+/// short-circuit logic — the shared target for the self-hosting driver tests.
 /// The second half pushes the self-hosted codegen through nested aggregates:
 /// 2D arrays, structs with array-of-array fields, sub-array call arguments,
 /// 2D for-in, value-semantics copies of compound structs.
@@ -2474,7 +2474,7 @@ fn selfhost_driver_self_compiles() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "selfcompile OK\n");
 
     // stage 2: the compiler built by the Aoxn compiler compiles a stdlib
-    // program 閳?the fixed point closes when its product behaves identically
+    // program — the fixed point closes when its product behaves identically
     let stage2 = manifest.join("target").join(format!("selfhost_stage2{EXE}"));
     assert!(stage2.exists(), "stage-2 compiler was not emitted");
     let dir = manifest

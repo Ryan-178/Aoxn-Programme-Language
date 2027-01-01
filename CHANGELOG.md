@@ -1967,7 +1967,7 @@ runtime value is what CPython 3 prints for the same expression.
 
 ### Fixed
 
-- **The release workflow's own installer gate could not work** 鈥?it threw
+- **The release workflow's own installer gate could not work** — it threw
   "the installer reported a failure" on a *successful* install, with `aoxn
   doctor` printing `status: ok` underneath the exception. The cause is a
   platform fact, not a typo: `aoxn-setup.exe` is a **GUI-subsystem** binary
@@ -1976,7 +1976,7 @@ runtime value is what CPython 3 prints for the same expression.
   does not set `$LASTEXITCODE` from it**. So `& $setup` returned while the
   install was still running, `$LASTEXITCODE` was still unset, and
   `if ($LASTEXITCODE -ne 0)` fired on `$null -ne 0`. The ordering in the log
-  was the tell 鈥?the failure appeared *before* the installer's own last lines.
+  was the tell — the failure appeared *before* the installer's own last lines.
   `release.yml` now uses `Start-Process -Wait -PassThru` and the process's real
   `ExitCode`, and `docs/install.md` documents the pattern for anyone scripting
   the installer, since this traps every wrapper, not only CI.
@@ -2208,13 +2208,13 @@ library's network/JSON layer found by an audit of the shipped code.
 ### Fixed
 
 - **`dual_platform_modules_reference_no_foreign_platform_symbols` still could
-  not run on Linux** 鈥?twice in a row, for the same underlying reason.
+  not run on Linux** — twice in a row, for the same underlying reason.
 
   v0.50.7 rewrote `__builtin_strcmp("windows", "windows")`; v0.50.8 added
   `("windows", "linux")` alongside it. Both were wrong in the same way: the
   backend folds `target_os()` to the **build host's** name and the builtin is
   the LEFT operand in every stdlib comparison, so the folded value is the
-  FIRST argument 鈥?a Windows build emits `("windows", "windows")` but a Linux
+  FIRST argument — a Windows build emits `("windows", "windows")` but a Linux
   build emits `("linux", "windows")`. The second argument is the source
   literal and must not move; rewriting it would make every comparison TRUE
   rather than folding it.
@@ -2224,7 +2224,7 @@ library's network/JSON layer found by an audit of the shipped code.
   rewrite is idempotent so a host already reading "linux" is untouched.
 
   **The lesson is the one the audit itself preaches.** A test written on
-  Windows cannot see the Linux spelling of anything 鈥?I picked the two
+  Windows cannot see the Linux spelling of anything — I picked the two
   patterns from a Windows build, then "fixed" the failure by adding the one
   other spelling I could imagine, rather than by asking what a Linux build
   emits. Guessing the other platform's output twice is worse than not
@@ -2236,9 +2236,9 @@ library's network/JSON layer found by an audit of the shipped code.
   committed) so the compiler folds as a Linux build does, and the pin was run
   in that configuration:
 
-  - **passes** with every guard in place 鈥?the Linux path is exercised, not
+  - **passes** with every guard in place — the Linux path is exercised, not
     assumed;
-  - **fails** with `net_query_status`'s guard removed, naming `WinHttp` 鈥?so
+  - **fails** with `net_query_status`'s guard removed, naming `WinHttp` — so
     it is not passing vacuously either.
 
   That is a stronger check than the original: the Linux configuration of
@@ -2255,7 +2255,7 @@ library's network/JSON layer found by an audit of the shipped code.
 
 - **The v0.50.7 Linux-simulation pin only worked on Windows.** It rewrote
   `__builtin_strcmp("windows", "windows")` to `"linux"` and asserted that
-  pattern was present 鈥?but the backend spells the fold's second argument
+  pattern was present — but the backend spells the fold's second argument
   with the BUILD's own OS name, so on a Linux build the emitted text already
   reads `("windows", "linux")` and the pin failed on Linux with
 
@@ -2268,7 +2268,7 @@ library's network/JSON layer found by an audit of the shipped code.
   the void-check is kept in the stronger form: after normalisation NO fold
   may still read `"windows"`, so the test fails loudly rather than quietly
   measuring nothing. On a Linux build the replacement is a no-op, which is
-  exactly right 鈥?that object already IS the Linux object.
+  exactly right — that object already IS the Linux object.
 
   Worth stating plainly: the "the check is void" assertion did its job. It
   caught a pin that would have been silently meaningless on half the CI
@@ -2293,7 +2293,7 @@ library's network/JSON layer found by an audit of the shipped code.
   the README promising "a clean no-transport-on-this-platform error rather
   than failing to link". The two public entry points do gate themselves with
   `if target_os() != "windows": return <error>`, and that made THEIR WinHTTP
-  calls dead on Linux 鈥?but four helpers called WinHTTP with no guard of their
+  calls dead on Linux — but four helpers called WinHTTP with no guard of their
   own:
 
   | function | leaked symbols |
@@ -2309,7 +2309,7 @@ library's network/JSON layer found by an audit of the shipped code.
   status `-1`, headers `""`, a stream with `got = 0`, a close that is a no-op.
   No caller had to change.
 
-  The SDK tests could never have caught this 鈥?they are `#![cfg(windows)]`,
+  The SDK tests could never have caught this — they are `#![cfg(windows)]`,
   so no Linux build of this module ever happened in CI.
 
 ### A way to check Linux from a Windows machine
@@ -2317,13 +2317,13 @@ library's network/JSON layer found by an audit of the shipped code.
 `target_os()` is a compile-time fold, emitted as
 `if (__builtin_strcmp("windows", "windows") == 0)`. Rewriting that one string
 literal to `"linux"` and recompiling with clang performs exactly the fold a
-Linux build performs 鈥?clang constant-folds `__builtin_strcmp` of two literals
+Linux build performs — clang constant-folds `__builtin_strcmp` of two literals
 in the frontend, so the untaken branch never becomes a call. The resulting
 object's undefined-symbol table is then the Linux link's problem list.
 
 - **New `dual_platform_modules_reference_no_foreign_platform_symbols`** in
   `tests/stdlib_defect_pins.rs` does this for two probes (the os/glob/pathlib/
-  time/datetime group, and the `net/` group 鈥?separate programs because the
+  time/datetime group, and the `net/` group — separate programs because the
   resolver correctly refuses to star-import `os.ax` and `net/http.ax` into one
   namespace, they both declaring `GetLastError` and `Sleep`). It asserts the
   simulated object names no Win32 API at all, and it asserts the rewrite
@@ -2334,7 +2334,7 @@ object's undefined-symbol table is then the Linux link's problem list.
   times in this series (`time`/`datetime`, the separator sweep, `http.ax`).
   Both existing dual-platform groups pass it: the simulated Linux object for
   the core group references only POSIX and libc (`chdir`, `clock_gettime`,
-  `localtime_r`, `nanosleep`, `opendir`, `readlink`, 鈥? 鈥?which also
+  `localtime_r`, `nanosleep`, `opendir`, `readlink`, … — which also
   independently confirms that the v0.50.1/v0.50.3 POSIX branches are the ones
   that go live.
 
@@ -2521,8 +2521,8 @@ object's undefined-symbol table is then the Linux link's problem list.
 ### Fixed
 
 - **`stdlib/time.ax` and `stdlib/datetime.ax` could not link on Linux.**
-  Both modules (v0.44.0) called the Win32 clocks unconditionally 鈥?  `QueryPerformanceCounter`, `GetSystemTimeAsFileTime`, `GetTickCount64`,
-  `Sleep`, `GetLocalTime` 鈥?so every program importing them failed at the
+  Both modules (v0.44.0) called the Win32 clocks unconditionally —  `QueryPerformanceCounter`, `GetSystemTimeAsFileTime`, `GetTickCount64`,
+  `Sleep`, `GetLocalTime` — so every program importing them failed at the
   link step on Linux (`undefined reference to 'GetLocalTime'`,
   `clang: error: linker command failed with exit code 1`), which is where
   the `ubuntu-latest` CI job stood at `tests/datetime.rs`. Invisible on
@@ -2541,7 +2541,7 @@ object's undefined-symbol table is then the Linux link's problem list.
 
   Why the branch is dropped at all: `if target_os() == "windows"` is
   emitted as `__builtin_strcmp("windows", "windows") == 0`, and clang
-  constant-folds that before code generation 鈥?so the branch not taken
+  constant-folds that before code generation — so the branch not taken
   never becomes a call, and its symbols never reach the object file. This
   holds at `-O0` as well as `-O3` (verified both with a standalone clang
   probe and by reading the undefined-symbol table of the real generated
@@ -2551,7 +2551,7 @@ object's undefined-symbol table is then the Linux link's problem list.
 - Pinned by `tests/datetime.rs::clock_modules_reference_only_this_platform`:
   it compiles every clock entry point to an OBJECT FILE and asserts the
   object names this platform's clock symbols and NOT the other platform's.
-  It is a two-way pin 鈥?the same assertion runs on both CI platforms, so
+  It is a two-way pin — the same assertion runs on both CI platforms, so
   a missing guard on either side fails the build instead of waiting for a
   user on the other OS.
 
@@ -5914,7 +5914,7 @@ builtins, robustness) follow.
   for process spawning.
 
 ### Fixed
-- Lexer: `>=` was lexed as `>` (a latent bug no earlier test caught 鈥?  `4 >= 5` is false under both). Added boundary-equality regression tests.
+- Lexer: `>=` was lexed as `>` (a latent bug no earlier test caught —  `4 >= 5` is false under both). Added boundary-equality regression tests.
 
 ## [0.8.1] - 2026-09-06
 
@@ -5923,31 +5923,31 @@ builtins, robustness) follow.
   libraries (LLVM-C, crypto, ...).
 - Self-hosting proof of concept: `examples/ffi_llvm.ax` drives the LLVM-C
   API from Aoxn (pointers pass as `int`, ABI-identical on x86-64) and emits
-  real IR 鈥?`define i64 @answer() { ret i64 42 }`.
+  real IR — `define i64 @answer() { ret i64 42 }`.
 - Self-hosting feasibility assessment: `docs/selfhost.md` (capability
   matrix, gap analysis, staged bootstrap plan, verdict: feasible).
 
 ## [0.8.0] - 2026-09-06
 
 ### Added
-- **Import / module system**: `import "../stdlib/stdlib.ax"` 鈥?paths resolve
+- **Import / module system**: `import "../stdlib/stdlib.ax"` — paths resolve
   relative to the importing file; include-once per canonical path; circular
   imports rejected with the full cycle chain.
 - **File-aware diagnostics**: every error now names its source file
   (`[type] stdlib/stdlib.ax:130:20: ...`, also in `--json` output).
-- `Aoxn build / run / ir` are now import-aware 鈥?`Aoxn run examples\stdlib_demo.ax`
+- `Aoxn build / run / ir` are now import-aware — `Aoxn run examples\stdlib_demo.ax`
   alone pulls in the standard library.
 
 ## [0.7.0] - 2026-09-06
 
 ### Added
-- **Generic functions**: `def sort[T, N](arr: [T; N]) -> [T; N]` 鈥?type
+- **Generic functions**: `def sort[T, N](arr: [T; N]) -> [T; N]` — type
   parameters `T` and array-length parameters `N`, monomorphized at every call
   site (deterministic mangled instances like `sort.i.8`).
 - The length parameter is usable as an `int` constant inside generic bodies
   (`range(N)`, `N - 1`).
 - Standard library rewritten with generics: `sort`, `linear_search`,
-  `binary_search`, `max_of`, `min_of`, `reverse`, `sum_int`, `sum_float` 鈥?  replacing the fixed-size `_8` functions.
+  `binary_search`, `max_of`, `min_of`, `reverse`, `sum_int`, `sum_float` —  replacing the fixed-size `_8` functions.
 
 ### Fixed
 - Generic declarations no longer reach codegen (a `[T; usize::MAX]` type
@@ -5956,10 +5956,10 @@ builtins, robustness) follow.
 ## [0.6.0] - 2026-09-06
 
 ### Added
-- `extern def` 鈥?C FFI declarations (bodyless, resolved at link time).
+- `extern def` — C FFI declarations (bodyless, resolved at link time).
 - Multi-file compilation: `Aoxn build main.ax stdlib/stdlib.ax` merges all
   inputs into one namespace (build / run / ir).
-- `stdlib/stdlib.ax` 鈥?the standard library written in Aoxn itself: math
+- `stdlib/stdlib.ax` — the standard library written in Aoxn itself: math
   (`abs/min/max/clamp/pow_i/gcd/lcm/isqrt/is_prime/hypot` + `sqrt/floor/ceil`
   via FFI), search, sort.
 - `examples/stdlib_demo.ax`.
@@ -5973,7 +5973,7 @@ builtins, robustness) follow.
 - `break` / `continue`.
 - f-strings: `f"hello {name}, {1 + 2}"` with `{{`/`}}` escapes and arbitrary
   expressions; desugars to `"lit" + str(expr) + ...`.
-- `str()` builtin (int 鈫?decimal, float 鈫?`%f`, bool 鈫?`true`/`false`).
+- `str()` builtin (int → decimal, float → `%f`, bool → `true`/`false`).
 
 ### Added (CI)
 - GitHub Actions: windows-latest, winget LLVM, full test suite + smoke test.
@@ -5988,7 +5988,7 @@ builtins, robustness) follow.
 
 ### Design
 - Strings are immutable; concatenation results are heap-allocated and never
-  freed (no GC yet 鈥?documented behavior).
+  freed (no GC yet — documented behavior).
 
 ## [0.3.0] - 2026-09-05
 
@@ -6002,7 +6002,7 @@ builtins, robustness) follow.
 
 ### Fixed
 - Struct GEP field indices must be i32 constants (LangRef rule).
-- Large aggregates are never materialized as SSA values 鈥?`load [50000 x i64]`
+- Large aggregates are never materialized as SSA values — `load [50000 x i64]`
   made SROA/O3 hang; assignment now goes through memcpy.
 
 ## [0.2.0] - 2026-09-05
@@ -6022,8 +6022,8 @@ builtins, robustness) follow.
 
 ### Added
 - Initial compiler in Rust with zero external crates: hand-written LLVM-C FFI
-  (no inkwell/llvm-sys), pipeline lexer 鈫?parser 鈫?strict typecheck 鈫?LLVM O3
-  鈫?object file 鈫?clang link.
+  (no inkwell/llvm-sys), pipeline lexer → parser → strict typecheck → LLVM O3
+  → object file → clang link.
 - Primitives (int/float/bool/string), functions (mutual recursion), control
   flow, `print` builtin.
 - `Aoxn build / run / ir` CLI with `--json` diagnostics for AI agents.

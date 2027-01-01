@@ -125,17 +125,17 @@ produces:
 ```llvm
 define i64 @answer() {
 entry:
-  ret i64 42          ; LLVMBuildAdd(20, 22) 鈥?O3 constant-folded
+  ret i64 42          ; LLVMBuildAdd(20, 22) — O3 constant-folded
 }
 ```
 
 Key facts established by this experiment:
 
 - **Pointers work as `int`**: LLVM handles (`LLVMContextRef`, `TypeRef`,
-  ...) are 8-byte values; Aoxn `int` is i64 鈥?ABI-identical on x86-64. No
+  ...) are 8-byte values; Aoxn `int` is i64 — ABI-identical on x86-64. No
   pointer type is needed to *hold* opaque handles.
 - **Strings work as `char*`**: Aoxn string literals/heap strings are
-  NUL-terminated byte buffers 鈥?exactly what the C API expects.
+  NUL-terminated byte buffers — exactly what the C API expects.
 - **Any C library can be linked**: `-l LLVM-C -L <dir>` flags pass through
   to clang (v0.8).
 - Scalable pattern: the entire LLVM-C surface the compiler needs is
@@ -152,24 +152,24 @@ Key facts established by this experiment:
 | HashMap for symbol tables | none | dynamic arrays + linear/probing |
 | String building (lexer) | `+` concat, no indexing | **string indexing / char** |
 | Mutating buffers (lexer, codegen strings) | immutable strings | **mutable byte buffers** |
-| LLVM-C FFI | `extern def` (int/string) | proven 鉁?|
+| LLVM-C FFI | `extern def` (int/string) | proven ✓ |
 | Spawn clang for linking | none | `extern def system(...)` or CreateProcess |
 | Read source files | none | `fopen/fread` via FFI (needs ptr-as-int) |
-| Generics for containers | 鉁?monomorphized | none |
-| Modules, file loading | 鉁?imports | none |
-| Diagnostics w/ files, JSON output | 鉁?| none |
+| Generics for containers | ✓ monomorphized | none |
+| Modules, file loading | ✓ imports | none |
+| Diagnostics w/ files, JSON output | ✓ | none |
 
 ## 3. Gaps, ranked
 
-### B1 鈥?dynamic arrays (blocker)
+### B1 — dynamic arrays (blocker)
 A growable `Vec[T]` in the stdlib, built on `malloc`/`realloc` via FFI.
 Generics already exist, so `Vec[T]` is a stdlib artifact, not a compiler
 feature. Needs: pointer-holding (int is fine), malloc/realloc/free externs,
-and **addressability** 鈥?growing a vec must write back its pointer:
+and **addressability** — growing a vec must write back its pointer:
 `v = vec_push(v, item)` (functional style, value semantics preserved).
 Effort: ~150 lines of stdlib. Unblocks token vectors, AST nodes, scopes.
 
-### B2 鈥?sum types or tagged-union ergonomics (blocker for sane AST)
+### B2 — sum types or tagged-union ergonomics (blocker for sane AST)
 The AST is enums all the way down (`Expr::Binary{op,lhs,rhs}`). Without sum
 types, use the C pattern:
 
@@ -188,22 +188,22 @@ Alternative: add real `enum`/`match` to the language (bigger language
 change, better long-term). Recommendation: **arena + tagged structs first,
 `match` syntax later**.
 
-### B3 鈥?string indexing / mutable byte buffers (major)
-The lexer needs `s[i]`, `s[i] = c`, char鈫攊nt. Options:
+### B3 — string indexing / mutable byte buffers (major)
+The lexer needs `s[i]`, `s[i] = c`, char ↔ int. Options:
 - stdlib functions over malloc'd buffers (`buf_get`, `buf_set`, `buf_len`)
-  using int-as-pointer FFI 鈥?no language change;
+  using int-as-pointer FFI — no language change;
 - or first-class `char` type + indexing (language change, on roadmap anyway).
 Recommendation: buffer functions in stdlib now, `char` later.
 
-### B4 鈥?file I/O + process spawn (major, small)
-`fopen/fread/fclose` and `system`/`CreateProcess` via `extern def` 鈥?all
+### B4 — file I/O + process spawn (major, small)
+`fopen/fread/fclose` and `system`/`CreateProcess` via `extern def` — all
 pointer-as-int friendly. ~40 lines of stdlib. Unblocks reading sources and
 invoking clang.
 
-### M1 鈥?unsigned/byte types (minor)
+### M1 — unsigned/byte types (minor)
 i64 covers char-classification and sizes; `u8` is a nicety, not a need.
 
-### M2 鈥?compile-time evaluation (not needed)
+### M2 — compile-time evaluation (not needed)
 The Rust compiler does no comptime; self-hosting doesn't require it.
 
 ## 4. Bootstrap plan
@@ -248,9 +248,9 @@ test coverage), the plan is:
 1. **v0.9**: Vec[T] + buffer/string utils + file IO + process spawn (stdlib
    work, no language changes except maybe `char`).
 2. **v1.0**: arena-tagged-union discipline proven by writing a REAL tool in
-   Aoxn that parses Aoxn syntax (the stage-1 lexer only) 鈥?the dress
+   Aoxn that parses Aoxn syntax (the stage-1 lexer only) — the dress
    rehearsal.
-3. **v1.1鈥搗1.3**: parser 鈫?typecheck 鈫?codegen in Aoxn, ported
+3. **v1.1–v1.3**: parser → typecheck → codegen in Aoxn, ported
    component-by-component, each keeping the 75-test pipeline green from both
    compilers.
 4. **v1.4**: fixed-point CI (stage2 == stage1), self-hosting achieved.
@@ -258,10 +258,10 @@ test coverage), the plan is:
 ## 6. Risks
 
 - **Speed of the Aoxn compiler compiled by itself**: the pipeline is
-  dominated by LLVM O3 (a C library), not by our Rust code 鈥?the risk is
+  dominated by LLVM O3 (a C library), not by our Rust code — the risk is
   small; the interpreter-free design helps.
 - **Value semantics copying large AST nodes**: arena + indices (B2) avoids
-  big copies by design 鈥?this is why the arena is the recommended pattern.
+  big copies by design — this is why the arena is the recommended pattern.
 - **Debugging without a debugger story**: Aoxn diagnostics must be excellent
   (they are, `--json`) because stage-1 bugs will surface as Aoxn-side
   panics; mitigate with a `assert(cond, msg)` builtin early.
@@ -272,6 +272,6 @@ test coverage), the plan is:
 
 Feasible. The two genuinely new compiler features are dynamic arrays (stdlib)
 and a disciplined arena/tagged-union style (no language change required);
-everything else the pipeline needs 鈥?FFI, generics, modules, file-aware
-diagnostics 鈥?already exists and the LLVM-C path is proven end-to-end by a
+everything else the pipeline needs — FFI, generics, modules, file-aware
+diagnostics — already exists and the LLVM-C path is proven end-to-end by a
 working example in the repository.
