@@ -364,7 +364,7 @@ Path('target/chain.ax').write_text(source, encoding='utf-8')
 - `adv!` 宏两份(`lexer.rs:91` vs `:480`)、字符串转义两份(`:290` vs `:592`)。
 
 ### B5. 清理
-- 注释 mojibake(乱码破折号 `鈥?`):`lexer.rs:450`、`ast.rs:102/199`、
+- 注释 mojibake(乱码破折号):`lexer.rs:450`、`ast.rs:102/199`、
   `lib.rs:84/90`、`parser.rs:479`、`codegen.rs:421/436/728`、
   `typecheck.rs:1419` 等 —— 统一替换为 `—`;
 - 死代码:`typecheck.rs:799` 恒空字符串条件;`:236/244` 重复 clear;
