@@ -525,6 +525,7 @@ def asset_path(name: string) -> string:
 # POSIX, the process exit code on Windows. Most callers want `system_exit_code`
 # below, which normalizes both.
 extern def system(cmd: string) -> int
+extern def getenv(name: string) -> string
 
 # run a shell command and return its exit code on every platform.
 # POSIX `system()` reports a wait status (`exit 7` -> 1792) while Windows

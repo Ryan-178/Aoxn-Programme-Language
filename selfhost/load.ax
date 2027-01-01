@@ -13,9 +13,9 @@ import * from "../stdlib/stdlib.ax"
 import * from "./lexer.ax"
 import * from "./parser.ax"
 import * from "./typecheck.ax"
+import * from "./rustscan.ax"
 
 # environment lookup shared with the driver's option defaults
-extern def getenv(name: string) -> string
 
 def env_str(name: string, dflt: string) -> string:
     v = getenv(name)
@@ -59,6 +59,15 @@ struct LoadState:
     p: PState
     root: int
     files: Vec
+    node_files: Vec
+    imp_al: Vec
+    imp_tgt: Vec
+    imp_kind: Vec
+    imp_node: Vec
+    nb_spell: Vec
+    nb_orig: Vec
+    nb_tgt: Vec
+    decl_names: Vec
     stack: Vec
     err: int
     errmsg: string
@@ -74,6 +83,15 @@ def load_new() -> LoadState:
         p=parser_new(lex_state_new("")),
         root=-1,
         files=vec_new(),
+        node_files=vec_new(),
+        imp_al=vec_new(),
+        imp_tgt=vec_new(),
+        imp_kind=vec_new(),
+        imp_node=vec_new(),
+        nb_spell=vec_new(),
+        nb_orig=vec_new(),
+        nb_tgt=vec_new(),
+        decl_names=vec_new(),
         stack=vec_new(),
         err=0,
         errmsg="",
@@ -175,6 +193,84 @@ def join_path(dir: string, rel: string) -> string:
         return normalize_path(rel)
     return normalize_path(dir + "/" + rel)
 
+def file_exists(path: string) -> int:
+    h = fopen(path, "rb")
+    if h == 0:
+        return 0
+    fclose(h)
+    return 1
+
+def ls_file_set(ls: LoadState, node: int, path: string) -> LoadState:
+    while ls.node_files.len <= node:
+        ls.node_files = vec_push(ls.node_files, as_ptr(""))
+    vec_set(ls.node_files, node, as_ptr(path))
+    return ls
+
+# Parse a synthetic Aoxn source (produced by the .rs scanner) and splice its
+# `extern def` declarations into the global program root.
+def ls_splice_source(ls: LoadState, src: string, path: string) -> LoadState:
+    lx = lex_all(lex_state_new(src))
+    if lx.error == 1:
+        return load_err_at(ls, "parse", path, lx.err_line, lx.err_col, lex_error_msg(lx), path + ": " + lex_error_msg(lx))
+    ls.p.st = lx
+    ls.p.idx = 0
+    ls.p.err = 0
+    ls.p = parse_program(ls.p)
+    if ls.p.err == 1:
+        return load_err_at(ls, "parse", path, ls.p.err_line, ls.p.err_col, ls.p.errmsg, path + ": " + ls.p.errmsg)
+    root = ls.p.root
+    ch = node_child(ls.p, root)
+    while ch != -1:
+        nxt = node_next(ls.p, ch)
+        if node_tag(ls.p, ch) == N_EXTERN():
+            nm = node_sval(ls.p, ch)
+            if ls_name_known(ls, nm) == 0:
+                vec_set(ls.p.n_next, ch, -1)
+                ls.p = append_child(ls.p, ls.root, ch)
+                ls = ls_file_set(ls, ch, path)
+                ls = ls_decl_note(ls, nm)
+        ch = nxt
+    return ls
+
+def ls_name_known(ls: LoadState, name: string) -> int:
+    i = 0
+    while i < ls.decl_names.len:
+        if as_string(vec_get(ls.decl_names, i)) == name:
+            return 1
+        i = i + 1
+    return 0
+
+def ls_decl_note(ls: LoadState, name: string) -> LoadState:
+    ls.decl_names = vec_push(ls.decl_names, as_ptr(name))
+    return ls
+
+def ls_file_of(ls: LoadState, node: int, dflt: string) -> string:
+    if node < ls.node_files.len:
+        v = as_string(vec_get(ls.node_files, node))
+        if v != "":
+            return v
+    return dflt
+
+# Probe `<base>`, `<base>.ax`, `<base>.rs`, `<base>.css`, `<base>/index.ax`.
+# Returns the first readable candidate, or the original base for the loader's
+# missing-file diagnostic.
+def probe_module(base: string) -> string:
+    if file_exists(base) == 1:
+        return base
+    ax = base + ".ax"
+    if file_exists(ax) == 1:
+        return ax
+    rs = base + ".rs"
+    if file_exists(rs) == 1:
+        return rs
+    css = base + ".css"
+    if file_exists(css) == 1:
+        return css
+    idx = base + "/index.ax"
+    if file_exists(idx) == 1:
+        return idx
+    return base
+
 def lex_error_msg(st: LexState) -> string:
     n = st.kinds.len
     if n == 0:
@@ -183,11 +279,30 @@ def lex_error_msg(st: LexState) -> string:
         return tk_sval(st, n - 1)
     return "lexical error"
 
+# True when `path` ends with the file extension `.ext` (e.g. "rs", "css").
+def path_has_ext(path: string, ext: string) -> int:
+    n = len(path)
+    m = len(ext)
+    if n <= m + 1:
+        return 0
+    if str_get(path, n - m - 1) != 46:
+        return 0
+    i = 0
+    while i < m:
+        if str_get(path, n - m + i) != str_get(ext, i):
+            return 0
+        i = i + 1
+    return 1
+
 def resolve_import(importer: string, spec: string) -> string:
     if spec == "stdlib" or spec_prefix(spec, "stdlib/") == 1:
         # stdlib paths are cwd- or env-rooted, never importer-relative
         return normalize_path(resolve_specifier(spec))
-    return join_path(dir_of(importer), spec)
+    if len(spec) > 0 and str_get(spec, 0) == 47:
+        # absolute specifier: never joined against the importer directory
+        return normalize_path(spec)
+    base = join_path(dir_of(importer), spec)
+    return probe_module(base)
 
 def load_file(ls: LoadState, path: string) -> LoadState:
     if ls.err == 1:
@@ -199,6 +314,22 @@ def load_file(ls: LoadState, path: string) -> LoadState:
     ls.files = vec_push(ls.files, as_ptr(path))
     ls.stack = vec_push(ls.stack, as_ptr(path))
     ls.n_imports = ls.n_imports + 1
+    # `.rs` inputs are Rust bridges: scan for `#[no_mangle] extern "C" fn`
+    # signatures and synthesize matching `extern def` declarations (mirrors
+    # src/rust.rs). `.css` inputs are not Aoxn source and are inert for now.
+    if path_has_ext(path, "rs") == 1:
+        rs_src = read_file(path)
+        if rs_src == "":
+            ls.stack = vec_pop(ls.stack)
+            return load_err_at(ls, "io", path, 0, 0, "cannot open '" + path + "'", "cannot open '" + path + "'")
+        gen = rs_scan(rs_src)
+        if gen != "":
+            ls = ls_splice_source(ls, gen, path)
+        ls.stack = vec_pop(ls.stack)
+        return ls
+    if path_has_ext(path, "css") == 1:
+        ls.stack = vec_pop(ls.stack)
+        return ls
     src = read_file(path)
     if src == "":
         return load_err_at(ls, "io", path, 0, 0, "cannot open '" + path + "'", "cannot open '" + path + "'")
@@ -220,18 +351,271 @@ def load_file(ls: LoadState, path: string) -> LoadState:
             if imp == -1:
                 return load_err(ls, path + ": malformed import")
             rel = node_sval(ls.p, imp)
-            ls = load_file(ls, resolve_import(path, rel))
+            tgt = resolve_import(path, rel)
+            kind = node_ival(ls.p, ch)
+            alias = node_sval(ls.p, ch)
+            spelling = alias
+            if spelling == "":
+                spelling = rel
+            ls.imp_al = vec_push(ls.imp_al, as_ptr(spelling))
+            ls.imp_tgt = vec_push(ls.imp_tgt, as_ptr(tgt))
+            ls.imp_kind = vec_push(ls.imp_kind, kind)
+            ls.imp_node = vec_push(ls.imp_node, ch)
+            if kind == 1:
+                nm = node_next(ls.p, imp)
+                while nm != -1:
+                    if node_tag(ls.p, nm) == N_IMPORT_NAME():
+                        orig_node = node_child(ls.p, nm)
+                        orig = node_sval(ls.p, orig_node)
+                        local = node_sval(ls.p, nm)
+                        if local == "":
+                            local = orig
+                        ls.nb_spell = vec_push(ls.nb_spell, as_ptr(local))
+                        ls.nb_orig = vec_push(ls.nb_orig, as_ptr(orig))
+                        ls.nb_tgt = vec_push(ls.nb_tgt, as_ptr(tgt))
+                    nm = node_next(ls.p, nm)
+            ls = load_file(ls, tgt)
         else:
-            # detach from the per-file chain before splicing into the
-            # global program root (append_child does not reset `next`)
-            vec_set(ls.p.n_next, ch, -1)
-            ls.p = append_child(ls.p, ls.root, ch)
+            ntag = node_tag(ls.p, ch)
+            nname = node_sval(ls.p, ch)
+            dup_extern = 0
+            if ntag == N_EXTERN() and ls_name_known(ls, nname) == 1:
+                dup_extern = 1
+            if dup_extern == 0:
+                # detach from the per-file chain before splicing into the
+                # global program root (append_child does not reset `next`)
+                vec_set(ls.p.n_next, ch, -1)
+                ls.p = append_child(ls.p, ls.root, ch)
+                ls = ls_file_set(ls, ch, path)
+                if ntag == N_EXTERN() or ntag == N_FN():
+                    ls = ls_decl_note(ls, nname)
         ch = nxt
     ls.stack = vec_pop(ls.stack)
+    return ls
+
+# ---- namespace resolution (v0.43.0, mirrors src/resolve.rs in the selfhost's
+# flat model) ----
+
+def qual_root(s: string) -> string:
+    i = 0
+    while i < len(s):
+        if str_get(s, i) == 46:
+            return str_slice(s, 0, i)
+        i = i + 1
+    return s
+
+def qual_member(s: string) -> string:
+    i = 0
+    while i < len(s):
+        if str_get(s, i) == 46:
+            return str_slice(s, i + 1, len(s) - i - 1)
+        i = i + 1
+    return ""
+
+def ls_alias_target(ls: LoadState, al: string) -> string:
+    i = 0
+    while i < ls.imp_kind.len:
+        if vec_get(ls.imp_kind, i) == 2:
+            if as_string(vec_get(ls.imp_al, i)) == al:
+                return as_string(vec_get(ls.imp_tgt, i))
+        i = i + 1
+    return ""
+
+# Bare selective/star name binding: `plus` -> `addone` when the selective
+# import listed `addone as plus` from a module whose exports contain addone.
+def ls_name_binding(ls: LoadState, spell: string) -> string:
+    i = 0
+    while i < ls.nb_spell.len:
+        if as_string(vec_get(ls.nb_spell, i)) == spell:
+            tgt = as_string(vec_get(ls.nb_tgt, i))
+            orig = as_string(vec_get(ls.nb_orig, i))
+            if ls_export_has(ls, tgt, orig) == 1:
+                return orig
+            return ""
+        i = i + 1
+    return ""
+
+def ls_export_has(ls: LoadState, target: string, name: string) -> int:
+    ch = node_child(ls.p, ls.root)
+    while ch != -1:
+        decl_file = ls_file_of(ls, ch, target)
+        if decl_file == target and node_sval(ls.p, ch) == name:
+            return 1
+        ch = node_next(ls.p, ch)
+    return 0
+
+# ---- selective-import visibility (mirrors src/resolve.rs `visible` set) ----
+
+# True when `tgt` was pulled in by a star import (`import * from "..."`).
+def ls_is_star(ls: LoadState, tgt: string) -> int:
+    i = 0
+    while i < ls.imp_kind.len:
+        if vec_get(ls.imp_kind, i) == 0:
+            if as_string(vec_get(ls.imp_tgt, i)) == tgt:
+                return 1
+        i = i + 1
+    return 0
+
+# True when `tgt` was the target of a selective (`from p import a, b`) import.
+def ls_is_selective(ls: LoadState, tgt: string) -> int:
+    i = 0
+    while i < ls.nb_tgt.len:
+        if as_string(vec_get(ls.nb_tgt, i)) == tgt:
+            return 1
+        i = i + 1
+    return 0
+
+# True when `name` was explicitly listed in a selective import targeting `tgt`.
+def ls_is_listed(ls: LoadState, tgt: string, name: string) -> int:
+    i = 0
+    while i < ls.nb_tgt.len:
+        if as_string(vec_get(ls.nb_tgt, i)) == tgt and as_string(vec_get(ls.nb_orig, i)) == name:
+            return 1
+        i = i + 1
+    return 0
+
+def ls_entry_path(ls: LoadState) -> string:
+    if ls.files.len == 0:
+        return ""
+    return as_string(vec_get(ls.files, 0))
+
+def ls_chr(b: int) -> string:
+    buf = malloc(2)
+    store_u8(buf, 0, b)
+    store_u8(buf, 1, 0)
+    return as_string(buf)
+
+# Sanitize a module file path into a C/identifier-safe slug for hidden mangling.
+def ls_slug(path: string) -> string:
+    out = ""
+    i = 0
+    while i < len(path):
+        b = load_u8(path, i)
+        if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95:
+            out = out + ls_chr(b)
+        else:
+            out = out + "_"
+        i = i + 1
+    return out
+
+# Rust keeps entry-module, star-imported and listed names spellable bare; a
+# selectively-imported module's unlisted names are hidden (mangled) so a bare
+# reference fails to resolve. Module-alias imports expose names only through
+# `alias.member`, so their spliced declarations stay bare here (the qualified
+# rewrite already resolves through the alias).
+def ls_name_hidden(ls: LoadState, path: string, name: string) -> int:
+    if path == ls_entry_path(ls):
+        return 0
+    if ls_is_star(ls, path) == 1:
+        return 0
+    if ls_is_selective(ls, path) == 0:
+        return 0
+    if ls_is_listed(ls, path, name) == 1:
+        return 0
+    return 1
+
+def ls_decl_tag(ls: LoadState, tag: int) -> int:
+    if tag == N_FN():
+        return 1
+    if tag == N_STRUCT():
+        return 1
+    if tag == N_TRAIT_DECL():
+        return 1
+    if tag == N_ENUM():
+        return 1
+    return 0
+
+# Rename hidden declarations to a mangled flat symbol; their original spelling
+# then fails global lookup, matching Rust's "undefined function or struct".
+def ls_mark_hidden(ls: LoadState) -> LoadState:
+    ch = node_child(ls.p, ls.root)
+    while ch != -1:
+        nxt = node_next(ls.p, ch)
+        tag = node_tag(ls.p, ch)
+        if ls_decl_tag(ls, tag) == 1:
+            name = node_sval(ls.p, ch)
+            f = ls_file_of(ls, ch, "")
+            if ls_name_hidden(ls, f, name) == 1:
+                mangled = "_hidden_" + ls_slug(f) + "_" + name
+                vec_set(ls.p.n_sval, ch, as_ptr(mangled))
+        ch = nxt
+    return ls
+
+# Rewrite a qualified reference `alias.member` to the flat member name when the
+# alias binds a module whose exports contain `member`. Returns the rewritten
+# spelling ("" when the node was not a resolvable qualified reference).
+def ls_resolve_qual(ls: LoadState, spelling: string) -> string:
+    if len(spelling) == 0:
+        return ""
+    al = qual_root(spelling)
+    if al == spelling:
+        return ""
+    member = qual_member(spelling)
+    if member == "":
+        return ""
+    tgt = ls_alias_target(ls, al)
+    if tgt == "":
+        return ""
+    if ls_export_has(ls, tgt, member) == 1:
+        return member
+    return ""
+
+def ls_resolve_walk(ls: LoadState, node: int) -> LoadState:
+    if node == -1:
+        return ls
+    tag = node_tag(ls.p, node)
+    if tag == N_CALL():
+        sp = node_sval(ls.p, node)
+        flat = ls_resolve_qual(ls, sp)
+        if flat == "":
+            flat = ls_name_binding(ls, sp)
+        if flat != "":
+            vec_set(ls.p.n_sval, node, as_ptr(flat))
+    elif tag == N_VAR():
+        sp = node_sval(ls.p, node)
+        flat = ls_name_binding(ls, sp)
+        if flat != "":
+            vec_set(ls.p.n_sval, node, as_ptr(flat))
+    elif tag == N_METHODCALL():
+        # `alias.f(...)` parses as a method call (the parser cannot tell a
+        # module alias from a receiver before imports are resolved). When the
+        # alias binds an imported module exporting `f`, lower it to a plain
+        # call of the flat member name and drop the receiver from the chain.
+        rec = node_child(ls.p, node)
+        mname = node_sval(ls.p, node)
+        if node_tag(ls.p, rec) == N_VAR():
+            sp = node_sval(ls.p, rec) + "." + mname
+            flat = ls_resolve_qual(ls, sp)
+            if flat != "":
+                vec_set(ls.p.n_tag, node, N_CALL())
+                vec_set(ls.p.n_sval, node, as_ptr(flat))
+                vec_set(ls.p.n_child, node, node_next(ls.p, rec))
+                vec_set(ls.p.n_next, rec, -1)
+    elif tag == N_FIELDACCESS():
+        rec = node_child(ls.p, node)
+        if node_tag(ls.p, rec) == N_VAR():
+            chain = dotted_chain(ls.p, node)
+            flat = ls_resolve_qual(ls, chain)
+            if flat != "":
+                vec_set(ls.p.n_tag, node, N_VAR())
+                vec_set(ls.p.n_sval, node, as_ptr(flat))
+                vec_set(ls.p.n_child, node, -1)
+    elif tag == N_TYSTRUCT():
+        sp = node_sval(ls.p, node)
+        flat = ls_resolve_qual(ls, sp)
+        if flat != "":
+            vec_set(ls.p.n_sval, node, as_ptr(flat))
+    kid = node_child(ls.p, node)
+    while kid != -1:
+        ls = ls_resolve_walk(ls, kid)
+        kid = node_next(ls.p, kid)
     return ls
 
 def load_program(path: string) -> LoadState:
     ls = load_new()
     ls = load_file(ls, path)
     ls.p.root = ls.root
+    if ls.err == 0:
+        ls = ls_mark_hidden(ls)
+        ls = ls_resolve_walk(ls, ls.root)
     return ls

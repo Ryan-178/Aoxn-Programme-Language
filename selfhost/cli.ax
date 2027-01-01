@@ -18,6 +18,9 @@ extern def remove(path: string) -> int
 extern def rename(old: string, new: string) -> int
 extern def _mkdir(path: string) -> int
 extern def mkdir(path: string, mode: int) -> int
+extern def opendir(path: string) -> int
+extern def readdir(dir: int) -> int
+extern def closedir(dir: int) -> int
 
 def cli_version() -> string:
     return "0.55.0"
@@ -46,6 +49,7 @@ def cli_help():
     print("  c <source.ax>                print the generated C")
     print("  build <source.ax> [-o out]   compile to a native executable")
     print("  run <source.ax> [-- args]    compile and run (child argv is exact)")
+    print("  test <file.ax | <dir>>       run test_* functions / suites")
     print("  symbols <source.ax> [--json] top-level declarations")
     print("  doctor [--json] [--no-smoke] toolchain self-check")
     print("  version | help")
@@ -446,6 +450,27 @@ def cli_file_exists(path: string) -> int:
     fclose(h)
     return 1
 
+def cli_shq(s: string) -> string:
+    out = "'"
+    i = 0
+    while i < len(s):
+        b = load_u8(s, i)
+        if b == 39:
+            out = out + "'\"'\"'"
+        else:
+            out = out + str_chr(b)
+        i = i + 1
+    out = out + "'"
+    return out
+
+# Publish a cached executable to the `-o` output (mirrors src/main.rs
+# `publish_from_cache`). `cp` preserves the source's executable mode, which a
+# fresh fopen/wb copy would drop.
+def cli_copy_file(src: string, dst: string) -> int:
+    if target_os() == "windows":
+        return system("copy /Y " + cli_shq(src) + " " + cli_shq(dst))
+    return system("cp -- " + cli_shq(src) + " " + cli_shq(dst))
+
 # ---- commands ----
 
 def cli_check(o: CliOpts) -> int:
@@ -465,14 +490,15 @@ def cli_check(o: CliOpts) -> int:
 def cli_c(o: CliOpts) -> int:
     if o.source == "":
         return cli_usage("missing source path")
-    if o.output != "":
-        return cli_usage("-o is only supported by build")
     g = driver_generate_opts(o.source, cli_driver_opts(o))
     warn = cli_warnings_json(g.w_name, g.w_line, g.w_col, o.source)
     if g.err != 0:
         cli_emit_error(g.err_stage, o.source, g.err_line, g.err_col, g.err_raw, o.json, warn)
         return 1
-    cli_warnings_text(g.w_name, g.w_line, g.w_col, o.source)
+    if o.json == 1:
+        cli_stderr_text(cli_ok_json(warn) + "\n")
+    else:
+        cli_warnings_text(g.w_name, g.w_line, g.w_col, o.source)
     cli_stdout(gen_c_text(g))
     return 0
 
@@ -485,6 +511,28 @@ def cli_build(o: CliOpts) -> int:
     if normalize_path(output) == normalize_path(o.source) or normalize_path(output + ".obj") == normalize_path(o.source) or normalize_path(output + ".obj.c") == normalize_path(o.source):
         cli_stderr_text("error: output would overwrite the source\n")
         return 1
+    # Content-hash cache shared with `run` (mirrors src/main.rs cmd_build): a
+    # repeated build of unchanged sources publishes the cached executable
+    # instead of recompiling.
+    root = cli_cache_root()
+    cli_mkdirs(root)
+    key = cli_cache_key(o.source, o)
+    nocache = 0
+    if env_str("AOXN_NO_CACHE", "") == "1":
+        nocache = 1
+    if key == "":
+        key = "nokey"
+        nocache = 1
+    cached = root + "/" + key + exe_suffix()
+    if nocache == 0 and cli_file_exists(cached) == 1:
+        if cli_copy_file(cached, output) != 0:
+            cli_stderr_text("error: could not copy cached executable to '" + output + "'\n")
+            return 1
+        if o.json == 1:
+            cli_stderr_text(cli_ok_json("[]") + "\n")
+        print(output)
+        return 0
+    remove(cached)
     d = compile_file_opts(o.source, output + ".obj", output, cli_driver_opts(o))
     warn = cli_warnings_json(d.w_name, d.w_line, d.w_col, o.source)
     if d.err != 0:
@@ -493,6 +541,8 @@ def cli_build(o: CliOpts) -> int:
             msg = d.errmsg
         cli_emit_error(d.stage, o.source, d.line, d.col, msg, o.json, warn)
         return 1
+    if nocache == 0:
+        cli_copy_file(output, cached)
     if o.json == 1:
         cli_stderr_text(cli_ok_json(warn) + "\n")
     else:
@@ -503,8 +553,7 @@ def cli_build(o: CliOpts) -> int:
 def cli_run(o: CliOpts) -> int:
     if o.source == "":
         return cli_usage("missing source path")
-    if o.output != "":
-        return cli_usage("-o is not supported by run")
+    # `-o` on `run` is parsed but ignored, matching the Rust CLI.
     root = cli_cache_root()
     cli_mkdirs(root)
     key = cli_cache_key(o.source, o)
@@ -540,6 +589,229 @@ def cli_run(o: CliOpts) -> int:
         remove(exe)
     return code
 
+# ---- test command (`aoxn test <file.ax> | <dir>`) ----
+
+# Collect top-level `def test_*` declared in the entry file itself (imported
+# modules do not contribute), non-extern, no parameters, void return. Bad
+# signatures are reported, not skipped. Returns a Vec of vecs: [name, line, col]
+# packed as strings; bad signatures set o.err and are reported to stderr.
+def cli_test_collect(ls: LoadState, entry: string) -> Vec:
+    out = vec_new()
+    p = ls.p
+    ch = node_child(p, p.root)
+    while ch != -1:
+        t = node_tag(p, ch)
+        if t == N_FN():
+            nm = node_sval(p, ch)
+            if starts_with(nm, "test_") == 1:
+                decl_file = ls_file_of(ls, ch, entry)
+                if decl_file == entry:
+                    nparams = 0
+                    kid = node_child(p, ch)
+                    while kid != -1:
+                        if node_tag(p, kid) == N_PARAM():
+                            nparams = nparams + 1
+                        kid = node_next(p, kid)
+                    if nparams != 0:
+                        cli_stderr_text("error: test function '" + nm + "' must take no parameters (found " + str(nparams) + ")\n")
+                    else:
+                        row = nm + ":" + str(vec_get(p.n_line, ch)) + ":" + str(vec_get(p.n_col, ch))
+                        out = vec_push(out, as_ptr(row))
+        ch = node_next(p, ch)
+    return out
+
+def cli_test_row_name(r: string) -> string:
+    j = 0
+    while j < len(r):
+        if str_get(r, j) == 58:
+            break
+        j = j + 1
+    return str_slice(r, 0, j)
+
+def cli_test_names(rows: Vec) -> string:
+    out = ""
+    i = 0
+    while i < rows.len:
+        nm = cli_test_row_name(as_string(vec_get(rows, i)))
+        if i > 0:
+            out = out + ", "
+        out = out + nm
+        i = i + 1
+    return out
+
+def cli_test_driver_source(entry: string, rows: Vec) -> string:
+    s = "# generated by `aoxn test` from " + entry + "\n"
+    s = s + "import * from \"stdlib/unittest\"\n"
+    s = s + "import * from \"" + entry + "\"\n\n"
+    s = s + "def main() -> int:\n"
+    s = s + "    s = ut_suite()\n"
+    i = 0
+    while i < rows.len:
+        r = as_string(vec_get(rows, i))
+        nm = cli_test_row_name(r)
+        s = s + "    s = ut_add(s, \"" + nm + "\", " + nm + ")\n"
+        i = i + 1
+    s = s + "    r = ut_run(s)\n"
+    s = s + "    if r.failed > 0:\n"
+    s = s + "        return 1\n"
+    s = s + "    return 0\n"
+    return s
+
+def cli_test_one(o: CliOpts, entry: string, idx: int) -> int:
+    ls = load_program(entry)
+    if ls.err != 0:
+        cli_emit_error(ls.err_stage, entry, ls.err_line, ls.err_col, ls.err_raw, o.json, "[]")
+        return 1
+    rows = cli_test_collect(ls, entry)
+    if rows.len == 0:
+        cli_stderr_text("error: no top-level `def test_*(...)` functions in " + entry + "\n")
+        return 1
+    root = cli_cache_root()
+    cli_mkdirs(root)
+    driver = root + "/aoxn_test_" + str(idx) + ".ax"
+    exe = root + "/aoxn_test_" + str(idx) + exe_suffix()
+    src = cli_test_driver_source(entry, rows)
+    if write_file(driver, src) == false:
+        cli_stderr_text("error: cannot write the test driver " + driver + "\n")
+        return 1
+    d = compile_file_opts(driver, exe + ".obj", exe, cli_driver_opts(o))
+    remove(driver)
+    if d.err != 0:
+        remove(exe)
+        msg = d.raw
+        if msg == "":
+            msg = d.errmsg
+        cli_emit_error(d.stage, entry, d.line, d.col, msg, o.json, "[]")
+        return 1
+    code = run_process(exe, o.passthrough)
+    remove(exe)
+    return code
+
+# ---- `aoxn test <dir>`: readdir, sorted `test_*.ax`, SUMMARY ----
+
+def cli_dir_is_dir(path: string) -> int:
+    d = opendir(path)
+    if d == 0:
+        return 0
+    closedir(d)
+    return 1
+
+def cli_dirent_name_off() -> int:
+    if target_os() == "macos":
+        return 21
+    return 19
+
+def cli_dirent_is_reg(e: int) -> int:
+    # d_type byte at offset 18 (POSIX struct dirent); DT_REG = 8.
+    if load_u8(e, 18) == 8:
+        return 1
+    return 0
+
+def cli_name_is_test_suite(name: string) -> int:
+    if starts_with(name, "test_") == 0:
+        return 0
+    n = len(name)
+    if n < 4:
+        return 0
+    if str_get(name, n - 3) != 46:
+        return 0
+    if str_get(name, n - 2) != 97:
+        return 0
+    if str_get(name, n - 1) != 120:
+        return 0
+    return 1
+
+def cli_name_is_ax(name: string) -> int:
+    n = len(name)
+    if n < 4:
+        return 0
+    if str_get(name, n - 3) != 46:
+        return 0
+    if str_get(name, n - 2) != 97:
+        return 0
+    if str_get(name, n - 1) != 120:
+        return 0
+    return 1
+
+def cli_str_lt(a: string, b: string) -> int:
+    i = 0
+    na = len(a)
+    nb = len(b)
+    while i < na and i < nb:
+        ca = str_get(a, i)
+        cb = str_get(b, i)
+        if ca != cb:
+            if ca < cb:
+                return 1
+            return 0
+        i = i + 1
+    if na < nb:
+        return 1
+    return 0
+
+def cli_test_dir_collect(dir: string) -> Vec:
+    out = vec_new()
+    d = opendir(dir)
+    if d == 0:
+        return out
+    more = 1
+    while more == 1:
+        e = readdir(d)
+        if e == 0:
+            more = 0
+        else:
+            raw = as_string(e + cli_dirent_name_off())
+            name = str_sub(raw, 0, len(raw))
+            if name != "." and name != ".." and cli_dirent_is_reg(e) == 1 and cli_name_is_test_suite(name) == 1:
+                out = vec_push(out, as_ptr(name))
+    closedir(d)
+    # insertion sort by name (stable, matches Rust Vec<PathBuf>::sort)
+    i = 1
+    while i < out.len:
+        j = i
+        while j > 0 and cli_str_lt(as_string(vec_get(out, j)), as_string(vec_get(out, j - 1))) == 1:
+            t = vec_get(out, j)
+            vec_set(out, j, vec_get(out, j - 1))
+            vec_set(out, j - 1, t)
+            j = j - 1
+        i = i + 1
+    return out
+
+def cli_join_dir(dir: string, name: string) -> string:
+    if dir == "":
+        return name
+    if len(dir) == 0:
+        return name
+    last = load_u8(dir, len(dir) - 1)
+    if last == 47 or last == 92:
+        return dir + name
+    return dir + "/" + name
+
+def cli_test_run_dir(o: CliOpts, dir: string) -> int:
+    files = cli_test_dir_collect(dir)
+    if files.len == 0:
+        cli_stderr_text("error: no `test_*.ax` files in " + dir + "\n")
+        return 1
+    failed = 0
+    i = 0
+    while i < files.len:
+        entry = cli_join_dir(dir, as_string(vec_get(files, i)))
+        code = cli_test_one(o, entry, i)
+        if code != 0:
+            failed = failed + 1
+        i = i + 1
+    print("SUMMARY files=" + str(files.len) + " failed_suites=" + str(failed))
+    if failed > 0:
+        return 1
+    return 0
+
+def cli_test(o: CliOpts) -> int:
+    if o.source == "":
+        return cli_usage("missing source path")
+    if cli_dir_is_dir(o.source) == 1:
+        return cli_test_run_dir(o, o.source)
+    return cli_test_one(o, o.source, 0)
+
 def cli_symbols(o: CliOpts) -> int:
     if o.source == "":
         return cli_usage("missing source path")
@@ -569,7 +841,7 @@ def cli_clang_works() -> int:
         return 1
     return 0
 
-def cli_doctor_json(clang_ok: int, stdlib_ok: int, smoke: int, smoke_out: string, problems: Vec) -> string:
+def cli_doctor_json(clang_ok: int, stdlib_ok: int, install_root: string, ex_dir: string, ex_ok: int, rustc: string, smoke: int, smoke_out: string, problems: Vec) -> string:
     out = "{\"ok\":"
     if problems.len == 0:
         out = out + "true"
@@ -577,20 +849,32 @@ def cli_doctor_json(clang_ok: int, stdlib_ok: int, smoke: int, smoke_out: string
         out = out + "false"
     out = out + ",\"checks\":["
     out = out + "{\"name\":\"version\",\"value\":" + js_str(cli_version()) + ",\"ok\":null},"
-    out = out + "{\"name\":\"platform\",\"value\":" + js_str(target_os() + " (target_os() = " + target_os() + ")") + ",\"ok\":null},"
+    out = out + "{\"name\":\"platform\",\"value\":" + js_str(target_os() + " " + cli_machine() + " (target_os() = " + target_os() + ")") + ",\"ok\":null},"
     out = out + "{\"name\":\"executable\",\"value\":" + js_str(exe_path()) + ",\"ok\":null},"
+    if install_root != "":
+        out = out + "{\"name\":\"install root\",\"value\":" + js_str(install_root) + ",\"ok\":true},"
+    else:
+        out = out + "{\"name\":\"install root\",\"value\":\"not an install directory (running from a source checkout)\",\"ok\":null},"
     val = "not found"
     okv = "false"
     if src_stdlib_exists() == 1:
         val = stdlib_dir()
         okv = "true"
     out = out + "{\"name\":\"stdlib\",\"value\":" + js_str(val) + ",\"ok\":" + okv + "},"
+    if ex_ok == 1:
+        out = out + "{\"name\":\"examples\",\"value\":" + js_str(ex_dir) + ",\"ok\":null},"
+    else:
+        out = out + "{\"name\":\"examples\",\"value\":\"not bundled with this install\",\"ok\":null},"
     val = "not found — install a C toolchain or set AOXN_CLANG"
     okv = "false"
     if clang_ok == 1:
         val = env_str("AOXN_CLANG", "clang")
         okv = "true"
     out = out + "{\"name\":\"clang\",\"value\":" + js_str(val) + ",\"ok\":" + okv + "},"
+    if rustc != "":
+        out = out + "{\"name\":\"rustc\",\"value\":" + js_str(rustc) + ",\"ok\":true},"
+    else:
+        out = out + "{\"name\":\"rustc\",\"value\":\"not found (optional)\",\"ok\":null},"
     if smoke == 0:
         out = out + "{\"name\":\"smoke test\",\"value\":\"skipped\",\"ok\":null}"
     elif smoke == 1:
@@ -617,6 +901,89 @@ def cli_doctor_json(clang_ok: int, stdlib_ok: int, smoke: int, smoke_out: string
 def src_stdlib_exists() -> int:
     return cli_file_exists(cli_trim_sep(stdlib_dir()) + "/stdlib.ax")
 
+def cli_machine() -> string:
+    if target_os() == "windows":
+        return "x86_64"
+    info = malloc(390)
+    fill_zero(info, 390)
+    rc = uname(info)
+    if rc != 0:
+        free(info)
+        return "unknown"
+    m = as_string(info + 260)
+    free(info)
+    return m
+
+def cli_dir_name(path: string) -> string:
+    i = len(path) - 1
+    while i >= 0:
+        c = load_u8(path, i)
+        if c == 47 or c == 92:
+            return str_slice(path, 0, i)
+        i = i - 1
+    return ""
+
+def cli_install_root() -> string:
+    home = env_str("AOXN_HOME", "")
+    if home != "":
+        return home
+    exe = exe_path()
+    if exe == "":
+        return ""
+    exe_dir = cli_dir_name(exe)
+    if exe_dir == "":
+        return ""
+    parent = cli_dir_name(exe_dir)
+    if parent == "":
+        return ""
+    if cli_file_exists(parent + "/lib/stdlib/stdlib.ax") == 1 or cli_file_exists(parent + "/stdlib/stdlib.ax") == 1:
+        return parent
+    return ""
+
+def cli_examples_dir() -> string:
+    sd = stdlib_dir()
+    parent = cli_dir_name(sd)
+    if parent == "":
+        return "examples"
+    return parent + "/examples"
+
+def cli_count_ax(dir: string) -> int:
+    n = 0
+    d = opendir(dir)
+    if d == 0:
+        return 0
+    more = 1
+    while more == 1:
+        e = readdir(d)
+        if e == 0:
+            more = 0
+        else:
+            raw = as_string(e + cli_dirent_name_off())
+            name = str_sub(raw, 0, len(raw))
+            if cli_dirent_is_reg(e) == 1 and cli_name_is_ax(name) == 1:
+                n = n + 1
+    closedir(d)
+    return n
+
+def cli_rustc_path() -> string:
+    explicit = env_str("AOXN_RUSTC", "")
+    if explicit != "":
+        if cli_file_exists(explicit) == 1:
+            return explicit
+        return ""
+    home = env_str("HOME", "")
+    if home != "":
+        cand = home + "/.cargo/bin/rustc"
+        if cli_file_exists(cand) == 1:
+            return cand
+    if target_os() == "windows":
+        if system("where rustc >NUL 2>&1") == 0:
+            return "rustc"
+        return ""
+    if system("command -v rustc >/dev/null 2>&1") == 0:
+        return "rustc"
+    return ""
+
 def cli_doctor_smoke(root: string) -> Vec:
     # (status, output): 0 skipped, 1 ok, 2 failed
     out = vec_new()
@@ -640,6 +1007,13 @@ def cli_doctor(o: CliOpts) -> int:
     cli_mkdirs(root)
     clang_ok = cli_clang_works()
     stdlib_ok = src_stdlib_exists()
+    install_root = cli_install_root()
+    ex_dir = cli_examples_dir()
+    ex_count = cli_count_ax(ex_dir)
+    ex_ok = 0
+    if ex_count > 0:
+        ex_ok = 1
+    rustc = cli_rustc_path()
     smoke = 0
     smoke_out = ""
     problems = vec_new()
@@ -654,20 +1028,32 @@ def cli_doctor(o: CliOpts) -> int:
         if smoke == 2:
             problems = vec_push(problems, as_ptr("smoke test failed: " + smoke_out))
     if o.json == 1:
-        cli_stdout(cli_doctor_json(clang_ok, stdlib_ok, smoke, smoke_out, problems) + "\n")
+        cli_stdout(cli_doctor_json(clang_ok, stdlib_ok, install_root, ex_dir, ex_ok, rustc, smoke, smoke_out, problems) + "\n")
     else:
         print("Aoxn " + cli_version() + " doctor")
         print("  [    ] version      " + cli_version())
-        print("  [    ] platform     " + target_os() + " (target_os() = " + target_os() + ")")
+        print("  [    ] platform     " + target_os() + " " + cli_machine() + " (target_os() = " + target_os() + ")")
         print("  [    ] executable   " + exe_path())
+        if install_root != "":
+            print("  [ok  ] install root " + install_root)
+        else:
+            print("  [    ] install root not an install directory (running from a source checkout)")
         if stdlib_ok == 1:
             print("  [ok  ] stdlib       " + stdlib_dir())
         else:
             print("  [FAIL] stdlib       not found (set AOXN_STDLIB or AOXN_HOME)")
+        if ex_ok == 1:
+            print("  [    ] examples     " + ex_dir + " (" + str(ex_count) + " .ax files)")
+        else:
+            print("  [    ] examples     not bundled with this install")
         if clang_ok == 1:
             print("  [ok  ] clang        " + env_str("AOXN_CLANG", "clang"))
         else:
             print("  [FAIL] clang        not found — install a C toolchain or set AOXN_CLANG")
+        if rustc != "":
+            print("  [ok  ] rustc        " + rustc)
+        else:
+            print("  [    ] rustc        not found (optional) — needed only for .rs imports; install Rust or set AOXN_RUSTC")
         if smoke == 0:
             print("  [    ] smoke test   skipped")
         elif smoke == 1:
@@ -691,7 +1077,7 @@ def cli_doctor(o: CliOpts) -> int:
     return 1
 
 def cli_pkg_command(name: string) -> int:
-    if name == "pkg" or name == "init" or name == "add" or name == "remove" or name == "install" or name == "update" or name == "outdated" or name == "list" or name == "freeze" or name == "tree" or name == "why" or name == "publish" or name == "yank" or name == "audit" or name == "trust" or name == "cache" or name == "npm-import":
+    if name == "pkg" or name == "init" or name == "add" or name == "remove" or name == "install" or name == "update" or name == "outdated" or name == "list" or name == "freeze" or name == "tree" or name == "why" or name == "publish" or name == "yank" or name == "audit" or name == "trust" or name == "cache" or name == "npm-import" or name == "uninstall" or name == "migrate":
         return 1
     return 0
 
@@ -704,8 +1090,6 @@ def main() -> int:
     if cli_pkg_command(command) == 1:
         return cli_usage("package-manager command '" + command + "' is not implemented by the self-hosted CLI; use the Rust CLI for pkg (see docs/selfhost.md)")
     if command == "help" or command == "--help" or command == "-h":
-        if n != 1:
-            return cli_usage("help does not accept arguments")
         cli_help()
         return 0
     if command == "version" or command == "--version" or command == "-V":
@@ -713,23 +1097,23 @@ def main() -> int:
             return cli_usage("version does not accept arguments")
         print("aoxn " + cli_version())
         return 0
-    if command != "check" and command != "c" and command != "build" and command != "run" and command != "symbols" and command != "doctor":
+    if command != "check" and command != "c" and command != "ir" and command != "build" and command != "run" and command != "symbols" and command != "doctor" and command != "test":
         return cli_usage("unsupported command '" + command + "'")
     o = cli_parse_opts(command)
     if o.err != 0:
         return cli_usage(o.errmsg)
-    if o.passthrough.len != 0 and command != "run":
+    if o.passthrough.len != 0 and command != "run" and command != "test":
         return cli_usage("'--' program arguments are only meaningful for run")
     if command == "check":
         return cli_check(o)
-    if command == "c":
-        if o.json == 1:
-            return cli_usage("--json is not supported by c (the output is C text)")
+    if command == "c" or command == "ir":
         return cli_c(o)
     if command == "build":
         return cli_build(o)
     if command == "run":
         return cli_run(o)
+    if command == "test":
+        return cli_test(o)
     if command == "symbols":
         return cli_symbols(o)
     return cli_doctor(o)

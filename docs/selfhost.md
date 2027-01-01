@@ -6,180 +6,102 @@
 > tree, not files required by today's checkout. Since v0.29.0 both compiler
 > implementations emit C and use clang, with no LLVM-C library dependency.
 >
-> **Current evidence:** [`selfhost/driver.ax`](../selfhost/driver.ax) loads,
-> checks and emits C via [`selfhost/codegen.ax`](../selfhost/codegen.ax).
-> [`selfhost_driver_self_compiles`](../tests/pipeline.rs) builds a driver
-> with Rust and with Aoxn, then compares those drivers' generated C and
-> objects (masking only Windows COFF timestamps). Both drivers execute the
-> **selfhost emitter**: this is cross-stage reproducibility, not a direct
-> Rust-emitter/selfhost-emitter equivalence proof.
-> [`tests/c_emitter_parity.rs`](../tests/c_emitter_parity.rs) separately
-> compares complete C bytes from the two emitters on an explicit common
-> subset and pins known gaps separately. Neither test proves all-feature
-> equivalence. See [`c-compatibility.md`](c-compatibility.md) for the current
-> C/ABI contract and [`platform-support.md`](platform-support.md) for
-> Windows/Linux support. **The stage-2 front end now supports `None`, `T | None`,
-> `dict[V]`, function pointers and `raise`/`try`/`except`** with C that matches
-> `src/codegen_c.rs` byte-for-byte on the parity corpus; the fixed point and the
-> direct-emitter comparison still answer different questions. The selfhost CLI
-> covers `help/version/check/c/build/run/symbols/doctor`, but package commands,
-> CSS assets/Tailwind and namespace/selective imports remain unsupported.
-> `sizeof(T)` and `addr_of(x)` (unreleased) are Rust-compiler-only: stage-2 rejects
-> them (no type-argument call form, no `addr_of` builtin), and programs using
-> neither emit byte-identical C, so the fixed point needs no stage-2 mirror
-> (the v0.51.0 precedent). Tuples (unreleased, `(A, B)` + `a, b = f()`) are
-> likewise Rust-compiler-only: the stage-2 parser has no tuple syntax and
-> rejects it with a clean parse error, so a tuple program is a stage-2
-> refusal, never a silent divergence. List/dict comprehensions (unreleased,
-> `[e for v in a]` / `{k: v for v in src if p}`) follow the same rule: the
-> stage-2 parser has no `for`-in-a-display production and rejects it with a
-> clean parse error, and a program without a comprehension emits unchanged
-> C, so the fixed point is unaffected. References (unreleased, `ref T`
-> parameters and `r = ref x` bindings) are Rust-compiler-only as well, with
-> one difference in HOW they are refused: `ref` is identifier-led, so a
-> generic parse error would miss the one program that also declares a
-> variable called `ref` (`r = ref x` would read as `r = ref` plus a stray
-> `x`). `selfhost/parser.ax` refuses `ref T` and `ref x` **by name**
-> (`is_ref_type` / `is_ref_operator`, the same one-token lookahead the Rust
-> parser uses), so a reference program is a refusal in both stages and a
-> program that only uses the word as a name still compiles to the same C in
-> both compilers — `tests/selfhost_cli.rs` pins both halves. There is no
-> stage-2 mirror: a program without a reference emits unchanged C. The
-> production CLI remains Rust. The `stdlib/tvec` module (unreleased,
-> language-gaps A2) is outside for the same three reasons — it is written
-> with `ref`, `sizeof` and `addr_of` — so a program that merely IMPORTS it
-> is a refusal in both selfhost stages, never a silent divergence
-> (`tests/selfhost_cli.rs`).
-> Closures and lambdas (unreleased, `closure(...) -> ...` and `lambda`) are
-> Rust-compiler-only as well; the stage-2 parser refuses the `closure` type
-> and `lambda` expressions **by name**, because the self-hosted lexer has no
-> `lambda` keyword and would otherwise read it as an identifier. Programs
-> using neither emit byte-identical C, so the fixed point is unaffected;
-> `tests/selfhost_cli.rs` pins both refusals and that Rust `check` accepts
-> the same sources. Generators (`generator[T]`, `yield`), `trait`/`impl`
-> interfaces, and reflection (`TypeInfo`/`ReflectValue` and its builtins) are
-> Rust-compiler-only too; their stage-2 parser refusals are pinned in
-> `tests/generators.rs`, `tests/classes_traits.rs` and `tests/reflection.rs`.
-> One shared rule was corrected in BOTH
-> compilers while the definitely-bound rule was proved: the exit verdict
-> behind all-paths-return and the nullable merge. `block_ends_in_exit` in
-> `selfhost/typecheck.ax` mirrors the corrected `try` rule (a `try` leaves
-> only when its body cannot simply complete AND its handler leaves), and
-> `c_block_returns_all` in `selfhost/codegen.ax` now calls the self-hosted
-> checker's `block_returns_all` instead of counting top-level `return`s — so
-> an arm that leaves by `raise` narrows the same variable in both stages. The [wiki](../wiki/Self-Hosting.md) is frozen
-> historical material, not the authority for current status.
+> **Current status (2026-12-31).** The Aoxn-written compiler in `selfhost/`
+> is a full working front end and C emitter covering the Rust compiler's
+> language surface: `None`/nullable, `dict`, function pointers, `raise`/
+> `try`/`except`, `ref`/`TVec` (`sizeof`, `addr_of`), `enum`/`match`/`Any`,
+> `set[T]`, struct methods, operator overloading (binary and unary), `with`
+> cleanup, multiple array-length parameters and `where` constraints,
+> `closure`/`lambda`, `trait`/`impl` (static `where` and dynamic vtable),
+> runtime reflection (`TypeInfo`/`ReflectValue` and its builtins), tuples
+> and multiple-value assignment, list/dict comprehensions, conditional
+> expressions, generators (`generator[T]`/`yield`/`next`/generator `for`),
+> namespace/selective/aliased imports, `.rs` bridge imports,
+> GC runtime injection, `aoxn test`, build cache and the
+> `help/version/check/c/ir/build/run/symbols/doctor/test` CLI commands.
+> `tests/selfhost_cli.rs`, `tests/classes_traits.rs`,
+> `tests/reflection.rs`, `tests/generators.rs`, `tests/c_emitter_parity.rs`
+> and `tests/pipeline.rs` exercise both stages. The Rust CLI remains the
+> production entry point; remaining selfhost gaps are listed below
+> (package-manager commands, CSS assets/Tailwind, and some edge cases).
+> The [wiki](../wiki/Self-Hosting.md) is frozen historical material.
 
 ## GC runtime boundary (unreleased, A3)
 
-Automatic GC belongs to the **Rust compiler's compile path only**. `aoxn run`,
-`aoxn build` and `aoxn test` inject `runtime/aoxn_gc.h` into their clang compile
-with `-include` (`src/codegen_c.rs::generate_to_object`). The selfhost CLI/driver
-(`selfhost/cli.ax`, `selfhost/driver.ax`) emits the same C and invokes clang
-itself without that flag, so:
+`aoxn run`, `aoxn build` and `aoxn test` inject the header-only conservative
+GC runtime (`runtime/aoxn_gc.h`) into their clang compile with `-include`
+(`src/codegen_c.rs::generate_to_object`); the emitted C text is unchanged.
+The selfhost CLI/driver mirrors that injection (`selfhost/codegen.ax`):
+`AOXN_NO_GC=1` opts out, `AOXN_GC_RUNTIME` overrides the header path, and
+`AOXN_HOME`/`AOXN_STDLIB` locate the default header. `aoxn c` output compiled
+by hand stays GC-free. The fixed point compares emitted C/objects, which are
+unaffected by injection. See `docs/gc-notes.md` and
+`docs/c-compatibility.md` for the full boundaries (conservative retention,
+threads, FFI roots, no finalizers).
 
-- a binary built by the selfhost CLI/driver is **GC-free** and keeps the old
-  never-freed allocator behaviour (ordinary strings, dicts, containers and
-  closure/generator/trait/reflection boxes are not reclaimed);
-- emitted C is unchanged, so `selfhost_driver_self_compiles` (fixed-point C and
-  object comparison) and `c_emitter_parity` remain byte-exact; the objects the
-  fixed point compares are produced through the selfhost emitter's own clang
-  invocation (for both the Rust-built and Aoxn-built driver), which does not
-  inject the header;
-- a Rust-built binary that runs the selfhost emitter (for example the stage-1
-  driver in `selfhost_driver_self_compiles`) still has GC for its own
-  allocations, but the C/objects it emits are unchanged;
-- `aoxn c` output compiled by hand is likewise GC-free. `AOXN_NO_GC=1` turns
-  injection off for Rust-built binaries; `AOXN_GC_RUNTIME` is a Rust-CLI
-  developer override and is not read by the selfhost CLI.
-
-There is no new syntax, so GC adds no stage-2 refusal: the runtime is injected
-outside the C text, not parsed. See `docs/gc-notes.md` and
-`docs/c-compatibility.md` for the boundaries.
-
-## Current implementation status (2026-11-07)
+## Current implementation status (2026-12-31)
 
 **Language features.** `selfhost/lexer.ax`, `parser.ax`, `typecheck.ax` and
-`codegen.ax` now implement the v0.40.0 surface:
+`codegen.ax` implement the Rust compiler's current surface:
 
-- `None` / `T | None`: annotation parsing, implicit `T`→`T | None` widening for
-  bindings/arguments/struct fields/array elements, `is` / `is not`, branch-local
-  narrowing with early-return propagation, array literal joins (`[1, None, 3]`
-  is `[int | None; 3]`), and the same nullable operator rejection messages.
-  `return` stays strict like the Rust checker (a bare `T` is not widened by a
-  return).
-- Function pointers: bare function names in value position, `fn(...) -> T`
-  annotations, indirect calls, `as` casts int↔fn-ptr, `to_int(fn)`, complete C
-  declarators (including function-pointer returns and parameters), and the
-  original `extern def` restrictions (no fn-pointer parameters).
-- `dict[V]`: annotation-only empty literal, string-keyed shared heap handle,
-  read/write/delete/`dict_has`/`len`, insertion-order `for k in d`, alias
-  visibility, growth; a missing key raises through the exception slot.
-- `raise` / `try` / `except`: one catch-all handler with an optional `as e`
-  string binding, pending-error statics, may-raise fixpoint over calls (a
-  call through a function pointer counts), per-statement propagation checks,
-  raises in handlers propagating outward, and the uncaught report + exit 1.
-  Programs without exceptions/dicts keep their previous C byte-for-byte.
+- Core: `None`/`T | None` with narrowing, `dict[V]`, `set[T]`, function
+  pointers, `raise`/`try`/`except`, `ref`/`TVec` (`sizeof`, `addr_of`),
+  `enum`/`match`/`Any`, struct methods, operator overloading, `with`
+  cleanup, multiple array-length parameters, `where` constraints,
+  `closure`/`lambda`, `trait`/`impl` (static and dynamic dispatch), runtime
+  reflection (`TypeInfo`/`ReflectValue`), tuples/multiple assignment,
+  list/dict comprehensions, conditional expressions, f-string format
+  specifiers and generators (`generator[T]`, `yield`, `next`, generator
+  `for` loops with frame-persisted locals).
+- Imports: `import *`, selective `from p import a, b as c`,
+  `import { a } from "p"`, module aliases (`import m as q`, `m.f()`,
+  `m.Type`) with selective-import visibility (unlisted names are hidden),
+  dotted module paths, stdlib lookup and `.rs` bridge imports (extern
+  synthesis plus rustc staticlib build/link on `build`/`run`).
 
-The parser also tracks token START line/column and statement positions for
-diagnostics; the lexer previously recorded end columns.
+**CLI.** `selfhost/cli.ax` implements `help`, `version`, `check`, `c`, `ir`,
+`build`, `run`, `symbols`, `doctor` and `test` (single file and directory
+walks), JSON reports, content-keyed `run`/`build` caching, argv-exact `run`,
+linker/clang option passthrough, GC injection and `doctor --json` fields
+aligned with the Rust CLI. `symbols` records per-file line positions.
 
-**CLI.** `selfhost/cli.ax` implements:
+**Remaining gaps (explicit, never silent):**
 
-- `help`, `version`, `check`, `c`, `build`, `run`, `symbols`, `doctor`.
-- `run` uses a real argv vector (Windows CRT `_spawnvp`, POSIX
-  fork/execvp) with CRT quoting on Windows, so empty strings, spaces and shell
-  metacharacters survive; the child exit code is propagated. No shell is used.
-- Options `-o`, `--O0..--O3`, `-l/-L`, `--cpu`, `--backend c`, `--clang-arg`,
-  `-g`, `--cc-warnings`, `--json` reach codegen/link through the same argv
-  channel. `AOXN_CLANG`, `AOXN_CPU`, `AOXN_CLANG_ARGS` and
-  `AOXN_CC_WARNINGS` provide defaults; unsafe clang arguments are rejected.
-- JSON diagnostics on stderr carry `stage`, `severity`, `code`, `file`, `line`,
-  `col` and `message`, plus W001 warnings (`{"ok":...,"errors":[...],
-  "warnings":[...]}`). stdout stays reserved for the C text, symbols, the build
-  path, or the child program.
-- `symbols` reports top-level functions/structs (text and JSON) from the
-  loader's merged AST. `doctor` checks version/platform/executable/stdlib/clang
-  and optionally runs a compile-only smoke test; `--no-smoke` skips it.
-- A content-keyed `run` cache hashes the entry, every transitive import, the
-  compiler executable and all codegen options. `AOXN_NO_CACHE`,
-  `AOXN_CACHE_DIR` work. A dependency edit or an option change misses; an
-  unchanged tree hits without rebuilding.
-- The loader resolves `stdlib` / `stdlib/<module>` through `AOXN_STDLIB`, then
-  `AOXN_HOME/lib/stdlib`, then a cwd-relative `stdlib/`.
+- Package-manager commands (`pkg` and aliases) are rejected explicitly with a
+  pointer to the Rust CLI; the ~9k-line package manager is not ported.
+- CSS assets (`--emit-assets`) and `--tailwind` are rejected explicitly.
+- The CLI compiles one source path at a time (`check/c/build/run a.ax b.ax`
+  rejects extra paths), and `build ... -o x -o y` is rejected rather than
+  last-wins; `--tailwind`/`--emit-assets` differ from the Rust CLI only in
+  being explicit refusals.
+- `.rs` bridge: staticlib cache is keyed by source path rather than content
+  hash, `-l` extraction from rustc's native-static-libs is not ported,
+  duplicate-extern conflicts and some type-mapping edges are not diagnosed.
+- Reflection: C uses positional aggregate initializers instead of Rust's
+  designated initializers (same field order and runtime behaviour); some
+  deep Any unwrapping / set-index iteration / untyped lambda inference
+  edges remain.
+- Diagnostics: some error wording/column positions and file prefixes differ
+  from the Rust compiler; comprehension loop variables may emit an extra
+  W001 unused-variable warning; module-alias imports keep bare member names
+  visible alongside `alias.member` rewriting.
+- Generators: `generator[ref T]` is type-rejected (runtime ref-generators
+  untested), tuple/enum/2-D container generators inherit existing selfhost
+  element-type edges, and a few generator diagnostics differ by wording or
+  one column; hidden temporaries in a few complex suspended expressions may
+  not be frame-persisted.
+- Multi-argument `print`, closure combos with `| None`/tuples/generics, and
+  generics-instantiated concrete `ref` edges have known minor differences.
 
-**Known gaps (not hidden, not forwarded):**
-
-- Package-manager commands (`pkg` and the direct aliases) are **rejected
-  explicitly**; the selfhost CLI never invokes the Rust package manager.
-- CSS assets, `--emit-assets` and `--tailwind` are rejected explicitly.
-- Namespace bindings (`import m`, `m.f`) and selective imports are not
-  implemented by the selfhost loader/parser.
-- `build` is not cached (only `run`); the cache has no LRU/pruning.
-- Imported symbols are reported against the entry path because the loader keeps
-  no file registry; JSON positions are statement/expression approximations, not
-  a full diagnostic-span model.
-- Doctor lacks the installed-root/examples rows, reports no CPU architecture in
-  `platform`, and its smoke test compiles/links but does not capture the child's
-  output.
-- `-o` is rejected by `run` (Rust accepts and ignores it); `c --json` is
-  rejected (Rust emits both report and C).
-- Linux: the compiler/CLI logic is portable, and the POSIX socket branch is
-  implemented, but this round executed only on Windows with clang 23.1.2. No
-  Linux-native result is claimed from this workspace.
-
-**Evidence (Windows, clang 23.1.2):** `tests/c_emitter_parity.rs` compares full
-C bytes for the new fixtures (nullable, dict, fn-pointer, raise/try) and the
-existing corpus, and pins new rejection messages; `tests/selfhost_cli.rs`
-builds stage-1 with Rust and stage-2 with stage-1, then differentially exercises
-arguments, options, JSON, symbols, doctor, cache invalidation and output paths;
-`selfhost_driver_self_compiles` remains the independent fixed point. stdlib CSV
-(`tests/csv.rs`, including a Python differential), random (`tests/random.rs`) and
-socket (`tests/socket.rs`, real loopback) also build/run through the selfhost
-CLI where applicable. Final Windows run: **357 root + 105 package = 462 passed,
-0 failed/ignored** (clang 23.1.2, full log `target/final-test.log`).
-`cargo check --workspace --tests --target x86_64-unknown-linux-gnu` passed;
-Linux native execution was not run this round.
+**Evidence (Linux):** `tests/selfhost_cli.rs` builds stage-1 with Rust and
+stage-2 with stage-1 and differentially exercises CLI options, JSON,
+symbols, doctor, cache invalidation, output paths and the newer language
+features against the Rust reference; `tests/classes_traits.rs`,
+`tests/reflection.rs`, `tests/generators.rs`, `tests/c_emitter_parity.rs`
+(old-corpus C byte parity) and `tests/pipeline.rs` (263 tests, including
+`selfhost_driver_self_compiles`) pass; `tests/csv.rs` builds the CSV module
+through the selfhost CLI. Per-slice probe sets under `/tmp/*_probes` compare
+stdout/exit codes with the Rust compiler.
 
 ## Original assessment (historical v0.19-era)
 

@@ -361,7 +361,10 @@ Array literal typing has two additions:
 
 ## 7. Stage-2 selfhost behaviour and byte-identical C
 
-- **Refusal by name**: `selfhost/parser.ax`'s `parse_program` recognises the
+- **Refusal by name**: `selfhost/parser.ax`
+> **Update (2026-12-31):** `trait`/`impl`/`where` are now implemented in the selfhost compiler and tested via stage-1/stage-2 parity in `tests/classes_traits.rs`; the refusal description that follows is historical.
+
+'s `parse_program` recognises the
   identifiers `trait` and `impl` at top level (the stage-2 lexer has no
   keywords for them) and refuses with:
   - `` `trait` declarations are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn) ``

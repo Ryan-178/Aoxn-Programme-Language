@@ -916,8 +916,8 @@ def main() -> int:
 }
 
 // ---------------------------------------------------------------------------
-// 9. selfhost boundary: by-name refusals in selfhost/parser.ax + C parity for
-//    non-generator programs and for `generator`/`next` used as plain names
+// 9. selfhost parity: stage 2 accepts and runs generators like Rust; C parity
+//    for non-generator programs and for `generator`/`next` used as plain names
 // ---------------------------------------------------------------------------
 
 fn exe_suffix() -> &'static str {
@@ -943,7 +943,7 @@ fn invoke_selfhost(exe: &Path, dir: &Path, clang: &Path, args: &[&str]) -> Outpu
 }
 
 #[test]
-fn selfhost_parser_refuses_generator_syntax_by_name() {
+fn selfhost_compiler_accepts_and_matches_generator_reference() {
     let Some(clang) = aoxn::find_clang() else {
         assert!(
             std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
@@ -971,50 +971,78 @@ fn selfhost_parser_refuses_generator_syntax_by_name() {
     let stage2 = dir.join(&stage2_name);
     assert!(stage2.exists(), "selfhost build must produce a second CLI");
 
-    // --- by-name refusals on the stage-2 (selfhost) parser ---
-    let cases: &[(&str, &str, &str)] = &[
-        (
-            "gen_type.ax",
-            "def count(n: int) -> generator[int]:\n    yield n\n\ndef main() -> int:\n    return 0\n",
-            "the `generator` type is not supported by the self-hosted compiler",
-        ),
-        (
-            "yield_stmt.ax",
-            "def main() -> int:\n    yield 1\n    return 0\n",
-            "`yield` statements (generators) are not supported by the self-hosted compiler",
-        ),
+    // --- stage 2 accepts generators and matches the Rust compiler ---
+    // compile-only: a generator type is accepted
+    fs::write(
+        dir.join("gen_type.ax"),
+        "def count(n: int) -> generator[int]:\n    yield n\n\ndef main() -> int:\n    return 0\n",
+    )
+    .unwrap();
+    let out = invoke_selfhost(&stage2, &dir, &clang, &["check", "gen_type.ax"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stage2 must accept generator types: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // yield outside a generator is still a type error (same stage as Rust)
+    let yield_stmt = "def main() -> int:\n    yield 1\n    return 0\n";
+    fs::write(dir.join("yield_stmt.ax"), yield_stmt).unwrap();
+    let out = invoke_selfhost(&stage2, &dir, &clang, &["check", "yield_stmt.ax"]);
+    assert_eq!(out.status.code(), Some(1), "yield outside generator must fail");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("'yield' outside a generator"), "stage2 diag: {text}");
+    let (stage, msg) = first_error(yield_stmt);
+    assert_eq!(stage, "type");
+    assert!(msg.contains("'yield' outside a generator"), "rust: {msg}");
+
+    // generator programs run with identical stdout/exit code in Rust and stage 2
+    let gen_cases: &[(&str, &str)] = &[
         (
             "yield_gen.ax",
             "def count(n: int) -> generator[int]:\n    i = 0\n    while i < n:\n        yield i\n        i = i + 1\n\ndef main() -> int:\n    for x in count(3):\n        print(x)\n    return 0\n",
-            "the `generator` type is not supported by the self-hosted compiler",
+        ),
+        (
+            "yield_for_dict.ax",
+            "def g(d: dict[int]) -> generator[string]:\n    for k in d:\n        yield \"k\" + k\n\ndef main() -> int:\n    d: dict[int] = {\"a\": 1, \"b\": 2, \"c\": 3}\n    for x in g(d):\n        print(x)\n    return 0\n",
+        ),
+        (
+            "yield_for_set.ax",
+            "def g(s: set[int]) -> generator[string]:\n    for x in s:\n        yield \"s\" + str(x)\n\ndef main() -> int:\n    s: set[int] = {5, 6, 7}\n    for x in g(s):\n        print(x)\n    return 0\n",
+        ),
+        (
+            "yield_for_str.ax",
+            "def g(s: string) -> generator[string]:\n    for c in s:\n        yield c\n\ndef main() -> int:\n    for c in g(\"abc\"):\n        print(\"ch\", c)\n    return 0\n",
+        ),
+        (
+            "yield_next.ax",
+            "def count(n: int) -> generator[int]:\n    i = 0\n    while i < n:\n        yield i * 2\n        i = i + 1\n\ndef main() -> int:\n    g = count(3)\n    a = next(g)\n    b = next(g)\n    if a is not None:\n        print(a)\n    if b is not None:\n        print(b)\n    c = next(g)\n    d = next(g)\n    if c is not None:\n        print(c)\n    if d is None:\n        print(99)\n    return 0\n",
         ),
     ];
-    for (file, src, needle) in cases {
+    for (file, src) in gen_cases {
         fs::write(dir.join(file), src).unwrap();
-        let out = invoke_selfhost(&stage2, &dir, &clang, &["check", file]);
-        assert_eq!(out.status.code(), Some(1), "stage2 check {file} must fail");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
+        let rdir = scratch("gen-rust");
+        let rexe = rdir.join(format!("prog{EXE}"));
+        aoxn::build_exe_lvl(src, &rexe, 3).expect("rust build generator probe");
+        let rust_out = Command::new(&rexe).output().expect("run rust generator probe");
+        let out = invoke_selfhost(&stage2, &dir, &clang, &["run", file]);
+        assert_eq!(
+            out.status.code(),
+            rust_out.status.code(),
+            "stage2 run {file}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(text.contains(needle), "stage2 check {file}: {text}");
-        assert!(
-            !text.contains("Generated by the Aoxn C backend"),
-            "stage2 check {file} must not emit C: {text}"
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&rust_out.stdout),
+            "stage2 run {file} stdout mismatch"
         );
-        // the Rust compiler must NOT report the selfhost refusal; it accepts
-        // the generator programs and rejects only `yield` in a non-generator
-        let rust = aoxn::compile_to_c(src, true);
-        match *file {
-            "yield_stmt.ax" => {
-                let (stage, msg) = first_error(src);
-                assert_eq!(stage, "type", "rust: {file}");
-                assert!(msg.contains("'yield' outside a generator"), "rust: {file}: {msg}");
-                let _ = rust;
-            }
-            _ => assert!(rust.is_ok(), "Rust compiler must accept {file}: {:?}", rust.err()),
-        }
+        let _ = fs::remove_dir_all(&rdir);
     }
 
     // --- C parity: the selfhost emitter is UNCHANGED by the generator work,

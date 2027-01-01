@@ -94,6 +94,99 @@ def exe_suffix() -> string:
         return ".exe"
     return ""
 
+# ---- Rust (.rs) bridge: staticlib compilation + link inputs (mirrors src/rust.rs) ----
+
+def rust_env(name: string, dflt: string) -> string:
+    v = getenv(name)
+    if as_ptr(v) == 0:
+        return dflt
+    return v
+
+# `.a` off-MSVC, `.lib` on Windows (src/platform.rs::staticlib_ext).
+def rust_staticlib_ext() -> string:
+    if target_os() == "windows":
+        return ".lib"
+    return ".a"
+
+def rust_cache_root() -> string:
+    d = rust_env("AOXN_CACHE_DIR", "")
+    if d != "":
+        return d
+    return "target/cache"
+
+def rust_slug(path: string) -> string:
+    out = ""
+    i = 0
+    while i < len(path):
+        b = load_u8(path, i)
+        if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95:
+            out = out + str_chr(b)
+        else:
+            out = out + "_"
+        i = i + 1
+    return out
+
+# Locate the rustc driver: AOXN_RUSTC -> PATH -> ~/.cargo/bin (src/rust.rs::find_rustc).
+def rustc_resolve() -> string:
+    ex = rust_env("AOXN_RUSTC", "")
+    if ex != "":
+        if file_exists(ex) == 1:
+            return ex
+        return ""
+    home = rust_env("HOME", "")
+    if home != "":
+        cand = home + "/.cargo/bin/rustc"
+        if file_exists(cand) == 1:
+            return cand
+    if target_os() == "windows":
+        return "rustc"
+    if system("command -v rustc >/dev/null 2>&1") == 0:
+        return "rustc"
+    return ""
+
+# Compile one `.rs` import to a cached staticlib; returns the staticlib path,
+# or "" when rustc is unavailable / the bridge failed. The cache is keyed by
+# source path (content/hash-keyed like the Rust driver, kept simple here).
+def rust_staticlib(rs: string) -> string:
+    root = rust_cache_root()
+    dir = root + "/rust/" + rust_slug(rs)
+    lib = dir + "/aoxnrust" + rust_staticlib_ext()
+    if file_exists(lib) == 1:
+        return lib
+    rustc = rustc_resolve()
+    if rustc == "":
+        return ""
+    if target_os() == "windows":
+        system("mkdir \"" + dir + "\"")
+    else:
+        system("mkdir -p \"" + dir + "\"")
+    args = vec_new()
+    args = vec_push(args, as_ptr("--edition=2021"))
+    args = vec_push(args, as_ptr("--crate-type"))
+    args = vec_push(args, as_ptr("staticlib"))
+    args = vec_push(args, as_ptr("--crate-name"))
+    args = vec_push(args, as_ptr("aoxnrust"))
+    args = vec_push(args, as_ptr("-C"))
+    args = vec_push(args, as_ptr("opt-level=2"))
+    args = vec_push(args, as_ptr(rs))
+    args = vec_push(args, as_ptr("-o"))
+    args = vec_push(args, as_ptr(lib))
+    rc = run_process(rustc, args)
+    if rc != 0:
+        return ""
+    return lib
+
+# Collect the `.rs` imports reached by the program (ls.files filtered by ext).
+def rust_sources_of(g: Gen) -> Vec:
+    out = vec_new()
+    i = 0
+    while i < g.c.files.len:
+        rs = as_string(vec_get(g.c.files, i))
+        if path_has_ext(rs, "rs") == 1:
+            out = vec_push(out, as_ptr(rs))
+        i = i + 1
+    return out
+
 # Frontend prefix shared by generation and library clients.
 def driver_check(src_path: string) -> CState:
     c = checker_state()
@@ -161,6 +254,15 @@ def compile_file_opts(src_path: string, obj_path: string, exe_path: string, opts
         return driver_fail_gen(d, g)
     args = vec_new()
     args = vec_push(args, as_ptr(obj))
+    # Rust staticlibs are link inputs like the object: they sit AFTER the object
+    # that references them (GNU ld resolves left to right), mirrors src/lib.rs.
+    rs_srcs = rust_sources_of(g)
+    ri = 0
+    while ri < rs_srcs.len:
+        lib = rust_staticlib(as_string(vec_get(rs_srcs, ri)))
+        if lib != "":
+            args = vec_push(args, as_ptr(lib))
+        ri = ri + 1
     args = vec_push(args, as_ptr("-o"))
     args = vec_push(args, as_ptr(exe))
     i = 0

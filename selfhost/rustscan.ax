@@ -1,0 +1,287 @@
+# Minimal Rust `.rs` extern-signature scanner for the self-hosted frontend.
+#
+# Mirrors src/rust.rs at the level needed for check/c/symbols: it finds each
+# `#[no_mangle] pub extern "C" fn name(...) -> Ret` item, maps its C ABI types
+# to Aoxn types, and returns a synthetic Aoxn source with one `extern def` per
+# exported function. Real rustc staticlib compilation happens at build/run
+# time (the Rust bridge), exactly as in the reference compiler.
+#
+# Restricted self-host style only: no closures / generics / tuples / match /
+# enums / methods.
+
+# ---- tokenizer: identifiers, strings, numbers, single punctuation ----
+
+def rs_is_ident_start(b: int) -> int:
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95:
+        return 1
+    return 0
+
+def rs_is_ident_cont(b: int) -> int:
+    if (b >= 48 and b <= 57) or rs_is_ident_start(b) == 1:
+        return 1
+    return 0
+
+def rs_tok(src: string) -> Vec:
+    out = vec_new()
+    n = len(src)
+    i = 0
+    while i < n:
+        b = load_u8(src, i)
+        if b == 32 or b == 9 or b == 10 or b == 13:
+            i = i + 1
+        elif b == 47 and i + 1 < n and load_u8(src, i + 1) == 47:
+            # line comment
+            while i < n and load_u8(src, i) != 10:
+                i = i + 1
+        elif b == 47 and i + 1 < n and load_u8(src, i + 1) == 42:
+            # block comment (Rust nests; depth tracked)
+            i = i + 2
+            depth = 1
+            while i < n and depth > 0:
+                if load_u8(src, i) == 47 and i + 1 < n and load_u8(src, i + 1) == 42:
+                    depth = depth + 1
+                    i = i + 2
+                elif load_u8(src, i) == 42 and i + 1 < n and load_u8(src, i + 1) == 47:
+                    depth = depth - 1
+                    i = i + 2
+                else:
+                    i = i + 1
+        elif b == 34:
+            # double-quoted string with escape handling
+            j = i + 1
+            while j < n and load_u8(src, j) != 34:
+                if load_u8(src, j) == 92:
+                    j = j + 1
+                j = j + 1
+            j = j + 1
+            out = vec_push(out, as_ptr(str_slice(src, i, j - i)))
+            i = j
+        elif b == 39:
+            # char literal or lifetime: consume the whole short token
+            j = i + 1
+            if j < n and load_u8(src, j) == 92:
+                j = j + 1
+            while j < n and load_u8(src, j) != 39:
+                j = j + 1
+            j = j + 1
+            out = vec_push(out, as_ptr(str_slice(src, i, j - i)))
+            i = j
+        elif rs_is_ident_start(b) == 1:
+            j = i
+            while j < n and rs_is_ident_cont(load_u8(src, j)) == 1:
+                j = j + 1
+            out = vec_push(out, as_ptr(str_slice(src, i, j - i)))
+            i = j
+        elif b >= 48 and b <= 57:
+            j = i
+            while j < n and ((load_u8(src, j) >= 48 and load_u8(src, j) <= 57) or load_u8(src, j) == 95):
+                j = j + 1
+            out = vec_push(out, as_ptr(str_slice(src, i, j - i)))
+            i = j
+        else:
+            # single-char punctuation; `::` is two ':' tokens
+            out = vec_push(out, as_ptr(str_slice(src, i, 1)))
+            i = i + 1
+    return out
+
+# ---- type mapping (mirrors rust.rs map_type) ----
+
+def rs_type_text(toks: Vec, a: int, b: int) -> string:
+    s = ""
+    i = a
+    while i < b:
+        t = as_string(vec_get(toks, i))
+        if i > a:
+            s = s + " "
+        s = s + t
+        i = i + 1
+    return s
+
+# Normalize a Rust type token span to an Aoxn type name (token-based match).
+def rs_map_type(toks: Vec, a: int, b: int) -> string:
+    if b - a == 1 and as_string(vec_get(toks, a)) == "i64":
+        return "int"
+    if b - a == 1 and as_string(vec_get(toks, a)) == "f64":
+        return "float"
+    if b - a == 1 and as_string(vec_get(toks, a)) == "()":
+        return "void"
+    has_char = 0
+    has_void = 0
+    has_i64 = 0
+    i = a
+    while i < b:
+        t = as_string(vec_get(toks, i))
+        if t == "c_char" or t == "c_char":
+            has_char = 1
+        if t == "c_void":
+            has_void = 1
+        if t == "i64":
+            has_i64 = 1
+        i = i + 1
+    if has_char == 1:
+        return "string"
+    if has_void == 1:
+        return "int"
+    if has_i64 == 1:
+        return "int"
+    return "int"
+
+def rs_type_is_void(toks: Vec, a: int, b: int) -> int:
+    if b - a == 1 and as_string(vec_get(toks, a)) == "()":
+        return 1
+    return 0
+
+# ---- structural scan ----
+
+# One exported function's param: Aoxn type name.
+def rs_param_types(toks: Vec, open: int, close: int) -> Vec:
+    out = vec_new()
+    seg_start = open + 1
+    depth = 0
+    j = open + 1
+    while j < close:
+        t = as_string(vec_get(toks, j))
+        if t == "(" or t == "[" or t == "<":
+            depth = depth + 1
+        elif t == ")" or t == "]" or t == ">":
+            depth = depth - 1
+        elif t == "," and depth == 0:
+            out = vec_push(out, as_ptr(rs_param_seg(toks, seg_start, j)))
+            seg_start = j + 1
+        j = j + 1
+    if seg_start < close:
+        out = vec_push(out, as_ptr(rs_param_seg(toks, seg_start, close)))
+    return out
+
+def rs_param_seg(toks: Vec, a: int, b: int) -> string:
+    if a >= b:
+        return "int"
+    # find the top-level ':' separating name and type
+    colon = -1
+    depth = 0
+    j = a
+    while j < b:
+        t = as_string(vec_get(toks, j))
+        if t == "(" or t == "[":
+            depth = depth + 1
+        elif t == ")" or t == "]":
+            depth = depth - 1
+        elif t == ":" and depth == 0:
+            colon = j
+        j = j + 1
+    if colon == -1:
+        return "int"
+    return rs_map_type(toks, colon + 1, b)
+
+# Build the synthetic Aoxn `extern def` line for one function.
+def rs_extern_line(name: string, params: Vec, ret: string) -> string:
+    s = "extern def " + name + "("
+    k = 0
+    while k < params.len:
+        if k > 0:
+            s = s + ", "
+        s = s + "p" + str(k) + ": " + as_string(vec_get(params, k))
+        k = k + 1
+    s = s + ")"
+    if ret != "void":
+        s = s + " -> " + ret
+    return s
+
+# Scan the Rust source and return the synthetic Aoxn source (one extern def per
+# exported function). An empty string means no bindable extern-C item.
+def rs_scan(src: string) -> string:
+    toks = rs_tok(src)
+    n = toks.len
+    out = ""
+    last_no_mangle = 0
+    i = 0
+    while i < n:
+        t = as_string(vec_get(toks, i))
+        # fold a `#[...]` attribute block; remember whether it carries no_mangle
+        if t == "#":
+            has_no_mangle = 0
+            j = i + 1
+            if j < n and as_string(vec_get(toks, j)) == "!":
+                j = j + 1
+            if j < n and as_string(vec_get(toks, j)) == "[":
+                depth = 1
+                j = j + 1
+                while j < n and depth > 0:
+                    q = as_string(vec_get(toks, j))
+                    if q == "[" :
+                        depth = depth + 1
+                    elif q == "]":
+                        depth = depth - 1
+                    elif q == "no_mangle":
+                        has_no_mangle = 1
+                    j = j + 1
+                last_no_mangle = has_no_mangle
+                i = j
+            else:
+                i = i + 1
+            continue
+        if t == "fn":
+            ext_c = 0
+            k = i - 1
+            while k >= 0:
+                q = as_string(vec_get(toks, k))
+                if q == "extern" and k + 1 < n and as_string(vec_get(toks, k + 1)) == "\"C\"":
+                    ext_c = 1
+                if q == "pub" or q == "unsafe" or q == "extern" or q == "\"C\"" or rs_is_ident_start(load_u8(q, 0)) == 1:
+                    k = k - 1
+                else:
+                    break
+            if ext_c == 1 and last_no_mangle == 1:
+                last_no_mangle = 0
+                if i + 1 < n:
+                    name = as_string(vec_get(toks, i + 1))
+                    if i + 2 < n and as_string(vec_get(toks, i + 2)) == "(":
+                        close = rs_paren_close(toks, i + 2)
+                        if close != -1:
+                            params = rs_param_types(toks, i + 2, close)
+                            ret = rs_ret_type(toks, close, n)
+                            if out != "":
+                                out = out + "\n"
+                            out = out + rs_extern_line(name, params, ret)
+            else:
+                last_no_mangle = 0
+            i = i + 1
+        else:
+            i = i + 1
+    return out
+
+# index of the matching ')' for the '(' token at open, or -1.
+def rs_paren_close(toks: Vec, open: int) -> int:
+    depth = 0
+    j = open
+    n = toks.len
+    while j < n:
+        t = as_string(vec_get(toks, j))
+        if t == "(":
+            depth = depth + 1
+        elif t == ")":
+            depth = depth - 1
+            if depth == 0:
+                return j
+        j = j + 1
+    return -1
+
+def rs_ret_type(toks: Vec, close: int, n: int) -> string:
+    if close + 1 < n and as_string(vec_get(toks, close + 1)) == "-" and close + 2 < n and as_string(vec_get(toks, close + 2)) == ">":
+        a = close + 3
+        b = a
+        depth = 0
+        while b < n:
+            t = as_string(vec_get(toks, b))
+            if t == "(" or t == "[":
+                depth = depth + 1
+            elif t == ")" or t == "]":
+                depth = depth - 1
+            elif t == "{" or t == ";" or t == "where":
+                break
+            elif depth == 0:
+                b = b + 1
+                continue
+            b = b + 1
+        return rs_map_type(toks, a, b)
+    return "void"

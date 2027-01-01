@@ -158,6 +158,105 @@ def N_CAST() -> int:
 def N_TYNONE() -> int:
     return 48
 
+# A1 references (selfhost): `ref T` type node and `ref x` address-of node.
+def N_TYREF() -> int:
+    return 400
+
+def N_REF() -> int:
+    return 401
+
+# A2: `sizeof(T)` — a type node wrapped in a size-of expression.
+def N_SIZEOF() -> int:
+    return 402
+
+# B1 (language-gaps B1): enum tagged unions, match arms, Any type.
+# Reserved 500..519 (see task constraints); existing tags unchanged.
+def N_ENUM() -> int:
+    return 500
+
+def N_ENUM_VARIANT() -> int:
+    return 501
+
+def N_MATCH() -> int:
+    return 502
+
+def N_MATCH_ARM() -> int:
+    return 503
+
+def N_TYANY() -> int:
+    return 504
+
+# closures / lambdas (unreleased, language-gaps C2): selfhost port.
+# New IDs in the 900 reserve range (existing max N = 48).
+def N_LAMBDA() -> int:
+    return 900
+
+def N_TYCLOSURE() -> int:
+    return 901
+
+# generators / yield (unreleased, language-gaps C3): selfhost port.
+# New IDs in the 1000 reserve range (900 range taken by closures).
+def N_YIELD() -> int:
+    return 1000
+
+def N_TYGENERATOR() -> int:
+    return 1001
+
+# ---- traits / interfaces (C4 residual), selfhost slice ----
+# reserved parser node ids 600..619
+def N_TRAIT_DECL() -> int:
+    return 600
+
+def N_IMPL_DECL() -> int:
+    return 601
+
+def N_METHODCALL() -> int:
+    return 602
+
+def N_CONSTRAINT() -> int:
+    return 603
+
+# v0.51.2 sugar / unreleased tuples + comprehensions (self-host slice)
+# N_* from 200 (reserved range 200..219)
+def N_SLICE() -> int:
+    return 200
+
+def N_TUPLIT() -> int:
+    return 201
+
+def N_COMP() -> int:
+    return 202
+
+def N_TY_TUPL() -> int:
+    return 203
+
+def N_MULTILET() -> int:
+    return 204
+
+# unreleased features (E7 sets, C4/C5/C6 methods/operator/with, B5 where/
+# multi-length): new node tags live in the 700 reserved block.
+def N_TYSET() -> int:
+    return 700
+
+def N_SETLIT() -> int:
+    return 701
+
+def N_WITH() -> int:
+    return 703
+
+def N_WHERE() -> int:
+    return 704
+
+# conditional expression `then if cond else elsee` (self-host slice, 1100 block)
+def N_IFEXP() -> int:
+    return 1100
+
+# v0.43.0 import metadata (stage-2 namespace/selective imports)
+# N_IMPORT: ival = kind (0 star, 1 names, 2 module); sval = module alias;
+#   child0 = specifier N_STR; remaining children = N_IMPORT_NAME entries.
+def N_IMPORT_NAME() -> int:
+    return 300
+
 # binary/unary op codes (match the Rust AST ordering)
 def OP_ADD() -> int:
     return 1
@@ -250,6 +349,8 @@ struct PState:
     res_vec: Vec
     cur_type_params: Vec
     cur_len_param: string
+    enum_names: Vec
+    no_as_cast: int
     n_tag: Vec
     n_sval: Vec
     n_ival: Vec
@@ -272,6 +373,8 @@ def parser_new(st: LexState) -> PState:
         res_vec=vec_new(),
         cur_type_params=vec_new(),
         cur_len_param="",
+        enum_names=vec_new(),
+        no_as_cast=0,
         n_tag=vec_new(),
         n_sval=vec_new(),
         n_ival=vec_new(),
@@ -470,20 +573,12 @@ def parse_program(p: PState) -> PState:
             p = parse_fn(p, 1)
         elif k == TK_STRUCT():
             p = parse_struct(p)
-        elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "enum":
-            # `enum` / `match` / `case` are not keywords in the stage-2 lexer
-            # (unreleased, language-gaps B1): the Rust lexer makes them
-            # keywords. Refuse BY NAME so stage 2 cannot read `enum E:` as an
-            # expression statement about a variable called `enum`.
-            return perr(p, "`enum` declarations are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
-        elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "trait":
-            # `trait` / `impl` (unreleased, C4 residual) are keywords in the
-            # Rust lexer and ordinary identifiers in the stage-2 lexer. Refuse
-            # them BY NAME so stage 2 never reads `trait Shape:` as an
-            # expression statement about a variable called `trait`.
-            return perr(p, "`trait` declarations are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
-        elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "impl":
-            return perr(p, "`impl` blocks are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        elif k == TK_ENUM():
+            p = parse_enum(p)
+        elif k == TK_TRAIT():
+            p = parse_trait(p)
+        elif k == TK_IMPL():
+            p = parse_impl(p)
         else:
             p = perr(p, "expected 'import', 'def' or 'struct' at top level")
             break
@@ -520,39 +615,76 @@ def parse_module_path(p: PState) -> PState:
     p = set_child(p, sn, -1)
     return p
 
+# One entry of a selective import (`a` or `b as c`): child = the original
+# source name, sval = the alias ("" when unaliased).
+def parse_import_name_list(p: PState) -> PState:
+    names = vec_new()
+    loop = 1
+    while loop == 1:
+        if pk(p) != TK_IDENT():
+            p = perr(p, "expected a name in the import list")
+            p.res_vec = names
+            return p
+        orig = tk_sval(p.st, p.idx)
+        p = pbump(p)
+        alias = ""
+        if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "as":
+            p = pbump(p)
+            if pk(p) != TK_IDENT():
+                p = perr(p, "expected a name after `as`")
+                p.res_vec = names
+                return p
+            alias = tk_sval(p.st, p.idx)
+            p = pbump(p)
+        p = new_node(p, N_STR(), orig, 0)
+        on = p.res_node
+        p = set_child(p, on, -1)
+        p = new_node(p, N_IMPORT_NAME(), alias, 0)
+        nn = p.res_node
+        p = set_child(p, nn, on)
+        names = vec_push(names, nn)
+        if pk(p) == TK_COMMA():
+            p = pbump(p)
+        else:
+            loop = 0
+    p.res_vec = names
+    return p
+
+def finish_import(p: PState, kind: int, alias: string, path: int, names: Vec) -> PState:
+    p = new_node(p, N_IMPORT(), alias, kind)
+    n = p.res_node
+    p = set_child(p, n, path)
+    i = 0
+    while i < names.len:
+        p = append_child(p, n, vec_get(names, i))
+        i = i + 1
+    p.res_node = n
+    return p
+
 def parse_import(p: PState) -> PState:
-    # v0.43.0 module forms. The self-hosted loader merges every module into one
-    # namespace and has no binding layer, so it accepts exactly the forms that
-    # MEAN a whole-module merge:
-    #
-    #   from p import *        import * from "p"     import "p"      import p
-    #
-    # A SELECTIVE import (`from p import a`) is refused rather than silently
-    # merged: the stage-1 compiler since v0.43.0 imports only what it lists,
-    # so merging here would make stage-2 accept a program stage-1 rejects.
-    # Refusing turns that divergence into an error the author can see. Same
-    # status as dict / None / fn pointers / raise.
+    # v0.43.0 import forms, all lower to the three ImportKind shapes:
+    #   star   `import * from "p"` / `from p import *` / `import "p"`
+    #   names  `from p import a, b as c` / `import d from "p"`
+    #   module `import m` / `import m as q` / `import a.b.c`
     if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "from":
         p = pbump(p)
         p = parse_module_path(p)
         if p.err == 1:
             return p
         path = p.res_node
-        if pk(p) == TK_IMPORT():
+        if pk(p) == TK_IMPORT() or (pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "import"):
             p = pbump(p)
         else:
             p = perr(p, "expected `import` after the module path")
             return p
-        if pk(p) != TK_STAR():
-            p = perr(p, "selective imports (`from p import a`) need the stage-1 compiler; use `from p import *`")
+        if pk(p) == TK_STAR():
+            p = pbump(p)
+            return finish_import(p, 0, "", path, vec_new())
+        p = parse_import_name_list(p)
+        if p.err == 1:
             return p
-        p = pbump(p)
-        p = set_child(p, path, -1)
-        p.res_node = path
-        return p
+        return finish_import(p, 1, "", path, p.res_vec)
 
-    p = new_node(p, N_IMPORT(), "", 0)
-    n = p.res_node
     p = pbump(p)
     if pk(p) == TK_STAR():
         # import * from "p"
@@ -564,22 +696,36 @@ def parse_import(p: PState) -> PState:
         p = parse_module_path(p)
         if p.err == 1:
             return p
-        p = set_child(p, n, p.res_node)
-        p.res_node = n
-        return p
+        return finish_import(p, 0, "", p.res_node, vec_new())
+    if pk(p) == TK_LBRACE():
+        # import { a, b as c } from "p"
+        p = pbump(p)
+        p = parse_import_name_list(p)
+        if p.err == 1:
+            return p
+        if pk(p) != TK_RBRACE():
+            p = perr(p, "expected `}` after the import list")
+            return p
+        p = pbump(p)
+        if not (pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "from"):
+            p = perr(p, "expected `from` in import")
+            return p
+        p = pbump(p)
+        p = parse_module_path(p)
+        if p.err == 1:
+            return p
+        return finish_import(p, 1, "", p.res_node, p.res_vec)
     if pk(p) == TK_STR():
         # import "p" — revived in v0.43.0, equivalent to `import * from "p"`
         p = parse_module_path(p)
         if p.err == 1:
             return p
-        p = set_child(p, n, p.res_node)
-        p.res_node = n
-        return p
+        return finish_import(p, 0, "", p.res_node, vec_new())
     if pk(p) != TK_IDENT():
         p = perr(p, "expected `*`, a module path, or a name after 'import'")
         return p
-    # `import d from "p"` is a selective import; `import d` / `import d as m`
-    # bind the module. The `from` after an optional alias tells them apart.
+    # bare dotted path, optional `as`, then either `from "p"` (names) or the
+    # module itself (module binding).
     acc = tk_sval(p.st, p.idx)
     p = pbump(p)
     while pk(p) == TK_DOT():
@@ -589,24 +735,34 @@ def parse_import(p: PState) -> PState:
             return p
         acc = acc + "/" + tk_sval(p.st, p.idx)
         p = pbump(p)
+    alias = ""
     if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "as":
         p = pbump(p)
         if pk(p) != TK_IDENT():
             p = perr(p, "expected a name after `as`")
             return p
+        alias = tk_sval(p.st, p.idx)
         p = pbump(p)
-    if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "from":
-        p = perr(p, "selective imports (`import { a } from \"p\"`) need the stage-1 compiler; use `import * from \"p\"`")
-        return p
-    # `import p` — the module binding. Merging it is right for every program
-    # the self-hosted loader can still compile, and a program that then says
-    # `p.f()` fails here on the unknown name `p`, not silently.
     p = new_node(p, N_STR(), acc, 0)
-    sn = p.res_node
-    p = set_child(p, sn, -1)
-    p = set_child(p, n, sn)
-    p.res_node = n
-    return p
+    acc_node = p.res_node
+    p = set_child(p, acc_node, -1)
+    if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "from":
+        p = pbump(p)
+        p = parse_module_path(p)
+        if p.err == 1:
+            return p
+        imp_path = p.res_node
+        # one selective entry: original `acc`, alias if given
+        p = new_node(p, N_STR(), acc, 0)
+        on = p.res_node
+        p = set_child(p, on, -1)
+        p = new_node(p, N_IMPORT_NAME(), alias, 0)
+        nn = p.res_node
+        p = set_child(p, nn, on)
+        names = vec_push(vec_new(), nn)
+        return finish_import(p, 1, "", imp_path, names)
+    # module binding: `import m` / `import m as q`
+    return finish_import(p, 2, alias, acc_node, vec_new())
 
 # ---- declarations ----
 
@@ -626,12 +782,15 @@ def parse_fn(p: PState, is_extern: int) -> PState:
     else:
         p = perr(p, "expected function name")
         return p
-    # `def Type.method(...)` (unreleased, language-gaps C4/C5): the method
-    # and operator-overload spellings are Rust-compiler-only. Refuse the
-    # dotted declaration BY NAME so stage 2 never reads `def P.m` as an
-    # ordinary function named `P` followed by junk.
+    # `def Type.method(...)` (C4 methods / trait impl methods): keep the full
+    # dotted name in the signature; the receiver is the first parameter.
     if pk(p) == TK_DOT():
-        return perr(p, "methods (`def Type.name(...)`) and operator overloading are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        p = pbump(p)
+        if pk(p) != TK_IDENT():
+            p = perr(p, "expected method name after '.'")
+            return p
+        name = name + "." + tk_sval(p.st, p.idx)
+        p = pbump(p)
     p = new_node(p, tag, name, is_extern)
     n = p.res_node
     vec_set(p.n_line, n, decl_line)
@@ -713,12 +872,47 @@ def parse_fn(p: PState, is_extern: int) -> PState:
         ret = p.res_node
     p = append_child(p, n, ret)
 
-    # `where T: Ord` (unreleased, language-gaps B5) is Rust-compiler-only:
-    # the stage-2 parser has no constraint layer. Refuse BY NAME so stage 2
-    # cannot read `where` as the start of the body or a variable.
+    # `where T: Trait` constraint list (B5 capabilities + C4 traits). The
+    # constraint names are validated by the checker; the parser only records
+    # the `(typeparam, trait-type)` pairs as N_CONSTRAINT children.
     if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "where":
-        p.res_node = n
-        return perr(p, "`where` constraints are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        p = pbump(p)
+        loop_where = 1
+        while loop_where == 1:
+            if pk(p) != TK_IDENT():
+                p = perr(p, "expected a type parameter name in the `where` clause")
+                p.res_node = n
+                return p
+            tpname = tk_sval(p.st, p.idx)
+            p = pbump(p)
+            tp_known = 0
+            tpi = 0
+            while tpi < p.cur_type_params.len:
+                if as_string(vec_get(p.cur_type_params, tpi)) == tpname:
+                    tp_known = 1
+                tpi = tpi + 1
+            if tp_known == 0:
+                if p.err == 0:
+                    p.err = 1
+                    p.errmsg = "the `where` constraint names '" + tpname + "', which is not a type parameter of this function"
+                    p.err_line = decl_line
+                    p.err_col = decl_col
+                p.res_node = n
+                return p
+            p = peat(p, TK_COLON(), "':' in `where` clause")
+            p = parse_ty(p)
+            if p.err == 1:
+                p.res_node = n
+                return p
+            cty = p.res_node
+            p = new_node(p, N_CONSTRAINT(), tpname, 0)
+            cn = p.res_node
+            p = set_child(p, cn, cty)
+            p = append_child(p, n, cn)
+            if pk(p) == TK_COMMA():
+                p = pbump(p)
+            else:
+                loop_where = 0
 
     if is_extern == 1:
         p.res_node = n
@@ -778,23 +972,296 @@ def parse_struct(p: PState) -> PState:
     p.res_node = n
     return p
 
+# Is `name` an enum declared at the top level so far? The parser uses this to
+# tell an enum variant construction (`Shape.Circle(1.5)`) apart from an
+# unsupported method call (`x.m(...)`) before type checking runs.
+def parser_enum_known(p: PState, name: string) -> int:
+    i = 0
+    while i < p.enum_names.len:
+        if as_string(vec_get(p.enum_names, i)) == name:
+            return 1
+        i = i + 1
+    return 0
+
+# `enum Name:` — a tagged union (B1). Each indented line is one variant:
+# `Circle(r: float)` or a bare `Point`. Variant fields are positional; the
+# field names are documentation. The value is a heap handle, so an enum may
+# recurse.
+def parse_enum(p: PState) -> PState:
+    decl_line = ppos_line(p)
+    decl_col = ppos_col(p)
+    p = pbump(p)
+    name = ""
+    if pk(p) == TK_IDENT():
+        name = tk_sval(p.st, p.idx)
+        p = pbump(p)
+    else:
+        p = perr(p, "expected enum name")
+        return p
+    p = new_node(p, N_ENUM(), name, 0)
+    n = p.res_node
+    vec_set(p.n_line, n, decl_line)
+    vec_set(p.n_col, n, decl_col)
+    p.enum_names = vec_push(p.enum_names, as_ptr(name))
+    p = peat(p, TK_COLON(), "':'")
+    p = peat(p, TK_NEWLINE(), "newline after enum header")
+    p = peat(p, TK_INDENT(), "an indented enum body")
+    nvariants = 0
+    while pk(p) != TK_DEDENT():
+        if p.err == 1:
+            break
+        if pk(p) == TK_EOF():
+            p = perr(p, "unexpected end of file inside enum body")
+            break
+        vname = ""
+        if pk(p) == TK_IDENT():
+            vname = tk_sval(p.st, p.idx)
+            p = pbump(p)
+        else:
+            p = perr(p, "expected variant name")
+            break
+        p = new_node(p, N_ENUM_VARIANT(), vname, 0)
+        vn = p.res_node
+        if pk(p) == TK_LPAREN():
+            p = pbump(p)
+            if pk(p) != TK_RPAREN():
+                loop_field = 1
+                while loop_field == 1:
+                    fpos = ppos_line(p)
+                    fname = ""
+                    if pk(p) == TK_IDENT():
+                        fname = tk_sval(p.st, p.idx)
+                        p = pbump(p)
+                    else:
+                        p = perr(p, "expected field name")
+                        p.res_node = n
+                        return p
+                    p = peat(p, TK_COLON(), "':'")
+                    p = parse_ty(p)
+                    if p.err == 1:
+                        p.res_node = n
+                        return p
+                    fty = p.res_node
+                    p = new_node(p, N_PARAM(), fname, 0)
+                    fn = p.res_node
+                    vec_set(p.n_line, fn, fpos)
+                    p = set_child(p, fn, fty)
+                    p = append_child(p, vn, fn)
+                    if pk(p) == TK_COMMA():
+                        p = pbump(p)
+                        if pk(p) == TK_RPAREN():
+                            loop_field = 0
+                    elif pk(p) == TK_RPAREN():
+                        loop_field = 0
+                    else:
+                        p = perr(p, "expected ',' or ')' in variant fields")
+                        p.res_node = n
+                        return p
+            p = peat(p, TK_RPAREN(), "')'")
+        p = append_child(p, n, vn)
+        nvariants = nvariants + 1
+        if pk(p) == TK_NEWLINE():
+            p = pbump(p)
+    p = pbump(p)  # DEDENT
+    if nvariants == 0:
+        p = perr(p, "an enum needs at least one variant")
+        return p
+    p.res_node = n
+    return p
+
 # ---- types ----
+# ---- traits / interfaces (C4 residual) ----
+
+# read a possibly dotted name (`Shape`, `lib.Shape`), keeping the raw spelling
+def parse_dotted_name(p: PState) -> PState:
+    if pk(p) != TK_IDENT():
+        return perr(p, "expected a name")
+    acc = tk_sval(p.st, p.idx)
+    p = pbump(p)
+    while pk(p) == TK_DOT():
+        p = pbump(p)
+        if pk(p) != TK_IDENT():
+            return perr(p, "expected a name after '.'")
+        acc = acc + "." + tk_sval(p.st, p.idx)
+        p = pbump(p)
+    p = new_node(p, N_VAR(), acc, 0)
+    return p
+
+def name_has_dot(s: string) -> int:
+    i = 0
+    while i < len(s):
+        if str_get(s, i) == 46:
+            return 1
+        i = i + 1
+    return 0
+
+def parse_trait(p: PState) -> PState:
+    decl_line = ppos_line(p)
+    decl_col = ppos_col(p)
+    p = pbump(p)
+    name = ""
+    if pk(p) == TK_IDENT():
+        name = tk_sval(p.st, p.idx)
+        p = pbump(p)
+    else:
+        p = perr(p, "expected trait name")
+        return p
+    p = new_node(p, N_TRAIT_DECL(), name, 0)
+    n = p.res_node
+    vec_set(p.n_line, n, decl_line)
+    vec_set(p.n_col, n, decl_col)
+    p = peat(p, TK_COLON(), "':'")
+    p = peat(p, TK_NEWLINE(), "newline after trait header")
+    p = peat(p, TK_INDENT(), "an indented trait body")
+    nmethods = 0
+    while pk(p) != TK_DEDENT():
+        if p.err == 1:
+            break
+        if pk(p) == TK_EOF():
+            p = perr(p, "unexpected end of file inside trait body")
+            break
+        if pk(p) == TK_PASS():
+            p = perr(p, "a trait needs at least one method signature (a `pass` body declares no contract to implement)")
+            break
+        if pk(p) != TK_DEF():
+            p = perr(p, "expected a method signature `def <name>(self: <Trait>, ...) -> <type>` inside a trait body (a trait method has no body)")
+            break
+        p = parse_trait_method(p, name)
+        if p.err == 1:
+            break
+        p = append_child(p, n, p.res_node)
+        nmethods = nmethods + 1
+        if pk(p) == TK_NEWLINE():
+            p = pbump(p)
+    p = pbump(p)  # DEDENT
+    if nmethods == 0 and p.err == 0:
+        p = perr(p, "a trait needs at least one method signature")
+    p.res_node = n
+    return p
+
+def parse_trait_method(p: PState, tname: string) -> PState:
+    p = pbump(p)  # def
+    mname = ""
+    if pk(p) == TK_IDENT():
+        mname = tk_sval(p.st, p.idx)
+        p = pbump(p)
+    else:
+        p = perr(p, "expected method name")
+        return p
+    if pk(p) == TK_DOT():
+        p = perr(p, "a trait method names only itself: write `def " + mname + "(self: " + tname + ", ...) -> ...`, not a dotted name")
+        return p
+    if pk(p) == TK_LBRACKET():
+        p = perr(p, "a trait method cannot be generic: declare a free generic function constrained with `where T: <Trait>` instead")
+        return p
+    p = new_node(p, N_FN(), mname, 2)
+    n = p.res_node
+    p = peat(p, TK_LPAREN(), "'('")
+    if pk(p) != TK_RPAREN():
+        loop_param = 1
+        while loop_param == 1:
+            pname = ""
+            if pk(p) == TK_IDENT():
+                pname = tk_sval(p.st, p.idx)
+                p = pbump(p)
+            else:
+                p = perr(p, "expected parameter name")
+                p.res_node = n
+                return p
+            p = peat(p, TK_COLON(), "':'")
+            p = parse_ty(p)
+            if p.err == 1:
+                p.res_node = n
+                return p
+            ty = p.res_node
+            p = new_node(p, N_PARAM(), pname, 0)
+            pn = p.res_node
+            p = set_child(p, pn, ty)
+            p = append_child(p, n, pn)
+            if pk(p) == TK_COMMA():
+                p = pbump(p)
+                if pk(p) == TK_RPAREN():
+                    loop_param = 0
+            elif pk(p) == TK_RPAREN():
+                loop_param = 0
+            else:
+                p = perr(p, "expected ',' or ')' in parameters")
+                p.res_node = n
+                return p
+    p = peat(p, TK_RPAREN(), "')'")
+    p = new_node(p, N_TYVOID(), "", 0)
+    ret = p.res_node
+    if pk(p) == TK_ARROW():
+        p = pbump(p)
+        p = parse_ty(p)
+        if p.err == 1:
+            p.res_node = n
+            return p
+        ret = p.res_node
+    p = append_child(p, n, ret)
+    if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "where":
+        p = perr(p, "a trait method cannot have a `where` clause: it takes no type parameters")
+        p.res_node = n
+        return p
+    p.res_node = n
+    return p
+
+def parse_impl(p: PState) -> PState:
+    decl_line = ppos_line(p)
+    decl_col = ppos_col(p)
+    p = pbump(p)  # impl
+    p = parse_dotted_name(p)
+    if p.err == 1:
+        return p
+    trait_name = node_sval(p, p.res_node)
+    p = peat(p, TK_FOR(), "'for'")
+    p = parse_dotted_name(p)
+    if p.err == 1:
+        return p
+    struct_name = node_sval(p, p.res_node)
+    p = new_node(p, N_IMPL_DECL(), trait_name, 0)
+    n = p.res_node
+    vec_set(p.n_line, n, decl_line)
+    vec_set(p.n_col, n, decl_col)
+    p = new_node(p, N_VAR(), struct_name, 0)
+    p = append_child(p, n, p.res_node)
+    p = peat(p, TK_COLON(), "':'")
+    p = peat(p, TK_NEWLINE(), "newline after impl header")
+    p = peat(p, TK_INDENT(), "an indented impl body")
+    while pk(p) != TK_DEDENT():
+        if p.err == 1:
+            break
+        if pk(p) == TK_EOF():
+            p = perr(p, "unexpected end of file inside impl body")
+            break
+        if pk(p) != TK_DEF():
+            p = perr(p, "expected a method `def <name>(self: <Type>, ...) -> <type>` inside an impl block")
+            break
+        p = parse_fn(p, 0)
+        if p.err == 1:
+            break
+        fnode = p.res_node
+        bare = node_sval(p, fnode)
+        if name_has_dot(bare) == 1:
+            p = perr(p, "a method inside `impl " + trait_name + " for " + struct_name + ":` is written with its bare name (e.g. `def area(self: " + struct_name + ") -> float`), not `" + bare + "`")
+            break
+        full = struct_name + "." + bare
+        vec_set(p.n_sval, fnode, as_ptr(full))
+        p = new_node(p, N_VAR(), bare, 0)
+        p = append_child(p, n, p.res_node)
+        p = append_child(p, p.root, fnode)
+        if pk(p) == TK_NEWLINE():
+            p = pbump(p)
+    p = pbump(p)  # DEDENT
+    p.res_node = n
+    return p
 # N for a generic length is encoded as ival -1
 
-# `ref` — references (unreleased, language-gaps A1) — is Rust-compiler-only,
-# like tuples and comprehensions. Those two are refused by construction (the
-# stage-2 grammar has no `(a, b)` display and no `for` inside a display), but
-# `ref` is IDENTIFIER-LED like `dict`/`fn`/`as`: left to the generic errors,
-# `r = ref x` parses as `r = ref` plus a stray expression `x`, and in a
-# program that also declares a variable named `ref` that is a DIFFERENT
-# program — a silent divergence, which is the one thing stage-2 must never
-# do. So the operator shape is refused BY NAME, with the same one-token
-# lookahead the Rust parser uses to tell it from a variable of that name:
-# `ref = 3`, `ref(i)`, `ref[0]`, `ref.f`, `ref as int` and `ref is None`
-# still read a variable called `ref`.
-
-def REF_UNSUPPORTED() -> string:
-    return "references (`ref`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
+# `ref` (A1 references) is identifier-led like `dict`/`fn`/`as`: it is the
+# reference spelling only when a TYPE follows in type position and an
+# operand follows in expression position; anything else keeps naming a
+# struct / variable / function called `ref`. The lookahead helpers below
+# are the same one-token check the Rust front end uses.
 
 # non-finite float literals (unreleased, language-gaps D4): the Rust lexer
 # makes `inf` and `nan` float literals; the self-hosted lexer keeps them
@@ -802,42 +1269,6 @@ def REF_UNSUPPORTED() -> string:
 # declares a variable called `inf`/`nan` while stage 1 rejects it.
 def NONFINITE_UNSUPPORTED() -> string:
     return "non-finite float literals (`inf` / `nan`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
-
-# runtime reflection (unreleased, language-gaps A4): `type_of` / `reflect`
-# and the metadata surface around `TypeInfo` / `ReflectValue` are
-# Rust-compiler-only. Two shapes must be refused BY NAME before the generic
-# grammar can read them as something else:
-#   * the two type names might parse as struct types and be reported as
-#     unknown types (a worse message and a different pass);
-#   * a call to a reflection builtin would parse as an unknown function call.
-#     All 49 names are listed so the boundary is exactly the same sentence
-#     every other Rust-only feature gives, and a caller that defines its own
-#     function with one of these names gets the named refusal too (the Rust
-#     compiler treats the names as reserved builtins at the call anyway).
-def REFLECT_UNSUPPORTED() -> string:
-    return "runtime reflection (`type_of` / `reflect` / `TypeInfo` / `ReflectValue`) is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)"
-
-def reflection_builtin_names() -> [string; 49]:
-    return ["type_of", "type_name", "type_kind", "type_size", "field_count",
-            "field_name", "field_kind", "field_type", "field_index",
-            "variant_count", "variant_name", "variant_arity",
-            "variant_field_name", "variant_field_kind", "variant_field_type",
-            "variant_index", "elem_type", "array_len", "tuple_len", "tuple_type",
-            "fn_param_count", "fn_param_type", "fn_ret_type", "has_field",
-            "get_field_int", "get_field_float", "get_field_bool", "get_field_str",
-            "set_field_int", "set_field_float", "set_field_bool", "set_field_str",
-            "reflect", "reflect_type", "reflect_kind", "reflect_int",
-            "reflect_float", "reflect_bool", "reflect_str", "reflect_len",
-            "reflect_field", "reflect_elem", "reflect_variant_index",
-            "reflect_variant_name", "reflect_variant_field", "reflect_has_field",
-            "reflect_is_none", "reflect_unwrap", "reflect_set_field"]
-
-def is_reflection_builtin(name: string) -> int:
-    names: [string; 49] = reflection_builtin_names()
-    for n in names:
-        if name == n:
-            return 1
-    return 0
 
 # closures / lambdas (unreleased, language-gaps C2): the Rust lexer makes
 # `lambda` a keyword and adds a `closure(...) -> ...` type. The self-hosted
@@ -890,21 +1321,100 @@ def is_ref_operator(p: PState) -> int:
 
 def parse_ty(p: PState) -> PState:
     if is_ref_type(p) == 1:
-        return perr(p, REF_UNSUPPORTED())
+        p = pbump(p)
+        p = parse_ty(p)
+        if p.err == 1:
+            return p
+        inner = p.res_node
+        p = new_node(p, N_TYREF(), "", 0)
+        n = p.res_node
+        p = set_child(p, n, inner)
+        p.res_node = n
+        return p
     k = pk(p)
     base = -1
     if k == TK_IDENT() and tk_sval(p.st, p.idx) == "generator" and pk2(p) == TK_LBRACKET():
-        # `generator[T]` (unreleased, language-gaps C3): Rust-compiler-only.
-        # Refuse BY NAME so stage 2 never reads it as a struct named
-        # `generator` followed by an array suffix.
-        return perr(p, "the `generator` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        # `generator[T]` (unreleased, language-gaps C3): a lazy generator handle.
+        p = pbump(p)
+        p = pbump(p)
+        p = parse_ty(p)
+        if p.err == 1:
+            return p
+        inner = p.res_node
+        p = peat(p, TK_RBRACKET(), "']'")
+        p = new_node(p, N_TYGENERATOR(), "", 0)
+        base = p.res_node
+        p = set_child(p, base, inner)
+        # self-contained: handle `generator[T] | None` here and return so the
+        # stale-entry-token `elif` chain below does not re-run
+        while pk(p) == TK_PIPE() and p.err == 0:
+            if pk2(p) != TK_NONE():
+                return perr(p, "only '| None' is supported in a type (a multi-type union is not)")
+            p = pbump(p)
+            p = pbump(p)
+            p = new_node(p, N_TYOPT(), "", 0)
+            n = p.res_node
+            p = set_child(p, n, base)
+            base = n
+        p.res_node = base
+        return p
     if k == TK_IDENT() and tk_sval(p.st, p.idx) == "set" and pk2(p) == TK_LBRACKET():
-        # `set[T]` (unreleased, language-gaps E7): refused by name so stage 2
-        # never reads it as a struct named `set` with an array suffix
-        return perr(p, "the `set` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
-    if k == TK_IDENT() and tk_sval(p.st, p.idx) == "closure" and pk2(p) == TK_LPAREN():
-        return perr(p, CLOSURE_TYPE_UNSUPPORTED())
-    if k == TK_IDENT() and tk_sval(p.st, p.idx) == "dict" and pk2(p) == TK_LBRACKET():
+        # `set[T]` (unreleased, language-gaps E7): a heap-handle set of
+        # comparable elements, mirroring the dict spelling.
+        p = pbump(p)
+        p = pbump(p)
+        p = parse_ty(p)
+        if p.err == 1:
+            return p
+        inner = p.res_node
+        p = peat(p, TK_RBRACKET(), "']'")
+        p = new_node(p, N_TYSET(), "", 0)
+        base = p.res_node
+        p = set_child(p, base, inner)
+    elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "closure" and pk2(p) == TK_LPAREN():
+        p = pbump(p)
+        p = pbump(p)
+        p = new_node(p, N_TYCLOSURE(), "", 0)
+        base = p.res_node
+        nparams = 0
+        if pk(p) != TK_RPAREN():
+            loop_fn = 1
+            while loop_fn == 1:
+                p = parse_ty(p)
+                if p.err == 1:
+                    return p
+                p = append_child(p, base, p.res_node)
+                nparams = nparams + 1
+                if pk(p) == TK_COMMA():
+                    p = pbump(p)
+                    if pk(p) == TK_RPAREN():
+                        loop_fn = 0
+                elif pk(p) == TK_RPAREN():
+                    loop_fn = 0
+                else:
+                    return perr(p, "expected ',' or ')' in closure type")
+        p = peat(p, TK_RPAREN(), "')'")
+        p = peat(p, TK_ARROW(), "'->' in closure type")
+        p = parse_ty(p)
+        if p.err == 1:
+            return p
+        ret = p.res_node
+        p = append_child(p, base, ret)
+        vec_set(p.n_ival, base, nparams)
+        # closure types are self-contained: handle `| None` here and return so
+        # the stale-entry-token `elif` chain below does not re-run
+        while pk(p) == TK_PIPE() and p.err == 0:
+            if pk2(p) != TK_NONE():
+                return perr(p, "only '| None' is supported in a type (a multi-type union is not)")
+            p = pbump(p)
+            p = pbump(p)
+            p = new_node(p, N_TYOPT(), "", 0)
+            n = p.res_node
+            p = set_child(p, n, base)
+            base = n
+        p.res_node = base
+        return p
+    elif k == TK_IDENT() and tk_sval(p.st, p.idx) == "dict" and pk2(p) == TK_LBRACKET():
         p = pbump(p)
         p = pbump(p)
         p = parse_ty(p)
@@ -945,6 +1455,30 @@ def parse_ty(p: PState) -> PState:
         ret = p.res_node
         p = append_child(p, base, ret)
         vec_set(p.n_ival, base, nparams)
+    elif k == TK_LPAREN():
+        p = pbump(p)
+        p = new_node(p, N_TY_TUPL(), "", 0)
+        base = p.res_node
+        ntup = 0
+        if pk(p) != TK_RPAREN():
+            loop_ty = 1
+            while loop_ty == 1:
+                p = parse_ty(p)
+                if p.err == 1:
+                    return p
+                p = append_child(p, base, p.res_node)
+                ntup = ntup + 1
+                if pk(p) == TK_COMMA():
+                    p = pbump(p)
+                    if pk(p) == TK_RPAREN():
+                        loop_ty = 0
+                elif pk(p) == TK_RPAREN():
+                    loop_ty = 0
+                else:
+                    return perr(p, "expected ',' or ')' in tuple type")
+        p = peat(p, TK_RPAREN(), "')'")
+        if ntup < 2:
+            return perr(p, "a tuple type needs at least two element types")
     elif k == TK_NONE():
         p = pbump(p)
         p = new_node(p, N_TYNONE(), "", 0)
@@ -971,15 +1505,28 @@ def parse_ty(p: PState) -> PState:
         base = p.res_node
     elif k == TK_IDENT():
         name = tk_sval(p.st, p.idx)
-        # `Any` (unreleased, language-gaps B1) is Rust-compiler-only: the
-        # stage-2 type checker has no runtime-tagged box. Refuse BY NAME.
-        if name == "Any":
-            return perr(p, "the `Any` type is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
-        if name == "TypeInfo" or name == "ReflectValue":
-            return perr(p, REFLECT_UNSUPPORTED())
-        p = pbump(p)
-        p = new_node(p, N_TYSTRUCT(), name, 0)
-        base = p.res_node
+        # `Any` (B1): the runtime-tagged scalar box. `Any` alone (not followed
+        # by a dot) is the type; `Any.x` stays a dotted struct path.
+        # `TypeInfo` / `ReflectValue` (A4) are ordinary named types parsed as
+        # N_TYSTRUCT and resolved by the checker.
+        if name == "Any" and pk2(p) != TK_DOT():
+            p = pbump(p)
+            p = new_node(p, N_TYANY(), "", 0)
+            base = p.res_node
+        else:
+            p = pbump(p)
+            # namespace-qualified type `mod.Name`: keep the dotted chain; the
+            # loader rewrites it to the flat member name (mirrors src/resolve.rs).
+            chain = name
+            while pk(p) == TK_DOT():
+                p = pbump(p)
+                if pk(p) != TK_IDENT():
+                    return perr(p, "expected identifier after '.' in type")
+                seg = tk_sval(p.st, p.idx)
+                chain = chain + "." + seg
+                p = pbump(p)
+            p = new_node(p, N_TYSTRUCT(), chain, 0)
+            base = p.res_node
     elif k == TK_LBRACKET():
         p = pbump(p)
         p = parse_ty(p)
@@ -1006,13 +1553,11 @@ def parse_ty(p: PState) -> PState:
                 i = i + 1
             if found == 0:
                 return perr(p, "unknown array length '" + nname + "'")
-            # more than one array length parameter (unreleased, language-gaps
-            # B5) is Rust-compiler-only: stage 2 carries ONE length per
-            # function, so a second distinct name would be silently collapsed
-            # into the first. Refuse it BY NAME.
-            if p.cur_len_param != "" and p.cur_len_param != nname:
-                return perr(p, "more than one array length parameter is not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
-            p.cur_len_param = nname
+            # several array length parameters (unreleased, B5): each [T; N]
+            # records its own length name in the array type node; the checker
+            # keeps one substitution slot per length parameter.
+            if p.cur_len_param == "":
+                p.cur_len_param = nname
             ln = -1
             lname = nname
             p = pbump(p)
@@ -1087,6 +1632,8 @@ def parse_stmt(p: PState) -> PState:
     stmt_col = ppos_col(p)
     if k == TK_IF():
         return parse_if(p)
+    if k == TK_MATCH():
+        return parse_match(p)
     if k == TK_WHILE():
         p = pbump(p)
         p = parse_expr(p)
@@ -1139,6 +1686,41 @@ def parse_stmt(p: PState) -> PState:
         p = set_child(p, n, expr)
         p.res_node = n
         return p
+    if k == TK_WITH():
+        p = pbump(p)
+        # `with <resource> as <name>: <body>` (unreleased, C6): the resource
+        # expression is captured in a hidden slot; the name is bound to it for
+        # the body. The checker requires a `close` method on the resource's
+        # struct type; the emitter runs it on every exit path.
+        # `with <resource> as <name>: <body>`. The `as` here is the binding
+        # keyword, NOT the `expr as T` cast, so disable the postfix `as` cast
+        # while parsing the resource expression (otherwise the cast parser
+        # would swallow the binding name as a type).
+        p.no_as_cast = 1
+        p = parse_expr(p)
+        if p.err == 1:
+            p.no_as_cast = 0
+            return p
+        p.no_as_cast = 0
+        res = p.res_node
+        if pk(p) != TK_IDENT() or tk_sval(p.st, p.idx) != "as":
+            return perr(p, "expected 'as <name>' after the `with` resource")
+        p = pbump(p)
+        if pk(p) != TK_IDENT():
+            return perr(p, "expected a name after 'as'")
+        wname = tk_sval(p.st, p.idx)
+        p = pbump(p)
+        p = parse_block(p)
+        if p.err == 1:
+            return p
+        wbody = p.res_node
+        p = new_node(p, N_WITH(), wname, 0)
+        n = p.res_node
+        p = set_node_pos(p, n, stmt_line, stmt_col)
+        p = set_child(p, n, res)
+        p = append_child(p, n, wbody)
+        p.res_node = n
+        return p
     if k == TK_TRY():
         p = pbump(p)
         p = parse_block(p)
@@ -1168,24 +1750,60 @@ def parse_stmt(p: PState) -> PState:
         p = append_child(p, n, handler)
         p.res_node = n
         return p
+    if k == TK_YIELD():
+        # `yield <expr>` (unreleased, C3): the checker decides whether the
+        # enclosing function is a generator and reports the named `type` error
+        # otherwise.
+        p = pbump(p)
+        p = parse_expr(p)
+        if p.err == 1:
+            return p
+        val = p.res_node
+        p = new_node(p, N_YIELD(), "", 0)
+        n = p.res_node
+        p = set_node_pos(p, n, stmt_line, stmt_col)
+        p = set_child(p, n, val)
+        p.res_node = n
+        return p
     if k == TK_IDENT():
-        if tk_sval(p.st, p.idx) == "yield":
-            # `yield <expr>` (unreleased, language-gaps C3): the Rust lexer
-            # makes `yield` a keyword; stage 2 refuses it BY NAME so a
-            # generator program (or a statement starting with a variable called
-            # `yield`) is never silently read as something else.
-            return perr(p, "`yield` statements (generators) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
-        if tk_sval(p.st, p.idx) == "with":
-            # `with <expr> as <name>:` (unreleased, language-gaps C6): the
-            # Rust lexer makes `with` a keyword. Refuse BY NAME so stage 2
-            # never reads `with e as h:` as an expression statement about a
-            # variable called `with`.
-            return perr(p, "`with` statements are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
-        if tk_sval(p.st, p.idx) == "match":
-            # `match` (unreleased, language-gaps B1): the Rust lexer makes it a
-            # keyword; stage 2 refuses BY NAME so `match x:` is never read as
-            # `match` times `x`.
-            return perr(p, "`match` statements are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
+        if pk2(p) == TK_COMMA():
+            # multiple assignment: `a, b = f()` (unreleased). Targets are
+            # plain names by construction, mirroring the Rust parser's
+            # MultiLet branch.
+            names = vec_new()
+            loop_names = 1
+            while loop_names == 1:
+                if pk(p) != TK_IDENT():
+                    return perr(p, "expected a name after ',' in a multiple assignment")
+                nm = tk_sval(p.st, p.idx)
+                names = vec_push(names, as_ptr(nm))
+                p = pbump(p)
+                if pk(p) == TK_COMMA():
+                    p = pbump(p)
+                    if pk(p) == TK_ASSIGN():
+                        loop_names = 0
+                elif pk(p) == TK_ASSIGN():
+                    loop_names = 0
+                else:
+                    return perr(p, "expected ',' or '=' after a multiple-assignment target")
+            p = peat(p, TK_ASSIGN(), "'='")
+            p = parse_expr(p)
+            if p.err == 1:
+                return p
+            expr = p.res_node
+            if names.len < 2:
+                return perr(p, "multiple assignment needs at least two names")
+            p = new_node(p, N_MULTILET(), "", names.len)
+            n = p.res_node
+            p = set_node_pos(p, n, stmt_line, stmt_col)
+            ni = 0
+            while ni < names.len:
+                p = new_node(p, N_VAR(), as_string(vec_get(names, ni)), 0)
+                p = append_child(p, n, p.res_node)
+                ni = ni + 1
+            p = append_child(p, n, expr)
+            p.res_node = n
+            return p
         if pk2(p) == TK_COLON():
             # annotated binding: x: t = e
             name = tk_sval(p.st, p.idx)
@@ -1289,9 +1907,102 @@ def is_lvalue(p: PState, e: int) -> int:
 
 def parse_simple_stmt(p: PState) -> PState:
     k = pk(p)
-    if k == TK_IF() or k == TK_WHILE() or k == TK_FOR() or k == TK_DEF() or k == TK_STRUCT():
+    if k == TK_IF() or k == TK_WHILE() or k == TK_FOR() or k == TK_MATCH() or k == TK_DEF() or k == TK_STRUCT() or k == TK_ENUM():
         return perr(p, "compound statements cannot appear on the same line after ':'")
     return parse_stmt(p)
+
+# `match <expr>:` with `case Variant(b, ...):` arms (B1). The scrutinee must
+# have an enum type; the checker resolves the variant name and binds the
+# payload fields positionally. The arm variant may be bare (`Circle`) or
+# qualified (`Shape.Circle`); the dotted spelling is kept whole in sval.
+def parse_match(p: PState) -> PState:
+    stmt_line = ppos_line(p)
+    stmt_col = ppos_col(p)
+    p = pbump(p)
+    p = parse_expr(p)
+    if p.err == 1:
+        return p
+    scrut = p.res_node
+    p = new_node(p, N_MATCH(), "", 0)
+    n = p.res_node
+    vec_set(p.n_line, n, stmt_line)
+    vec_set(p.n_col, n, stmt_col)
+    p = set_child(p, n, scrut)
+    p = peat(p, TK_COLON(), "':'")
+    p = peat(p, TK_NEWLINE(), "newline after match header")
+    p = peat(p, TK_INDENT(), "an indented match body")
+    narms = 0
+    while pk(p) != TK_DEDENT():
+        if p.err == 1:
+            break
+        if pk(p) == TK_EOF():
+            p = perr(p, "unexpected end of file inside match")
+            break
+        arm_line = ppos_line(p)
+        arm_col = ppos_col(p)
+        p = peat(p, TK_CASE(), "'case'")
+        vname = ""
+        if pk(p) == TK_IDENT():
+            vname = tk_sval(p.st, p.idx)
+            p = pbump(p)
+        else:
+            p = perr(p, "expected variant name")
+            p.res_node = n
+            return p
+        while pk(p) == TK_DOT():
+            p = pbump(p)
+            if pk(p) != TK_IDENT():
+                p = perr(p, "expected variant name after '.'")
+                p.res_node = n
+                return p
+            vname = vname + "." + tk_sval(p.st, p.idx)
+            p = pbump(p)
+        p = new_node(p, N_MATCH_ARM(), vname, 0)
+        arm = p.res_node
+        vec_set(p.n_line, arm, arm_line)
+        vec_set(p.n_col, arm, arm_col)
+        if pk(p) == TK_LPAREN():
+            p = pbump(p)
+            if pk(p) != TK_RPAREN():
+                loop_bind = 1
+                while loop_bind == 1:
+                    bname = ""
+                    if pk(p) == TK_IDENT():
+                        bname = tk_sval(p.st, p.idx)
+                        p = pbump(p)
+                    else:
+                        p = perr(p, "expected binding name")
+                        p.res_node = n
+                        return p
+                    p = new_node(p, N_VAR(), bname, 0)
+                    bp = p.res_node
+                    p = append_child(p, arm, bp)
+                    if pk(p) == TK_COMMA():
+                        p = pbump(p)
+                        if pk(p) == TK_RPAREN():
+                            loop_bind = 0
+                    elif pk(p) == TK_RPAREN():
+                        loop_bind = 0
+                    else:
+                        p = perr(p, "expected ',' or ')' in bindings")
+                        p.res_node = n
+                        return p
+            p = peat(p, TK_RPAREN(), "')'")
+        p = parse_block(p)
+        if p.err == 1:
+            p.res_node = n
+            return p
+        p = append_child(p, arm, p.res_node)
+        p = append_child(p, n, arm)
+        narms = narms + 1
+        if pk(p) == TK_NEWLINE():
+            p = pbump(p)
+    p = pbump(p)  # DEDENT
+    if narms == 0:
+        p = perr(p, "a match needs at least one `case` arm")
+        return p
+    p.res_node = n
+    return p
 
 def parse_if(p: PState) -> PState:
     p = pbump(p)
@@ -1408,7 +2119,32 @@ def parse_for(p: PState) -> PState:
 # ---- expressions (precedence climbing) ----
 
 def parse_expr(p: PState) -> PState:
-    return parse_or(p)
+    p = parse_or(p)
+    if p.err == 1:
+        return p
+    then_node = p.res_node
+    if pk(p) != TK_IF():
+        p.res_node = then_node
+        return p
+    p = pbump(p)
+    p = parse_or(p)
+    if p.err == 1:
+        return p
+    cond_node = p.res_node
+    if pk(p) != TK_ELSE():
+        return perr(p, "expected 'else' after the condition of a conditional expression")
+    p = pbump(p)
+    p = parse_expr(p)
+    if p.err == 1:
+        return p
+    else_node = p.res_node
+    p = new_node(p, N_IFEXP(), "", 0)
+    n = p.res_node
+    p = append_child(p, n, then_node)
+    p = append_child(p, n, cond_node)
+    p = append_child(p, n, else_node)
+    p.res_node = n
+    return p
 
 def parse_or(p: PState) -> PState:
     p = parse_and(p)
@@ -1672,9 +2408,19 @@ def parse_mul(p: PState) -> PState:
     return p
 
 def parse_unary(p: PState) -> PState:
-    # `ref x` in expression position: refused by name (see is_ref_type)
+    # `ref x` — take the address of a live lvalue (A1). The operand binds
+    # at the postfix level, so `ref a.b[i]` is that element's address.
     if is_ref_operator(p) == 1:
-        return perr(p, REF_UNSUPPORTED())
+        p = pbump(p)
+        p = parse_postfix(p)
+        if p.err == 1:
+            return p
+        target = p.res_node
+        p = new_node(p, N_REF(), "", 0)
+        n = p.res_node
+        p = set_child(p, n, target)
+        p.res_node = n
+        return p
     k = pk(p)
     if k == TK_MINUS():
         p = pbump(p)
@@ -1704,6 +2450,19 @@ def parse_unary(p: PState) -> PState:
         return p
     return parse_postfix(p)
 
+# `a.b.c` dotted chain for a Var/FieldAccess expression; "" otherwise.
+def dotted_chain(p: PState, e: int) -> string:
+    t = node_tag(p, e)
+    if t == N_VAR():
+        return node_sval(p, e)
+    if t == N_FIELDACCESS():
+        rec = node_child(p, e)
+        base = dotted_chain(p, rec)
+        if base == "":
+            return ""
+        return base + "." + node_sval(p, e)
+    return ""
+
 def parse_postfix(p: PState) -> PState:
     p = parse_primary(p)
     if p.err == 1:
@@ -1715,15 +2474,54 @@ def parse_postfix(p: PState) -> PState:
             name = ""
             if node_tag(p, e) == N_VAR():
                 name = node_sval(p, e)
+            elif node_tag(p, e) == N_FIELDACCESS():
+                obj = node_child(p, e)
+                is_method = 1
+                if node_tag(p, obj) == N_VAR():
+                    base = node_sval(p, obj)
+                    if parser_enum_known(p, base) == 1:
+                        # `Shape.Circle(1.5)`: an enum variant construction,
+                        # kept as a dotted call name for the checker.
+                        name = base + "." + node_sval(p, e)
+                        is_method = 0
+                if is_method == 1:
+                    # `receiver.method(...)` — method call. The receiver is the
+                    # first implicit argument; explicit args follow.
+                    mname = node_sval(p, e)
+                    source_line = vec_get(p.n_line, e)
+                    p = pbump(p)
+                    p = parse_call_args(p)
+                    if p.err == 1:
+                        return p
+                    margs = p.res_vec
+                    p = peat(p, TK_RPAREN(), "')'")
+                    lit = p.lit_id
+                    p.lit_id = p.lit_id + 1
+                    p = new_node(p, N_METHODCALL(), mname, lit)
+                    call = p.res_node
+                    vec_set(p.n_line, call, source_line)
+                    p = set_child(p, call, obj)
+                    ai = 0
+                    while ai < margs.len:
+                        p = append_child(p, call, vec_get(margs, ai))
+                        ai = ai + 1
+                    e = call
+                    continue
             else:
-                # `p.m(...)` (unreleased, language-gaps C4): a method call on
-                # a struct value is Rust-compiler-only. Refuse BY NAME so
-                # stage 2 cannot read `p.m()` as a field access plus junk.
-                if node_tag(p, e) == N_FIELDACCESS():
-                    return perr(p, "method calls (`x.name(...)`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
                 return perr(p, "only named functions can be called")
-            if is_reflection_builtin(name) == 1:
-                return perr(p, REFLECT_UNSUPPORTED())
+            if name == "sizeof":
+                # `sizeof(T)` takes a TYPE, not an expression (A2).
+                p = pbump(p)
+                p = parse_ty(p)
+                if p.err == 1:
+                    return p
+                tyn = p.res_node
+                p = peat(p, TK_RPAREN(), "')'")
+                p = new_node(p, N_SIZEOF(), "", 0)
+                n = p.res_node
+                p = set_child(p, n, tyn)
+                e = n
+                continue
             source_line = vec_get(p.n_line, e)
             p = pbump(p)
             p = parse_call_args(p)
@@ -1744,10 +2542,53 @@ def parse_postfix(p: PState) -> PState:
             continue
         if k == TK_LBRACKET():
             p = pbump(p)
+            if pk(p) == TK_COLON():
+                # s[:b] — open lower bound
+                p = pbump(p)
+                to = -1
+                if pk(p) != TK_RBRACKET():
+                    p = parse_expr(p)
+                    if p.err == 1:
+                        return p
+                    to = p.res_node
+                p = peat(p, TK_RBRACKET(), "']'")
+                p = new_node(p, N_SLICE(), "", 0)
+                n = p.res_node
+                p = set_child(p, n, e)
+                p = new_node(p, N_NONE(), "", 0)
+                p = append_child(p, n, p.res_node)
+                if to == -1:
+                    p = new_node(p, N_NONE(), "", 0)
+                    p = append_child(p, n, p.res_node)
+                else:
+                    p = append_child(p, n, to)
+                e = n
+                continue
             p = parse_expr(p)
             if p.err == 1:
                 return p
-            idx = p.res_node
+            first = p.res_node
+            if pk(p) == TK_COLON():
+                p = pbump(p)
+                to = -1
+                if pk(p) != TK_RBRACKET():
+                    p = parse_expr(p)
+                    if p.err == 1:
+                        return p
+                    to = p.res_node
+                p = peat(p, TK_RBRACKET(), "']'")
+                p = new_node(p, N_SLICE(), "", 0)
+                n = p.res_node
+                p = set_child(p, n, e)
+                p = append_child(p, n, first)
+                if to == -1:
+                    p = new_node(p, N_NONE(), "", 0)
+                    p = append_child(p, n, p.res_node)
+                else:
+                    p = append_child(p, n, to)
+                e = n
+                continue
+            idx = first
             p = peat(p, TK_RBRACKET(), "']'")
             p = new_node(p, N_INDEX(), "", 0)
             n = p.res_node
@@ -1768,7 +2609,7 @@ def parse_postfix(p: PState) -> PState:
             p = set_child(p, n, e)
             e = n
             continue
-        if k == TK_IDENT() and tk_sval(p.st, p.idx) == "as":
+        if p.no_as_cast == 0 and k == TK_IDENT() and tk_sval(p.st, p.idx) == "as":
             # `expr as T` — explicit conversion, identifier-led like `is`
             p = pbump(p)
             p = parse_ty(p)
@@ -1819,8 +2660,150 @@ def parse_call_args(p: PState) -> PState:
     p.res_vec = args
     return p
 
+# Parse one `lambda` expression (unreleased, language-gaps C2).
+# Shapes accepted:
+#   lambda (x: int, y: int) -> int: body
+#   lambda x, y: body
+# The AST node carries: param nodes (N_PARAM, name in sval, optional type
+# child), an optional return type (N_TYNONE sentinel when absent), then the
+# body expression. ival = number of parameters.
+def parse_lambda(p: PState) -> PState:
+    p = pbump(p)  # TK_LAMBDA
+    decl_line = ppos_line(p)
+    decl_col = ppos_col(p)
+    p = new_node(p, N_LAMBDA(), "", 0)
+    n = p.res_node
+    vec_set(p.n_line, n, decl_line)
+    vec_set(p.n_col, n, decl_col)
+    params = vec_new()
+    if pk(p) == TK_LPAREN():
+        p = pbump(p)
+        if pk(p) != TK_RPAREN():
+            loop_lp = 1
+            while loop_lp == 1:
+                pname = ""
+                if pk(p) == TK_IDENT():
+                    pname = tk_sval(p.st, p.idx)
+                    p = pbump(p)
+                else:
+                    return perr(p, "expected a lambda parameter name")
+                ptype = -1
+                if pk(p) == TK_COLON():
+                    p = pbump(p)
+                    p = parse_ty(p)
+                    if p.err == 1:
+                        return p
+                    ptype = p.res_node
+                p = new_node(p, N_PARAM(), pname, 0)
+                pn = p.res_node
+                if ptype != -1:
+                    p = set_child(p, pn, ptype)
+                params = vec_push(params, pn)
+                if pk(p) == TK_COMMA():
+                    p = pbump(p)
+                    if pk(p) == TK_RPAREN():
+                        loop_lp = 0
+                elif pk(p) == TK_RPAREN():
+                    loop_lp = 0
+                else:
+                    return perr(p, "expected ',' or ')' in lambda parameters")
+        p = peat(p, TK_RPAREN(), "')'")
+    elif pk(p) != TK_COLON():
+        loop_lp = 1
+        while loop_lp == 1:
+            pname = ""
+            if pk(p) == TK_IDENT():
+                pname = tk_sval(p.st, p.idx)
+                p = pbump(p)
+            else:
+                return perr(p, "expected a lambda parameter name")
+            p = new_node(p, N_PARAM(), pname, 0)
+            pn = p.res_node
+            params = vec_push(params, pn)
+            if pk(p) == TK_COMMA():
+                p = pbump(p)
+            else:
+                loop_lp = 0
+    # optional annotated return type, only after the parenthesised form
+    ret_node = -1
+    if pk(p) == TK_ARROW():
+        p = pbump(p)
+        p = parse_ty(p)
+        if p.err == 1:
+            return p
+        ret_node = p.res_node
+    p = peat(p, TK_COLON(), "':' in lambda")
+    i = 0
+    while i < params.len:
+        p = append_child(p, n, vec_get(params, i))
+        i = i + 1
+    if ret_node == -1:
+        p = new_node(p, N_TYNONE(), "", 0)
+        ret_node = p.res_node
+    p = append_child(p, n, ret_node)
+    p = parse_expr(p)
+    if p.err == 1:
+        return p
+    body = p.res_node
+    p = append_child(p, n, body)
+    vec_set(p.n_ival, n, params.len)
+    p.res_node = n
+    return p
+
+# Comprehension clause: after the `[expr` / `{key: value}` already parsed,
+# consume `for var in iter [if cond]`. Children of N_COMP:
+#   0 = iterable, 1 = value expr, 2 = key (N_NONE for a list), 3 = cond (N_NONE if absent).
+# sval = loop variable; ival = 1 dict comprehension, 0 list comprehension.
+def parse_comp_tail(p: PState, dict: int, key_node: int, val_node: int) -> PState:
+    p = peat(p, TK_FOR(), "'for'")
+    if p.err == 1:
+        return p
+    var = ""
+    if pk(p) != TK_IDENT():
+        return perr(p, "expected the comprehension variable after 'for'")
+    var = tk_sval(p.st, p.idx)
+    p = pbump(p)
+    p = peat(p, TK_IN(), "'in'")
+    if p.err == 1:
+        return p
+    if pk(p) == TK_IDENT() and tk_sval(p.st, p.idx) == "range" and pk2(p) == TK_LPAREN():
+        return perr(p, "a comprehension cannot iterate over range(...): its length is not part of any type, so the result would have no type; iterate an array, a dict or a string")
+    # iterable / filter use the conditional-free grammar: a bare `if` here
+    # starts the comprehension filter, not a `then if cond else else` expression
+    p = parse_or(p)
+    if p.err == 1:
+        return p
+    iter_node = p.res_node
+    cond_node = -1
+    if pk(p) == TK_IF():
+        p = pbump(p)
+        p = parse_or(p)
+        if p.err == 1:
+            return p
+        cond_node = p.res_node
+    if pk(p) == TK_FOR():
+        return perr(p, "a comprehension takes one 'for' clause (nest one comprehension inside another instead)")
+    p = new_node(p, N_COMP(), var, dict)
+    c = p.res_node
+    p = append_child(p, c, iter_node)
+    p = append_child(p, c, val_node)
+    if key_node == -1:
+        p = new_node(p, N_NONE(), "None", 0)
+        p = append_child(p, c, p.res_node)
+    else:
+        p = append_child(p, c, key_node)
+    if cond_node == -1:
+        p = new_node(p, N_NONE(), "None", 0)
+        p = append_child(p, c, p.res_node)
+    else:
+        p = append_child(p, c, cond_node)
+    p.res_node = c
+    return p
+
 def parse_primary(p: PState) -> PState:
     k = pk(p)
+    if k == TK_YIELD():
+        return perr(p, "'yield' is a statement, not an expression: write `yield <expr>` as its own statement (a generator yields values, it never produces one)")
     if k == TK_INT():
         v = tk_ival(p.st, p.idx)
         s = tk_sval(p.st, p.idx)
@@ -1845,50 +2828,87 @@ def parse_primary(p: PState) -> PState:
         return new_node(p, N_NONE(), "None", 0)
     if k == TK_LBRACE():
         # dict literal: {"k": v, ...}; `{}` is the empty one.
-        # A brace literal that has elements but NO top-level colon is a set
-        # literal on the Rust compiler (unreleased, E7); refuse it by name
-        # here so stage 2 never reads `{1, 2}` as a dict and emits a
-        # different program. Detection is a pure token scan: every dict
-        # literal (including the dict comprehension) has a depth-0 `:`.
+        # A brace literal with elements but NO top-level colon is a set literal
+        # (unreleased, E7): `{a, b}` and the one-element `{a}`. Detection is a
+        # pure token scan: every dict literal (including the comprehension) has
+        # a depth-0 `:`.
         if brace_has_top_colon(p) == 0 and pk2(p) != TK_RBRACE():
-            return perr(p, "set literals (`{a, b}`) are not supported by the self-hosted compiler; compile this program with the Rust compiler (aoxn)")
-        p = pbump(p)
-        p = new_node(p, N_DICTLIT(), "", 0)
-        d = p.res_node
-        if pk(p) != TK_RBRACE():
-            loop_ent = 1
-            while loop_ent == 1:
+            p = pbump(p)
+            p = new_node(p, N_SETLIT(), "", 0)
+            setn = p.res_node
+            loop_e = 1
+            while loop_e == 1:
                 p = parse_expr(p)
                 if p.err == 1:
                     return p
-                key = p.res_node
-                p = peat(p, TK_COLON(), "':' in dict literal")
-                p = parse_expr(p)
-                if p.err == 1:
-                    return p
-                value = p.res_node
-                p = new_node(p, N_DICTENTRY(), "", 0)
-                ent = p.res_node
-                p = set_child(p, ent, key)
-                p = append_child(p, ent, value)
-                p = append_child(p, d, ent)
+                p = append_child(p, setn, p.res_node)
                 if pk(p) == TK_COMMA():
                     p = pbump(p)
                     if pk(p) == TK_RBRACE():
-                        loop_ent = 0
+                        loop_e = 0
                 elif pk(p) == TK_RBRACE():
+                    loop_e = 0
+                else:
+                    return perr(p, "expected ',' or '}' in set literal")
+            p = peat(p, TK_RBRACE(), "'}'")
+            p.res_node = setn
+            return p
+        p = pbump(p)
+        if pk(p) == TK_RBRACE():
+            p = new_node(p, N_DICTLIT(), "", 0)
+            p = peat(p, TK_RBRACE(), "'}'")
+            return p
+        p = parse_expr(p)
+        if p.err == 1:
+            return p
+        key = p.res_node
+        p = peat(p, TK_COLON(), "':' in dict literal")
+        p = parse_expr(p)
+        if p.err == 1:
+            return p
+        value = p.res_node
+        if pk(p) == TK_FOR():
+            p = parse_comp_tail(p, 1, key, value)
+            if p.err == 1:
+                return p
+            p = peat(p, TK_RBRACE(), "'}'")
+            return p
+        p = new_node(p, N_DICTLIT(), "", 0)
+        d = p.res_node
+        loop_ent = 1
+        while loop_ent == 1:
+            p = new_node(p, N_DICTENTRY(), "", 0)
+            ent = p.res_node
+            p = set_child(p, ent, key)
+            p = append_child(p, ent, value)
+            p = append_child(p, d, ent)
+            if pk(p) == TK_COMMA():
+                p = pbump(p)
+                if pk(p) == TK_RBRACE():
                     loop_ent = 0
                 else:
-                    return perr(p, "expected ',' or '}' in dict literal")
+                    p = parse_expr(p)
+                    if p.err == 1:
+                        return p
+                    key = p.res_node
+                    p = peat(p, TK_COLON(), "':' in dict literal")
+                    p = parse_expr(p)
+                    if p.err == 1:
+                        return p
+                    value = p.res_node
+            elif pk(p) == TK_RBRACE():
+                loop_ent = 0
+            else:
+                return perr(p, "expected ',' or '}' in dict literal")
         p = peat(p, TK_RBRACE(), "'}'")
         p.res_node = d
         return p
+    if k == TK_LAMBDA():
+        return parse_lambda(p)
     if k == TK_IDENT():
         name = tk_sval(p.st, p.idx)
         if name == "inf" or name == "nan":
             return perr(p, NONFINITE_UNSUPPORTED())
-        if name == "lambda":
-            return perr(p, LAMBDA_UNSUPPORTED())
         source_line = ppos_line(p)
         p = pbump(p)
         p = new_node(p, N_VAR(), name, 0)
@@ -1899,30 +2919,64 @@ def parse_primary(p: PState) -> PState:
         p = parse_expr(p)
         if p.err == 1:
             return p
+        first = p.res_node
+        if pk(p) != TK_COMMA():
+            p = peat(p, TK_RPAREN(), "')'")
+            return p
+        # tuple literal: (a, b, ...)
+        p = pbump(p)
+        if pk(p) == TK_RPAREN():
+            return perr(p, "a tuple needs at least two elements")
+        p = new_node(p, N_TUPLIT(), "", 0)
+        t = p.res_node
+        p = append_child(p, t, first)
+        while pk(p) != TK_RPAREN():
+            p = parse_expr(p)
+            if p.err == 1:
+                return p
+            p = append_child(p, t, p.res_node)
+            if pk(p) == TK_COMMA():
+                p = pbump(p)
+            elif pk(p) == TK_RPAREN():
+                break
+            else:
+                return perr(p, "expected ',' or ')' in tuple")
         p = peat(p, TK_RPAREN(), "')'")
+        p.res_node = t
         return p
     if k == TK_LBRACKET():
         p = pbump(p)
+        if pk(p) == TK_RBRACKET():
+            return perr(p, "empty array literals are not allowed")
+        p = parse_expr(p)
+        if p.err == 1:
+            return p
+        first = p.res_node
+        if pk(p) == TK_FOR():
+            p = parse_comp_tail(p, 0, -1, first)
+            if p.err == 1:
+                return p
+            p = peat(p, TK_RBRACKET(), "']'")
+            return p
         p = new_node(p, N_ARRAYLIT(), "", 0)
         n = p.res_node
-        if pk(p) != TK_RBRACKET():
-            loop_e = 1
-            while loop_e == 1:
-                p = parse_expr(p)
-                if p.err == 1:
-                    return p
-                p = append_child(p, n, p.res_node)
-                if pk(p) == TK_COMMA():
-                    p = pbump(p)
-                    if pk(p) == TK_RBRACKET():
-                        loop_e = 0
-                elif pk(p) == TK_RBRACKET():
+        p = append_child(p, n, first)
+        loop_e = 1
+        while loop_e == 1:
+            if pk(p) == TK_COMMA():
+                p = pbump(p)
+                if pk(p) == TK_RBRACKET():
                     loop_e = 0
                 else:
-                    return perr(p, "expected ',' or ']' in array literal")
+                    p = parse_expr(p)
+                    if p.err == 1:
+                        return p
+                    p = append_child(p, n, p.res_node)
+            elif pk(p) == TK_RBRACKET():
+                loop_e = 0
+            else:
+                return perr(p, "expected ',' or ']' in array literal")
         p = peat(p, TK_RBRACKET(), "']'")
-        if node_child(p, n) == -1:
-            return perr(p, "empty array literals are not allowed")
         p.res_node = n
         return p
     if k == TK_FSTR():
