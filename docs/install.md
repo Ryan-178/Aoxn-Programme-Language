@@ -221,7 +221,7 @@ alongside stdlib/net, stdlib/net/http or either SDK. Run `aoxn run app.ax` witho
 -lcurl propagates automatically. Missing provider imports can cause unresolved
 aoxn_http_* link symbols. The bridge requires libcurl development/link files and
 CA certificates; core programs need neither provider nor libcurl. The selfhost
-CLI cannot load .rs imports. Windows WinHTTP remains unchanged; macOS uses
+CLI builds `.rs` bridges with the edges noted in `docs/selfhost.md`. Windows WinHTTP remains unchanged; macOS uses
 stdlib/net/http_macos. See [stdlib](stdlib.md), [OpenAI](openai-sdk.md) and
 [Anthropic](anthropic-sdk.md).
 

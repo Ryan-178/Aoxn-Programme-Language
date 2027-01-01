@@ -1,9 +1,9 @@
 # Generators (`yield` / `generator[T]`), language-gaps C3 — design notes
 
-Status: **unreleased, Rust compiler only** (stage 2 refuses the syntax by name;
-see "Selfhost boundary"). This note is the working design record for the C3
+Status: **unreleased**, mirrored in the selfhost compiler (see "Selfhost
+boundary"). This note is the working design record for the C3
 implementation; `docs/spec.md`, `docs/language-gaps.md`, `CHANGELOG.md`,
-`AGENTS.md` and the READMEs are consolidated by the lead.
+`AGENTS.md` and the READMEs are consolidated separately.
 
 ## What this closes
 
@@ -308,10 +308,18 @@ No new runtime library and no C headers — only `__builtin_malloc` /
 
 ## Selfhost boundary
 
-> **Update (2026-12-31):** `generator[T]`, `yield`, `next` and generator `for` are now implemented in the selfhost compiler (`selfhost/parser.ax`, `typecheck.ax`, `codegen.ax`) and tested end-to-end against the Rust reference in `tests/generators.rs::selfhost_compiler_accepts_and_matches_generator_reference`. The refusal text below is historical.
+**Current state:** `generator[T]`, `yield`, `next` and generator `for` are
+implemented in the selfhost compiler (`selfhost/parser.ax`, `typecheck.ax`,
+`codegen.ax`) and tested end-to-end against the Rust reference in
+`tests/generators.rs::selfhost_compiler_accepts_and_matches_generator_reference`.
+The remaining edges are listed in `docs/selfhost.md`: `generator[ref T]` is
+type-rejected; tuple/enum/2-D-container generators inherit existing element-type
+edges; a few generator diagnostics differ in wording or column offset; hidden
+temporaries in complex suspended expressions may not be frame-persisted.
 
-`selfhost/parser.ax` refuses the new syntax **by name** (Rust-compiler-only,
-like `enum`/`match`/`Any`/`set`/`ref`/`with`):
+**Historical record (pre-mirror):** the original `selfhost/parser.ax` refused
+the new syntax **by name** (Rust-compiler-only, like `enum`/`match`/`Any`/
+`set`/`ref`/`with`):
 
 * `parse_ty`: `generator` followed by `[` →
   ``the `generator` type is not supported by the self-hosted compiler;
@@ -320,11 +328,9 @@ like `enum`/`match`/`Any`/`set`/`ref`/`with`):
   `` `yield` statements (generators) are not supported by the self-hosted
   compiler; compile this program with the Rust compiler (aoxn)``.
 
-The word as a NAME is untouched: `generator = 3`, `struct generator:`,
+The word as a NAME remained untouched: `generator = 3`, `struct generator:`,
 `g: generator = generator(v=...)`, `def next(x: int)` all parse in both
-compilers and emit byte-identical C (pinned in `tests/generators.rs`; the
-selfhost stage-2 CLI is built in-test from `selfhost/cli.ax`, exactly like
-`tests/selfhost_cli.rs`, and the refusals are pinned on that stage-2 binary).
+compilers and emit byte-identical C.
 
 ## Tests (`tests/generators.rs`)
 
@@ -340,7 +346,7 @@ selfhost stage-2 CLI is built in-test from `selfhost/cli.ax`, exactly like
 | `a_raising_generator_propagates_through_for` | catchable raise through `for` and `next`; uncaught = report + exit 1; raise before first yield happens on first step; generator done after raising |
 | `generator_error_cases_are_named_diagnostics` | the diagnostics table above (stage + message substrings) |
 | `non_generator_programs_keep_their_c_and_ordinary_names` | no generator runtime / error slot in non-generator C; `generator`/`next` as ordinary names |
-| `selfhost_parser_refuses_generator_syntax_by_name` | stage-2 by-name refusals; Rust accepts the generator source; byte-identical C for a non-generator program (with a user `next`) and for `generator`-as-a-name between Rust and selfhost |
+| `selfhost_compiler_accepts_and_matches_generator_reference` | stage-2 selfhost CLI builds from `selfhost/cli.ax` (like `tests/selfhost_cli.rs`); generator reference matches the Rust reference on both stages; non-generator programs and `generator`/`next`-as-a-name keep byte-identical C between the two compilers |
 
 All eleven pass, together with the closure (C2) tests merged from
 `gaps-next` (`tests/closures.rs`), `tests/selfhost_cli.rs`, the lib unit tests
@@ -363,7 +369,7 @@ and `tests/c_emitter_parity.rs` (see the task report for exact run counts).
 * `src/lib.rs` — pass `gen_sites` to codegen.
 * `src/resolve.rs`, `src/symbols.rs`, `src/ts/parser.rs` — traversal coverage
   for the new AST/type nodes (module flattening, outline, TS front end).
-* `selfhost/parser.ax` — by-name refusals for `generator[` and `yield`.
+* `selfhost/parser.ax` — syntax mirror for `generator[` and `yield` (the original by-name refusal was removed once the mirror landed).
 * `tests/generators.rs` — new test file (above).
 * `docs/generators-notes.md` — this note.
 

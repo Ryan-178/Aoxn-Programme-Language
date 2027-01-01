@@ -10,8 +10,8 @@ defaults as the reference client: `https://api.anthropic.com` base URL,
 failure.
 
 The SDK logic is plain Aoxn over raw memory. The Linux/macOS HTTP provider
-adds a Rust bridge that the selfhost CLI cannot load; use the Rust compiler
-for those native transports.
+adds a Rust bridge; the selfhost CLI builds `.rs` Rust bridges with the edges
+noted in `docs/selfhost.md`.
 
 ## Linux native transport (snapshot 5; native CI green 2026-11-16)
 
@@ -48,8 +48,8 @@ http.ax dispatches requests/streams through net_curl_* helpers. rustc propagates
 alone does not import the provider: omitting it can cause unresolved aoxn_http_*
 link symbols, not a guaranteed runtime transport error. macOS uses
 `import * from "stdlib/net/http_macos"` instead. Windows retains WinHTTP and
--l winhttp unchanged, without either Rust provider. No .rs support is added to
-the selfhost CLI. See [installation](install.md) for the Linux source installer.
+-l winhttp unchanged, without either Rust provider. The selfhost CLI builds
+`.rs` bridges with the edges noted in `docs/selfhost.md`. See [installation](install.md) for the Linux source installer.
 
 中文：版本仍为 0.55.0，本批 Linux 改动未发布且原生验证待完成；Windows/交叉检查
 与历史 macOS 2026-11-15 成功不验证本批。应用须在 SDK 导入外显式添加

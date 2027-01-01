@@ -30,7 +30,7 @@ without -l winhttp. http.ax dispatches to net_curl_* helpers and the shared
 http_macos_native.rs now compiles its libcurl implementation on Linux and macOS.
 rustc propagates -lcurl. Omitting the provider can cause unresolved aoxn_http_*
 link symbols, not a guaranteed runtime error. Windows WinHTTP is unchanged;
-macOS keeps stdlib/net/http_macos. The selfhost CLI cannot load these .rs providers.
+macOS keeps stdlib/net/http_macos. The selfhost CLI builds `.rs` Rust bridges with the edges noted in `docs/selfhost.md`.
 Linux socket sends use MSG_NOSIGNAL; descriptor zero is accepted for close.
 Doctor requires portable module sources plus the native backend/provider files;
 file completeness and its smoke test do not validate all HTTP/TLS/GUI behavior.

@@ -60,15 +60,13 @@ ordinary Aoxn extern to format floating-point arguments.
 build flag**, not as emitted C: `runtime/aoxn_gc.h` is embedded in the Rust
 compiler, materialised to a content-addressed temp file, and passed as
 `-include <header>` in `src/codegen_c.rs::generate_to_object`. The C text
-printed by `aoxn c` and compared by emitter parity is unchanged, and the
-selfhost CLI/driver (which compiles without that flag) emits and builds the
-same C without GC.
+printed by `aoxn c` and compared by emitter parity is unchanged; the selfhost
+CLI/driver mirrors the same injection in `selfhost/codegen.ax`.
 
-- A manual `clang` build of `aoxn c` output, a selfhost-built binary, and an
-  `AOXN_NO_GC=1` Rust build are all **GC-free** (old malloc/free behaviour).
-  The Rust CLI's `aoxn run`/`build`/`test` compile path injects the header;
-  `AOXN_GC_RUNTIME=<path>` overrides it for development. Both env values are
-  cache-key inputs.
+- A manual `clang` build of `aoxn c` output and an `AOXN_NO_GC=1` build are
+  **GC-free** (old malloc/free behaviour). The Rust CLI's and selfhost CLI's
+  `run`/`build`/`test` compile paths inject the header; `AOXN_GC_RUNTIME=<path>`
+  overrides it for development. Both env values are cache-key inputs.
 - In an injected translation unit the header's macro block redirects
   `malloc`/`realloc`/`free`/`calloc` and `__builtin_malloc`/`__builtin_realloc`/
   `__builtin_free`/`__builtin_calloc` to the collector (and renames
@@ -101,9 +99,8 @@ same C without GC.
   operations that can reallocate. These are different contracts.
 - Signed overflow, invalid array indexing, invalid raw-memory access and invalid
   FFI use are not made safe by compiling through C. Compiling/executing is not a
-  sandbox. The emitted C itself has no GC: `aoxn c` + manual clang, selfhost
-  builds and `AOXN_NO_GC=1` builds keep the old never-freed concatenation
-  behaviour. The Rust compiler's default build injects a conservative
+  sandbox. The emitted C itself has no GC: `aoxn c` + manual clang and
+  `AOXN_NO_GC=1` builds keep the old never-freed concatenation behaviour. The Rust compiler's default build injects a conservative
   mark-sweep runtime (see "Injected GC runtime" above); it does not make FFI,
   raw memory or use-after-free safe, and it has the boundaries documented in
   `docs/gc-notes.md`.
@@ -124,65 +121,47 @@ normalization, and retain the stage fixed-point test separately. A driver built
 by Rust that executes `selfhost/codegen.ax` is a real comparison of the two
 emitter implementations; it is not an additional stage-2 bootstrap proof.
 
-The self-hosted compiler is still a subset. Do not include unsupported syntax in
-an allegedly common-subset corpus or silently skip rejected cases. The current
-parity corpus now covers `None`/`T | None` (widening, `is`/`is not`, branch
-narrowing, mixed array literals), `dict[V]` (runtime helpers, aliasing, iteration,
+The self-hosted compiler mirrors the Rust compiler's language surface for the
+common-subset corpus. Do not include unsupported syntax in an allegedly
+common-subset corpus or silently skip rejected cases. The current parity
+corpus covers `None`/`T | None` (widening, `is`/`is not`, branch narrowing,
+mixed array literals), `dict[V]` (runtime helpers, aliasing, iteration,
 missing-key raise), function pointers (values, annotations, indirect calls,
-int↔fn casts, fn-pointer returns) and `raise`/`try`/`except` (pending slot,
-propagation checks, handler re-raise, uncaught exit). Each fixture's C is compared
-byte-for-byte and failure-message fixtures are checked separately. Default
-parameters, namespace bindings and selective imports remain unimplemented in the
-self-hosted front end; selective imports are explicitly refused. String indexing /
-slices and several v0.51-era numeric conveniences also remain outside the
-self-hosted subset unless a fixture proves otherwise. `sizeof(T)` and `addr_of(x)`
-(unreleased) are Rust-compiler-only: the selfhost parser has no type-argument call
-form and no `addr_of` builtin, so a program using them is rejected there, never
-silently miscompiled. Programs that use neither emit byte-identical C, which is
-what keeps the fixed point true without a stage-2 mirror. References
-(unreleased, `ref T` parameters and `ref x` bindings) are Rust-compiler-only in
-the same way; the selfhost parser refuses them **by name** instead of through a
-generic parse error, because the word is identifier-led and a generic error
-would miss a program that also declares a variable called `ref`
-(`tests/selfhost_cli.rs` pins the refusal in both stages and the identical C for
-a program that only uses the word as a name). The exit verdict that the
-definitely-bound rule shares with all-paths-return and the nullable merge was
-corrected on both sides at once (`block_ends_in_exit` in
+int↔fn casts, fn-pointer returns), `raise`/`try`/`except` (pending slot,
+propagation checks, handler re-raise), closures/lambdas, generators,
+`trait`/`impl` with static `where` and dynamic vtable dispatch, runtime
+reflection, `enum`/`match`/`Any`, `set[T]`, struct methods and operator
+overloading, `with`, multiple array-length parameters and `where`,
+`ref`/`sizeof`/`addr_of`/`TVec`, tuples, comprehensions,
+namespace/selective/aliased imports, `.rs` bridge imports, `inf`/`nan`
+literals, and the automatic-GC runtime injection. Each fixture's C is compared
+byte-for-byte and failure-message fixtures are checked separately; the mirrors
+are exercised by `tests/selfhost_cli.rs`, `tests/classes_traits.rs`,
+`tests/reflection.rs`, `tests/generators.rs`, `tests/c_emitter_parity.rs` and
+`tests/pipeline.rs`.
+
+The exit verdict that the definitely-bound rule shares with all-paths-return and
+the nullable merge was corrected on both sides at once (`block_ends_in_exit` in
 `selfhost/typecheck.ax`; `c_block_returns_all` in `selfhost/codegen.ax` calls
 the self-hosted checker's `block_returns_all`), so a `try` whose body can
 complete, and an arm that leaves by `raise`, are read the same way by both
-compilers. The `stdlib/tvec` module (unreleased, language-gaps A2) is
-Rust-compiler-only as a whole for the same reasons (`ref`, `sizeof`,
-`addr_of`): a program that only imports it is refused by both selfhost
-stages. `set[T]` (unreleased, language-gaps E7) is likewise Rust-compiler-only:
-the selfhost parser refuses the `set[...]` type spelling and a `{a, b}` literal
-**by name** (`tests/selfhost_cli.rs` pins the refusals and that Rust `check`
-accepts the same source). Struct methods and operator overloading (unreleased,
-C4/C5) and `with` statements (C6) are Rust-compiler-only too: the selfhost
-parser refuses a dotted `def Type.name`, a `p.name(...)` call and a statement
-beginning with `with` **by name**. Multiple array length parameters and
-`where` constraints (unreleased, B5) are likewise Rust-compiler-only: the
-selfhost parser refuses a second distinct length parameter and any `where`
-clause **by name**. `enum` tagged unions with `match`, and the `Any` runtime
-box (unreleased, B1) are likewise Rust-compiler-only: the selfhost parser
-refuses `enum` declarations, `match` statements and the `Any` type **by
-name**. Closures and lambdas (unreleased, C2) are Rust-compiler-only too: the
-selfhost parser refuses the `closure(...) -> ...` type spelling and `lambda`
-expressions **by name** (the self-hosted lexer has no `lambda` keyword), and
-`tests/selfhost_cli.rs` pins both refusals and that Rust `check` accepts the
-same sources. `trait`/`impl` interfaces (unreleased, C4 residual) are
-Rust-compiler-only: stage 2 refuses `trait` and `impl` **by name**
-(`tests/classes_traits.rs` pins the stage-2 refusals and Rust acceptance).
-Runtime reflection (unreleased, A4) is likewise Rust-only: stage 2 refuses the
-`TypeInfo`/`ReflectValue` types and all reflection builtin calls **by name**
-(`tests/reflection.rs`). Generators (unreleased, C3) are Rust-compiler-only:
-stage 2 refuses `generator[...]` and `yield` **by name**
-(`tests/generators.rs`). The opt-in `stdlib/arena` module is plain Aoxn and adds
-no compiler code; importing it in a stage-2 program is already refused by the
-existing `with`/method boundaries because the module uses `with` and methods.
-Automatic GC (unreleased, A3) is injected by the Rust compiler outside the C
-text: the selfhost CLI/driver does not inject it, so selfhost-built binaries
-remain GC-free and fixed-point-compatible (see "Injected GC runtime" above).
+compilers.
+
+Remaining selfhost boundaries (documented in `docs/selfhost.md`): package-manager
+(`pkg`) commands, CSS assets/`--emit-assets`/`--tailwind`, and single-source
+CLI invocation are not implemented; the `.rs` bridge staticlib cache is keyed by
+source path rather than content hash, native-static-libs `-l` extraction and some
+duplicate-extern/type-mapping edges are not diagnosed; reflection positional
+aggregate initializers and deep Any unwrapping / set-index iteration /
+untyped-lambda-inference edges remain; `generator[ref T]` is type-rejected, and
+tuple/enum/2-D-container generators inherit existing element-type edges; a few
+diagnostics differ in wording or column offset; some closure/arena combinations
+with `| None`/tuples/generics and generics-instantiated concrete ref paths keep
+edges. The opt-in `stdlib/arena` module is plain Aoxn and adds no compiler
+code; its `with`/method usage follows the same mirrored constructs.
+Automatic GC (unreleased, A3) is injected by the Rust CLI and mirrored by the
+selfhost CLI/driver (`selfhost/codegen.ax`); `AOXN_NO_GC=1` opts out on either
+side, and `aoxn c` + manual clang stays GC-free (see "Injected GC runtime" above).
 Embedded NUL escapes and
 noncanonical float spellings must not be assumed to produce identical C.
 Known-gap regression cases are not parity successes.
@@ -195,10 +174,11 @@ The selfhost CLI now implements `help`, `version`, `check`, `c`, `build`, `run`,
 exit code. Emitters and link/compile invocations use argv, not a shell, and
 Windows arguments receive CRT quoting. JSON reports (success and error) go to
 stderr; stdout is the C text, symbols, build path or child output. Package
-commands, CSS assets / `--emit-assets` / `--tailwind`, namespace/selective
-imports, build caching, the full doctor row set, and a Linux-native run this round
-remain known gaps; they are documented in `docs/selfhost.md` and are not parity
-successes. Use wildcard imports and ASCII fixture paths; the self-hosted loader
+commands, CSS assets / `--emit-assets` / `--tailwind`, single-source CLI
+invocation, the full doctor row set, and a Linux-native run this round remain
+known gaps; they are documented in `docs/selfhost.md` and are not parity
+successes. Selective/aliased imports and content-keyed run/build caching are now
+mirrored. Use wildcard imports and ASCII fixture paths; the self-hosted loader
 still uses narrow `fopen`, and imported symbol file attribution is the entry path
 because it keeps no file registry.
 
@@ -342,14 +322,14 @@ cargo check --workspace --tests --target x86_64-unknown-linux-gnu
 ## Deferred work
 
 No new support is introduced here for C source import, arbitrary struct-by-value
-externs, variadic externs, `sizeof`, taking a struct address, general references
-(the Rust compiler's non-escaping `ref` parameters and bindings have no selfhost
-mirror; storable or returnable references exist nowhere),
-`set[T]` / `dict[V]` / tuple / comprehension selfhost mirrors, struct methods,
-operator overloading, `with`, multiple array length parameters / `where`
-constraints, `enum`/`match`, `Any`, closures, or a selfhost-injected GC runtime
-(GC is a Rust-compiler `-include` injection; selfhost builds stay GC-free).
-Porting newer Rust-only language features into selfhost is a separate project.
+externs, variadic externs, storable or returnable references (the non-escaping
+`ref` form has no heap reference that escapes or survives return), or the
+remaining selfhost boundaries listed above. The Rust-side mirrors for
+`sizeof`/`addr_of`, `set[T]` / `dict[V]` / tuple / comprehension, struct
+methods, operator overloading, `with`, multiple array-length parameters /
+`where` constraints, `enum`/`match`, `Any`, closures, and the GC injection have
+since been ported into the selfhost compiler; the remaining edges are documented
+in `docs/selfhost.md`.
 Documentation cleanup outside this compatibility boundary and
 changes to the frozen `wiki/` are not part of this work.
 

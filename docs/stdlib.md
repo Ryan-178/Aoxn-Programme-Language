@@ -13,20 +13,20 @@ The unreleased batch after that added `stdlib/csv.ax`, `stdlib/random.ax` and
 standalone files, never imported by `stdlib/stdlib.ax`, and compiled/run by
 the self-hosted CLI in the tests.
 
-All modules are **plain Aoxn** except `hmac.ax` (function pointers, marked
-`selfhost 尚不可编译` in its header). No module needs a `-l` flag: the Win32
-APIs used (kernel32 time/filesystem) and the CRT math functions all link
-through the default set, and Linux links libc (plus the compiler's `-lm`).
+All modules are **plain Aoxn** except `hmac.ax` (function pointers). No module
+needs a `-l` flag: the Win32 APIs used (kernel32 time/filesystem) and the CRT
+math functions all link through the default set, and Linux links libc (plus the
+compiler's `-lm`).
 
 **Memory note (unreleased, A3).** Since the automatic-GC change, `aoxn run`,
 `aoxn build` and `aoxn test` inject a conservative mark-sweep GC runtime into
 the compiled C, so the ordinary string/container allocations the notes below
-call "leaked" or "never freed" are collectable once unreachable in Rust-built
-single-threaded programs. Statements below that call an allocation
-"leaked by design" describe the old/GC-free builds (`aoxn c` + manual clang,
-selfhost, `AOXN_NO_GC=1`) or the O(n²) allocation traffic itself — the GC does
-not erase that traffic. `stdlib/arena` remains the opt-in deterministic region
-allocator; see `docs/gc-notes.md`.
+call "leaked" or "never freed" are collectable once unreachable in ordinary
+single-threaded programs (Rust CLI and selfhost CLI/driver). Statements below
+that call an allocation "leaked by design" describe the old/GC-free builds
+(`aoxn c` + manual clang, `AOXN_NO_GC=1`) or the O(n²) allocation traffic
+itself — the GC does not erase that traffic. `stdlib/arena` remains the opt-in
+deterministic region allocator; see `docs/gc-notes.md`.
 
 ## The one-platform rule, and how a module obeys it
 
@@ -69,7 +69,7 @@ link. That is the shape of the bug v0.50.1 fixed.
 | `json` | `stdlib/json.ax` | the JSON DOM (promoted from `net/`) + file I/O |
 | `bisect` | `stdlib/bisect.ax` | binary search + sorted insertion on `Vec` |
 | `heapq` | `stdlib/heapq.ax` | min-heap over `Vec` |
-| `tvec` | `stdlib/tvec.ax` | `TVec`: a growable array of ANY one type (structs, tuples, nested); Rust-compiler-only |
+| `tvec` | `stdlib/tvec.ax` | `TVec`: a growable array of ANY one type (structs, tuples, nested) |
 
 Demos: `examples/{math,time,pathlib,hashlib,os,json,bisect,tvec}_demo.ax`.
 Tests: `tests/{math,pathlib,datetime,hashlib,osglob,containers,json_fileio,tvec}.rs`
@@ -83,8 +83,9 @@ atan2 exp log log2 log10 pow fmod trunc`, plus `degrees`/`radians`,
 `lerp`, `remap` and `copysign_f`. `sqrt`/`floor`/`ceil`/`hypot`/`abs_f`
 stay in `stdlib.ax` (imported transitively; nothing is redefined).
 
-**The NaN/Inf toolkit (stdlib-todo §0.6)** — the language has no
-`inf`/`nan` literals, no float bitcasting, and emits float division raw, so:
+**The NaN/Inf toolkit (stdlib-todo §0.6)** — float division emits raw C
+division (zero denominator is UB), and the language also has `inf`/`nan`
+literals and `to_bits`/`from_bits` bit puns, so:
 
 - `fdiv(a, b)` is THE division for numeric code: IEEE-correct for zero
   denominators (NaN for 0/0, ±Inf otherwise) where `/` is C UB.
@@ -219,8 +220,7 @@ overflow i64). The context block is 784 bytes — the schedule scratch holds
 
 `hmac_sha256` / `hmac_sha1` / `hmac_md5(key, msg) -> hex`, one
 implementation (`hmac_bytes`) driven by a **function pointer** to the
-`*_raw` one-shots — the only module in the batch that uses a v0.40.0
-feature, hence `selfhost 尚不可编译` in its header. Keys longer than the 64-
+`*_raw` one-shots. Keys longer than the 64-
 byte block are hashed first (RFC 2104); binary keys/messages use the
 `(ptr, len)` core directly because strings cannot carry NUL. Verified
 against the RFC 4231 vectors and a 131-byte 0xaa key cross-checked against
@@ -459,9 +459,8 @@ container.
 `import * from "stdlib/tvec"` — `TVec`, a growable array of ANY one type.
 `Vec` moves 8-byte slots; `TVec` moves whole elements. Each occupies
 `sizeof(T)` bytes of one contiguous heap buffer and is copied with `memcpy`,
-which is all an Aoxn value needs (assignment is a copy). Rust-compiler-only:
-the module is written with `sizeof`, `addr_of` on any lvalue, and `ref`
-parameters.
+which is all an Aoxn value needs (assignment is a copy). The module is written
+with `sizeof`, `addr_of` on any lvalue, and `ref` parameters.
 
 | | |
 |---|---|
@@ -522,10 +521,10 @@ Demo: `examples/tvec_demo.ax`. Tests: `tests/tvec.rs`.
 
 `import * from "stdlib/arena"` — an opt-in **scoped, deterministic region
 allocator**. It remains available with the automatic GC (language-gaps A3 is
-closed for ordinary single-threaded Rust-built programs by the injected GC):
+closed for ordinary single-threaded compiled programs by the injected GC):
 use the arena when memory has a known lifetime boundary, when you want
 deterministic release/reuse at that boundary without waiting for a sweep, or in
-GC-free builds (`aoxn c` + manual clang, selfhost, `AOXN_NO_GC=1`). A chunked
+GC-free builds (`aoxn c` + manual clang, `AOXN_NO_GC=1`). A chunked
 bump allocator hands out aligned blocks and strings that all die together at
 `arena_reset` or `Arena.close`; because `Arena` has a `close` method,
 `with arena_new() as a:` uses the existing C6 `with` cleanup on every exit path
@@ -972,7 +971,8 @@ development tools are required as usual. rustc propagates -lcurl. macOS instead
 imports stdlib/net/http_macos. Both load http_macos_native.rs, now cfg-enabled
 for Linux/macOS; http.ax dispatches through net_curl_* helpers. Missing provider
 imports can fail with unresolved aoxn_http_* link symbols, not a guaranteed
-runtime error. The selfhost CLI cannot load .rs providers; Windows needs neither.
+runtime error. The selfhost CLI builds `.rs` Rust bridges, with the edges
+noted in `docs/selfhost.md`; Windows needs neither.
 This batch is validated natively on 2026-11-16 (PR #11); historical macOS 2026-11-15 CI does
 not validate this changed bridge. Timeouts: 5 s connect / 30 s receive. Errors are values. The facade does not expose arbitrary response
 headers or redirect policy — drop to `net_http_request` /
