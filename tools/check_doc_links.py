@@ -17,6 +17,8 @@ HISTORICAL_REPORTS = frozenset({
     "docs/selfhost.md",  # v0.19 assessment with a current-status preface
     "docs/optimization-report.md",  # LLVM-era measurements
     "docs/llvm-independence-report.md",  # backend migration record
+    "docs/archive/AGENTS-full-2026-12.md",  # frozen full-copy of the 2026-12 AGENTS agreement
+    "docs/archive/CHANGELOG-history.md",  # pre-snapshot-6 release history moved out of the root changelog
 })
 SKIP_DIRS = frozenset({".git", "target", "node_modules", "wiki", "__pycache__",
                        ".zcode", ".zcode-src", "LLVM",
