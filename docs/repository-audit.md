@@ -81,11 +81,14 @@ for tests as well, to avoid interpreter bytecode artifacts.
   Other vendor trees are not implicitly excluded; this is intentionally
   disclosed rather than claiming tracked-only coverage.
 - Exact historical-document allowlist: `CHANGELOG.md`, `docs/selfhost.md`,
-  `docs/optimization-report.md`, `docs/llvm-independence-report.md`. These
-  preserve release history, v0.19 assessment, LLVM-era measurements, and the
-  migration narrative respectively. **Whole documents are skipped, including
-  their current-status prefaces**; this is an explicit coverage limitation,
-  not proof those prefaces have valid links. No whole `docs/` exemption.
+  `docs/optimization-report.md`, `docs/llvm-independence-report.md`,
+  `docs/archive/AGENTS-full-2026-12.md`,
+  `docs/archive/CHANGELOG-history.md`. These preserve release history, the
+  v0.19 assessment, LLVM-era measurements, the migration narrative, and the
+  archived 2026-12 AGENTS agreement / pre-snapshot-6 changelog entries
+  respectively. **Whole documents are skipped, including their current-status
+  prefaces**; this is an explicit coverage limitation, not proof those
+  prefaces have valid links. No whole `docs/` exemption.
 - Inline Markdown links/images and reference definitions/defined references
   are checked relative to their containing document. URL escapes, angle
   destinations, one-level balanced destination parentheses, titles, query
