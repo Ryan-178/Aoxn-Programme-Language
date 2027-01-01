@@ -5602,7 +5602,7 @@ builtins, robustness) follow.
 - Dead code removed: a constant-empty condition in the `load_u8`/`store_u8`
   arity diagnostic (whose suffix was malformed), and a redundant
   `cur_len_params` clear on the parse-error path.
-- Mojibake (`鈥`/`鈫`/`路`) in comments replaced with proper `—`/`→`/`·`
+- Comment mojibake (garbled dash, arrow, and middle-dot sequences) replaced with proper `—`/`→`/`·`
   across `ast.rs`, `lib.rs`, `parser.rs`, `typecheck.rs`, `codegen.rs`.
 
 ## [0.22.0] - 2026-09-26
