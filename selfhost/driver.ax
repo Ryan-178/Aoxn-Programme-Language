@@ -14,6 +14,7 @@ struct DriverState:
     line: int
     col: int
     raw: string
+    err_code: string
     w_name: Vec
     w_line: Vec
     w_col: Vec
@@ -71,11 +72,12 @@ def driver_apply_opts(g: Gen, opts: DriverOpts) -> Gen:
     g.extra_clang = opts.extra_clang
     return g
 
-def driver_err(d: DriverState, msg: string) -> DriverState:
+def driver_err(d: DriverState, code: string, msg: string) -> DriverState:
     if d.err == 0:
         d.err = 1
         d.errmsg = msg
         d.raw = msg
+        d.err_code = code
     return d
 
 def driver_fail_gen(d: DriverState, g: Gen) -> DriverState:
@@ -86,6 +88,7 @@ def driver_fail_gen(d: DriverState, g: Gen) -> DriverState:
         d.line = g.err_line
         d.col = g.err_col
         d.raw = g.err_raw
+        d.err_code = g.err_code
     return d
 
 # platform artifact suffix: ".exe" on Windows, "" elsewhere
@@ -198,6 +201,7 @@ def driver_check(src_path: string) -> CState:
         c.err_line = ls.err_line
         c.err_col = ls.err_col
         c.err_raw = ls.err_raw
+        c.err_code = ls.err_code
         c.files = ls.files
         return c
     c.p = ls.p
@@ -213,15 +217,10 @@ def driver_generate_opts(src_path: string, opts: DriverOpts) -> Gen:
     g = gen_new(c)
     g = driver_apply_opts(g, opts)
     if c.err != 0:
-        g.err_stage = c.err_stage
-        g.err_line = c.err_line
-        g.err_col = c.err_col
-        g.err_raw = c.err_raw
-        return gerr(g, c.errmsg)
+        return gerr_c(g, c)
     g = gen_program(g)
     if g.err == 0 and gen_c_text(g) == "":
-        g.err_stage = "internal"
-        return gerr(g, "codegen produced no C text")
+        return gerr(g, "E_INTERNAL_001", "codegen produced no C text")
     return g
 
 # Quoting alone does not stop clang interpreting a leading '-' as an option.
@@ -235,12 +234,12 @@ def compile_file(src_path: string, obj_path: string, exe_path: string) -> Driver
     return compile_file_opts(src_path, obj_path, exe_path, driver_opts_default())
 
 def compile_file_opts(src_path: string, obj_path: string, exe_path: string, opts: DriverOpts) -> DriverState:
-    d = DriverState(err=0, errmsg="", stage="", line=0, col=0, raw="", w_name=vec_new(), w_line=vec_new(), w_col=vec_new())
+    d = DriverState(err=0, errmsg="", stage="", line=0, col=0, raw="", err_code="", w_name=vec_new(), w_line=vec_new(), w_col=vec_new())
     if len(obj_path) == 0 or len(exe_path) == 0:
-        return driver_err(d, "empty output path")
+        return driver_err(d, "E_IO_001", "empty output path")
     if normalize_path(src_path) == normalize_path(obj_path) or normalize_path(src_path) == normalize_path(exe_path) or normalize_path(src_path) == normalize_path(obj_path + ".c"):
         d.stage = "io"
-        return driver_err(d, "output would overwrite the source")
+        return driver_err(d, "E_IO_001", "output would overwrite the source")
     g = driver_generate_opts(src_path, opts)
     if g.err != 0:
         return driver_fail_gen(d, g)
@@ -270,7 +269,7 @@ def compile_file_opts(src_path: string, obj_path: string, exe_path: string, opts
         a = as_string(vec_get(opts.extra_clang, i))
         if not clang_arg_safe(a):
             d.stage = "io"
-            return driver_err(d, "unsupported clang argument '" + a + "'")
+            return driver_err(d, "E_IO_001", "unsupported clang argument '" + a + "'")
         args = vec_push(args, as_ptr(a))
         i = i + 1
     i = 0
@@ -283,7 +282,7 @@ def compile_file_opts(src_path: string, obj_path: string, exe_path: string, opts
         name = as_string(vec_get(opts.libs, i))
         if not clang_arg_safe("-l" + name):
             d.stage = "io"
-            return driver_err(d, "unsupported library name '" + name + "'")
+            return driver_err(d, "E_IO_001", "unsupported library name '" + name + "'")
         args = vec_push(args, as_ptr("-l" + name))
         i = i + 1
     if target_os() == "windows":
@@ -294,15 +293,15 @@ def compile_file_opts(src_path: string, obj_path: string, exe_path: string, opts
     if rc != 0:
         d.stage = "link"
         d.raw = "link failed (exit " + str(rc) + ")"
-        return driver_err(d, d.raw)
+        return driver_err(d, "E_LINK_001", d.raw)
     return d
 
 # File-output API retained for existing bootstrap and parity clients.
 def emit_c(src_path: string, c_path: string) -> DriverState:
-    d = DriverState(err=0, errmsg="", stage="", line=0, col=0, raw="", w_name=vec_new(), w_line=vec_new(), w_col=vec_new())
+    d = DriverState(err=0, errmsg="", stage="", line=0, col=0, raw="", err_code="", w_name=vec_new(), w_line=vec_new(), w_col=vec_new())
     g = driver_generate(src_path)
     if g.err != 0:
         return driver_fail_gen(d, g)
     if not write_file(c_path, gen_c_text(g)):
-        return driver_err(d, "cannot write '" + c_path + "'")
+        return driver_err(d, "E_IO_001", "cannot write '" + c_path + "'")
     return d
