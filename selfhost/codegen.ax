@@ -362,18 +362,38 @@ struct Gen:
     err_line: int
     err_col: int
     err_raw: string
+    err_code: string
     # W001 warnings carried from the checker
     w_name: Vec
     w_line: Vec
     w_col: Vec
 
-def gerr(g: Gen, msg: string) -> Gen:
+def gerr(g: Gen, code: string, msg: string) -> Gen:
     if g.err == 0:
         g.err = 1
         g.errmsg = msg
-        if g.err_stage == "":
-            g.err_stage = "internal"
+        g.err_code = code
         g.err_raw = msg
+        if g.err_stage == "":
+            if code == "E_CC_001":
+                g.err_stage = "cc"
+            elif code == "E_INTERNAL_001":
+                g.err_stage = "internal"
+            else:
+                g.err_stage = "codegen"
+    return g
+
+# propagate a checker (CState) diagnostic through to the generator, carrying
+# its stage, position, raw text and documented code verbatim
+def gerr_c(g: Gen, c2: CState) -> Gen:
+    if g.err == 0:
+        g.err = 1
+        g.errmsg = c2.errmsg
+        g.err_stage = c2.err_stage
+        g.err_line = c2.err_line
+        g.err_col = c2.err_col
+        g.err_raw = c2.err_raw
+        g.err_code = c2.err_code
     return g
 
 def gen_new(c: CState) -> Gen:
@@ -488,6 +508,7 @@ def gen_new(c: CState) -> Gen:
         err_line=0,
         err_col=0,
         err_raw="",
+        err_code="",
         w_name=vec_new(),
         w_line=vec_new(),
         w_col=vec_new(),
@@ -1914,7 +1935,7 @@ def declare_sig(g: Gen, fni: int, node: int) -> Gen:
         while i < g.ex_name.len:
             if as_string(vec_get(g.ex_name, i)) == name:
                 if as_string(vec_get(g.ex_text, i)) != decl:
-                    return gerr(g, "codegen: conflicting extern declarations for '" + name + "'")
+                    return gerr(g, "E_CODEGEN_001", "codegen: conflicting extern declarations for '" + name + "'")
                 return g
             i = i + 1
         g.ex_name = vec_push(g.ex_name, as_ptr(name))
@@ -2081,7 +2102,7 @@ def emit_raise(g: Gen, stmt: int, indent: int) -> Gen:
     g.used_err = 1
     target = current_raise_target(g)
     if target == "":
-        return gerr(g, "codegen: raise without an unwind target")
+        return gerr(g, "E_CODEGEN_001", "codegen: raise without an unwind target")
     g = emit_expr(g, node_child(g.c.p, stmt))
     if g.err == 1:
         return g
@@ -2152,7 +2173,7 @@ def emit_with(g: Gen, stmt: int, indent: int) -> Gen:
     sname = ty_sname(g.c, rty)
     fni = sig_index(g.c, sname + ".close")
     if fni == -1:
-        return gerr(g, "codegen: `with` resource has no `close` method")
+        return gerr(g, "E_CODEGEN_001", "codegen: `with` resource has no `close` method")
     close_cname = as_string(vec_get(g.sig_cname, fni))
     # evaluate the resource into a hidden slot the release reads back
     g = emit_coerced(g, res, rty)
@@ -2217,7 +2238,7 @@ def emit_stmt(g: Gen, stmt: int, indent: int) -> Gen:
         return line(g, indent, "continue;")
     if t == N_PASS():
         return g
-    return gerr(g, "codegen: unsupported statement (tag " + str(t) + ")")
+    return gerr(g, "E_CODEGEN_001", "codegen: unsupported statement (tag " + str(t) + ")")
 
 def emit_let(g: Gen, stmt: int, indent: int) -> Gen:
     name = node_sval(g.c.p, stmt)
@@ -2229,7 +2250,7 @@ def emit_let(g: Gen, stmt: int, indent: int) -> Gen:
         c2 = resolve_ty_node(g.c, tyn)
         if c2.err == 1:
             g.c = c2
-            return gerr(g, c2.errmsg)
+            return gerr_c(g, c2)
         g.c = c2
         ann_ty = c2.r_ty
     # the binding type comes from a prior binding, else the annotation, else
@@ -2252,7 +2273,7 @@ def emit_let(g: Gen, stmt: int, indent: int) -> Gen:
                 ty = vec_get(g.c.sc_ty, i)
             i = i - 1
     if ty == -1:
-        return gerr(g, "codegen: cannot infer the type of '" + name + "'")
+        return gerr(g, "E_CODEGEN_001", "codegen: cannot infer the type of '" + name + "'")
     g = reg_type(g, ty)
     g = declare(g, name, ty)
     g.arr_hint = -1
@@ -2320,7 +2341,7 @@ def emit_multilet(g: Gen, stmt: int, indent: int) -> Gen:
     g = hint_expr(g, expr_node)
     tty = g.rt
     if tty == -1 or ty_tag(g.c, tty) != TY_TUPL():
-        return gerr(g, "codegen: multiple assignment from a non-tuple")
+        return gerr(g, "E_CODEGEN_001", "codegen: multiple assignment from a non-tuple")
     g = reg_type(g, tty)
     g = fresh_tmp(g)
     tmp = g.tmpname
@@ -2342,7 +2363,7 @@ def emit_multilet(g: Gen, stmt: int, indent: int) -> Gen:
 # lower a dict literal into an empty dict plus one set per entry
 def emit_dict_literal_into(g: Gen, lit: int, dty: int, into: string, indent: int) -> Gen:
     if ty_tag(g.c, dty) != TY_DICT():
-        return gerr(g, "codegen: dict literal bound to a non-dict")
+        return gerr(g, "E_CODEGEN_001", "codegen: dict literal bound to a non-dict")
     val_ty = ty_elem(g.c, dty)
     tok = type_token(g, val_ty)
     g = fresh_tmp(g)
@@ -2372,7 +2393,7 @@ def emit_dict_literal_into(g: Gen, lit: int, dty: int, into: string, indent: int
 # order; duplicates collapse)
 def emit_set_literal_into(g: Gen, lit: int, sty: int, into: string, indent: int) -> Gen:
     if ty_tag(g.c, sty) != TY_SET():
-        return gerr(g, "codegen: set literal bound to a non-set")
+        return gerr(g, "E_CODEGEN_001", "codegen: set literal bound to a non-set")
     val_ty = ty_elem(g.c, sty)
     tok = type_token(g, val_ty)
     g = fresh_tmp(g)
@@ -2406,7 +2427,7 @@ def emit_assign(g: Gen, stmt: int, indent: int) -> Gen:
             g = ng
             lty = local_tag(g, name)
             if lty == -1:
-                return gerr(g, "codegen: unknown local '" + name + "'")
+                return gerr(g, "E_CODEGEN_001", "codegen: unknown local '" + name + "'")
         if ty_tag(g.c, lty) == TY_REF():
             ref_in = ty_elem(g.c, lty)
             lhs = "(*" + var_ref(g, name) + ")"
@@ -2434,7 +2455,7 @@ def emit_assign(g: Gen, stmt: int, indent: int) -> Gen:
             g = line(g, indent, "ax_dict_set_" + tok + "(" + base + ", " + ktext + ", " + g.text + ");")
             return g
         if ty_tag(g.c, bty) != TY_ARRAY():
-            return gerr(g, "codegen: indexing a non-array value")
+            return gerr(g, "E_CODEGEN_001", "codegen: indexing a non-array value")
         lty = ty_elem(g.c, bty)
         g = emit_expr(g, idx_e)
         if g.err == 1:
@@ -2502,7 +2523,7 @@ def emit_if(g: Gen, stmt: int, indent: int) -> Gen:
     if g.err == 1:
         return g
     if g.rk != RK_BOOL():
-        return gerr(g, "codegen: 'if' condition must be bool")
+        return gerr(g, "E_CODEGEN_001", "codegen: 'if' condition must be bool")
     g = line(g, indent, "if (" + g.text + ") {")
     had = 0
     saved = -1
@@ -2615,7 +2636,7 @@ def emit_while(g: Gen, stmt: int, indent: int) -> Gen:
     if g.err == 1:
         return g
     if g.rk != RK_BOOL():
-        return gerr(g, "codegen: 'while' condition must be bool")
+        return gerr(g, "E_CODEGEN_001", "codegen: 'while' condition must be bool")
     g = line(g, indent, "while (" + g.text + ") {")
     g.with_loop = vec_push(g.with_loop, g.with_method.len)
     g = emit_block(g, body_b, indent + 1)
@@ -2657,7 +2678,7 @@ def emit_for(g: Gen, stmt: int, indent: int) -> Gen:
     elif nargs == 2:
         st_text = "1LL"
     if nargs < 1 or nargs > 3:
-        return gerr(g, "codegen: range expects 1 to 3 arguments")
+        return gerr(g, "E_CODEGEN_001", "codegen: range expects 1 to 3 arguments")
     g = declare(g, var, g.c.t_int)
     g = fresh_tmp(g)
     tv = g.tmpname
@@ -2833,7 +2854,7 @@ def emit_for_array(g: Gen, stmt: int, indent: int) -> Gen:
         g = line(g, indent + 1, "}")
         return line(g, indent, "}")
     if g.rk != RK_STRUCT() or ty_tag(g.c, g.rt) != TY_ARRAY():
-        return gerr(g, "codegen: 'for' can only iterate over arrays, dicts, sets or strings")
+        return gerr(g, "E_CODEGEN_001", "codegen: 'for' can only iterate over arrays, dicts, sets or strings")
     aty = g.rt
     base_text = g.text
     ety = ty_elem(g.c, aty)
@@ -2907,7 +2928,7 @@ def emit_expr(g: Gen, e: int) -> Gen:
         c2 = resolve_ty_node(g.c, node_child(g.c.p, e))
         if c2.err == 1:
             g.c = c2
-            return gerr(g, c2.errmsg)
+            return gerr_c(g, c2)
         g.c = c2
         g = reg_type(g, c2.r_ty)
         g.text = "((long long)sizeof(" + c_type_name(g, c2.r_ty) + "))"
@@ -2920,7 +2941,7 @@ def emit_expr(g: Gen, e: int) -> Gen:
             # a bare function name in value position is its address
             fni = sig_index(g.c, name)
             if fni == -1:
-                return gerr(g, "codegen: unknown local '" + name + "'")
+                return gerr(g, "E_CODEGEN_001", "codegen: unknown local '" + name + "'")
             params = vec_new()
             np = vec_get(g.c.fn_nparam, fni)
             k = 0
@@ -2965,7 +2986,7 @@ def emit_expr(g: Gen, e: int) -> Gen:
     if t == N_CAST():
         return emit_cast(g, e)
     if t == N_DICTLIT():
-        return gerr(g, "codegen: a dict literal is only supported as a binding initializer")
+        return gerr(g, "E_CODEGEN_001", "codegen: a dict literal is only supported as a binding initializer")
     if t == N_UNARY():
         op = node_ival(g.c.p, e)
         g = emit_expr(g, node_child(g.c.p, e))
@@ -2997,17 +3018,17 @@ def emit_expr(g: Gen, e: int) -> Gen:
             return g
         if op == OP_NOT():
             if g.rk != RK_BOOL():
-                return gerr(g, "codegen: '!' expects bool")
+                return gerr(g, "E_CODEGEN_001", "codegen: '!' expects bool")
             g.text = "!(" + inner + ")"
             g.rk = RK_BOOL()
             return g
         if op == OP_BITNOT():
             if g.rk != RK_INT():
-                return gerr(g, "codegen: '~' expects int")
+                return gerr(g, "E_CODEGEN_001", "codegen: '~' expects int")
             g.text = "~(" + inner + ")"
             g.rk = RK_INT()
             return g
-        return gerr(g, "codegen: unsupported unary operator")
+        return gerr(g, "E_CODEGEN_001", "codegen: unsupported unary operator")
     if t == N_BINARY():
         return emit_binary(g, e)
     if t == N_IFEXP():
@@ -3030,7 +3051,7 @@ def emit_expr(g: Gen, e: int) -> Gen:
         return emit_lambda(g, e)
     if t == N_METHODCALL():
         return emit_methodcall(g, e)
-    return gerr(g, "codegen: unsupported expression (tag " + str(t) + ")")
+    return gerr(g, "E_CODEGEN_001", "codegen: unsupported expression (tag " + str(t) + ")")
 
 # ---- closure / lambda helpers (unreleased, C2) ----
 
@@ -3204,7 +3225,7 @@ def build_lambda(g: Gen, e: int, row: int, n: int) -> Gen:
 def emit_lambda(g: Gen, e: int) -> Gen:
     row = lam_row_of(g, e)
     if row == -1:
-        return gerr(g, "internal error: lambda has no checker info")
+        return gerr(g, "E_INTERNAL_001", "internal error: lambda has no checker info")
     n = lam_lookup_site(g, e)
     if n == -1:
         n = g.lam_count
@@ -3301,7 +3322,7 @@ def emit_cast(g: Gen, e: int) -> Gen:
     c2 = resolve_ty_node(g.c, tyn)
     g.c = c2
     if c2.err == 1:
-        return gerr(g, c2.errmsg)
+        return gerr_c(g, c2)
     to = c2.r_ty
     g = reg_type(g, to)
     if from != -1 and ty_eq(g.c, from, to) == 1:
@@ -3366,7 +3387,7 @@ def emit_cast(g: Gen, e: int) -> Gen:
         g.rk = RK_INT()
         g.rt = to
         return g
-    return gerr(g, "codegen: invalid cast")
+    return gerr(g, "E_CODEGEN_001", "codegen: invalid cast")
 
 def emit_ifexp(g: Gen, e: int) -> Gen:
     then_node = node_child(g.c.p, e)
@@ -3469,7 +3490,7 @@ def emit_binary(g: Gen, e: int) -> Gen:
                 g.in_body = vec_push(g.in_body, as_ptr(body))
             g.text = neg + helper + "(" + ctext + ", " + ntext + ")"
         else:
-            return gerr(g, "codegen: 'in' is only supported for dicts, sets, arrays or strings")
+            return gerr(g, "E_CODEGEN_001", "codegen: 'in' is only supported for dicts, sets, arrays or strings")
         g.rk = RK_BOOL()
         return g
     if op == OP_AND() or op == OP_OR():
@@ -3477,13 +3498,13 @@ def emit_binary(g: Gen, e: int) -> Gen:
         if g.err == 1:
             return g
         if g.rk != RK_BOOL():
-            return gerr(g, "codegen: 'and'/'or' require bool operands")
+            return gerr(g, "E_CODEGEN_001", "codegen: 'and'/'or' require bool operands")
         lt = g.text
         g = emit_expr(g, rhs)
         if g.err == 1:
             return g
         if g.rk != RK_BOOL():
-            return gerr(g, "codegen: 'and'/'or' require bool operands")
+            return gerr(g, "E_CODEGEN_001", "codegen: 'and'/'or' require bool operands")
         rt = g.text
         mid = ") && ("
         if op == OP_OR():
@@ -3537,14 +3558,14 @@ def emit_binary(g: Gen, e: int) -> Gen:
     rk = g.rk
     if op == OP_EQ() or op == OP_NE() or op == OP_LT() or op == OP_LE() or op == OP_GT() or op == OP_GE():
         if lk != rk:
-            return gerr(g, "codegen: comparison operands must share a kind")
+            return gerr(g, "E_CODEGEN_001", "codegen: comparison operands must share a kind")
         if lk == RK_STR():
             g.text = "((__builtin_strcmp(" + lt + ", " + rt + ") " + cmp_op(op) + " 0))"
         elif lk == RK_FLOAT():
             g.text = "((" + lt + ") " + cmp_op(op) + " (" + rt + "))"
         elif lk == RK_BOOL():
             if op != OP_EQ() and op != OP_NE():
-                return gerr(g, "codegen: bool ordering is not supported")
+                return gerr(g, "E_CODEGEN_001", "codegen: bool ordering is not supported")
             g.text = "((" + lt + ") " + cmp_op(op) + " (" + rt + "))"
         else:
             g.text = "((" + lt + ") " + cmp_op(op) + " (" + rt + "))"
@@ -3557,9 +3578,9 @@ def emit_binary(g: Gen, e: int) -> Gen:
         return g
     if lk == RK_FLOAT() and rk == RK_FLOAT():
         if op == OP_MOD():
-            return gerr(g, "codegen: '%' is not defined for floats")
+            return gerr(g, "E_CODEGEN_001", "codegen: '%' is not defined for floats")
         if op == OP_SHL() or op == OP_SHR() or op == OP_BITAND() or op == OP_BITOR() or op == OP_BITXOR():
-            return gerr(g, "codegen: bitwise/shift operators are int-only")
+            return gerr(g, "E_CODEGEN_001", "codegen: bitwise/shift operators are int-only")
         if op == OP_DIV():
             # float `/` (unreleased, gap D3): IEEE-754 answer on a zero divisor
             g.used_fdiv = 1
@@ -3570,7 +3591,7 @@ def emit_binary(g: Gen, e: int) -> Gen:
         g.rk = RK_FLOAT()
         return g
     if lk != RK_INT() or rk != RK_INT():
-        return gerr(g, "codegen: arithmetic requires int or float operands")
+        return gerr(g, "E_CODEGEN_001", "codegen: arithmetic requires int or float operands")
     if op == OP_DIV() or op == OP_MOD():
         # integer `/` and `%` (unreleased, gap D3): zero divisor raises
         g.used_div = 1
@@ -3628,7 +3649,7 @@ def emit_field_expr(g: Gen, e: int) -> Gen:
     fname = node_sval(g.c.p, e)
     fty = field_ty_idx(g.c, sname, fname)
     if fty == -1:
-        return gerr(g, "codegen: unknown field '" + fname + "' of '" + sname + "'")
+        return gerr(g, "E_CODEGEN_001", "codegen: unknown field '" + fname + "' of '" + sname + "'")
     g.text = base + "." + c_ident(g, fname)
     g.rt = fty
     ftag = ty_tag(g.c, fty)
@@ -3681,13 +3702,13 @@ def emit_index_expr(g: Gen, e: int) -> Gen:
             g.rk = RK_STRUCT()
         return g
     if ty_tag(g.c, bty) != TY_ARRAY():
-        return gerr(g, "codegen: indexing a non-array value")
+        return gerr(g, "E_CODEGEN_001", "codegen: indexing a non-array value")
     ety = ty_elem(g.c, bty)
     g = emit_expr(g, idx_e)
     if g.err == 1:
         return g
     if g.rk != RK_INT():
-        return gerr(g, "codegen: array index must be int")
+        return gerr(g, "E_CODEGEN_001", "codegen: array index must be int")
     g.text = base + ".data[" + g.text + "]"
     g.rt = ety
     etag = ty_tag(g.c, ety)
@@ -3714,7 +3735,7 @@ def emit_slice_expr(g: Gen, e: int) -> Gen:
     if bty == -1 and g.rk == RK_STR():
         bty = g.c.t_str
     if ty_tag(g.c, bty) != TY_STR():
-        return gerr(g, "codegen: only a string can be sliced")
+        return gerr(g, "E_CODEGEN_001", "codegen: only a string can be sliced")
     g.used_str_seq = 1
     lo = "AX_NOLO"
     hi = "AX_NOHI"
@@ -3788,7 +3809,7 @@ def emit_lvalue(g: Gen, e: int) -> Gen:
     if t == N_VAR():
         name = node_sval(g.c.p, e)
         if local_idx(g, name) == -1:
-            return gerr(g, "codegen: unknown local '" + name + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: unknown local '" + name + "'")
         lt = local_tag(g, name)
         if ty_tag(g.c, lt) == TY_REF():
             g.text = "(*" + var_ref(g, name) + ")"
@@ -3815,7 +3836,7 @@ def emit_lvalue(g: Gen, e: int) -> Gen:
             g.rt = ety
             return g
         if ty_tag(g.c, bty) != TY_ARRAY():
-            return gerr(g, "codegen: indexing a non-array value")
+            return gerr(g, "E_CODEGEN_001", "codegen: indexing a non-array value")
         ety = ty_elem(g.c, bty)
         g = emit_expr(g, idx_e)
         if g.err == 1:
@@ -3834,11 +3855,11 @@ def emit_lvalue(g: Gen, e: int) -> Gen:
         fname = node_sval(g.c.p, e)
         fty = field_ty_idx(g.c, sname, fname)
         if fty == -1:
-            return gerr(g, "codegen: unknown field '" + fname + "' of '" + sname + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: unknown field '" + fname + "' of '" + sname + "'")
         g.text = base + "." + c_ident(g, fname)
         g.rt = fty
         return g
-    return gerr(g, "codegen: invalid assignment target")
+    return gerr(g, "E_CODEGEN_001", "codegen: invalid assignment target")
 
 # ---- array literals ----
 
@@ -3848,7 +3869,7 @@ def emit_array_lit(g: Gen, e: int) -> Gen:
         return emit_array_rep(g, e, rep)
     first = node_child(g.c.p, e)
     if first == -1:
-        return gerr(g, "codegen: empty array literal")
+        return gerr(g, "E_CODEGEN_001", "codegen: empty array literal")
     g = hint_expr(g, e)
     aty = g.rt
     if aty == -1 and g.arr_want != -1:
@@ -3860,7 +3881,7 @@ def emit_array_lit(g: Gen, e: int) -> Gen:
         g.c = c2
         aty = c2.r_ty
     elif aty == -1:
-        return gerr(g, "codegen: mixed element types in array literal")
+        return gerr(g, "E_CODEGEN_001", "codegen: mixed element types in array literal")
     else:
         ety = ty_elem(g.c, aty)
     g = reg_type(g, aty)
@@ -3900,7 +3921,7 @@ def emit_array_rep(g: Gen, e: int, count: int) -> Gen:
         else:
             ety = kind_ty(g, ek)
     if ety == -1:
-        return gerr(g, "codegen: cannot infer the repeated element type")
+        return gerr(g, "E_CODEGEN_001", "codegen: cannot infer the repeated element type")
     c2 = alloc_ty(g.c, TY_ARRAY(), ety, count, "")
     g.c = c2
     aty = c2.r_ty
@@ -4470,7 +4491,7 @@ def emit_call(g: Gen, e: int) -> Gen:
     if name == "todo":
         arg = node_child(g.c.p, e)
         if arg == -1 or node_child(g.c.p, arg) == -1:
-            return gerr(g, "codegen: typed hole lost its message")
+            return gerr(g, "E_CODEGEN_001", "codegen: typed hole lost its message")
         msg = node_sval(g.c.p, node_child(g.c.p, arg))
         ty = -1
         i = 0
@@ -4479,7 +4500,7 @@ def emit_call(g: Gen, e: int) -> Gen:
                 ty = vec_get(g.c.hole_ty, i)
             i = i + 1
         if ty == -1:
-            return gerr(g, "codegen: typed hole has no recorded type")
+            return gerr(g, "E_CODEGEN_001", "codegen: typed hole has no recorded type")
         g.used_todo = 1
         g.used_exit = 1
         line = vec_get(g.c.p.n_line, e)
@@ -4625,11 +4646,11 @@ def emit_call(g: Gen, e: int) -> Gen:
         a1 = node_child(g.c.p, e)
         a2 = node_next(g.c.p, a1)
         if a1 == -1 or a2 == -1 or node_next(g.c.p, a2) != -1:
-            return gerr(g, "codegen: " + name + " expects (dict, key)")
+            return gerr(g, "E_CODEGEN_001", "codegen: " + name + " expects (dict, key)")
         g = hint_expr(g, node_child(g.c.p, a1))
         dt = g.rt
         if dt == -1 or ty_tag(g.c, dt) != TY_DICT():
-            return gerr(g, "codegen: " + name + " on a non-dict")
+            return gerr(g, "E_CODEGEN_001", "codegen: " + name + " on a non-dict")
         val = ty_elem(g.c, dt)
         tok = type_token(g, val)
         g = emit_expr(g, node_child(g.c.p, a1))
@@ -4650,11 +4671,11 @@ def emit_call(g: Gen, e: int) -> Gen:
         a1 = node_child(g.c.p, e)
         a2 = node_next(g.c.p, a1)
         if a1 == -1 or a2 == -1 or node_next(g.c.p, a2) != -1:
-            return gerr(g, "codegen: " + name + " expects (set, element)")
+            return gerr(g, "E_CODEGEN_001", "codegen: " + name + " expects (set, element)")
         g = hint_expr(g, node_child(g.c.p, a1))
         st = g.rt
         if st == -1 or ty_tag(g.c, st) != TY_SET():
-            return gerr(g, "codegen: " + name + " on a non-set")
+            return gerr(g, "E_CODEGEN_001", "codegen: " + name + " on a non-set")
         elem = ty_elem(g.c, st)
         tok = type_token(g, elem)
         g = emit_expr(g, node_child(g.c.p, a1))
@@ -4679,7 +4700,7 @@ def emit_call(g: Gen, e: int) -> Gen:
         g = hint_expr(g, node_child(g.c.p, a1))
         st = g.rt
         if st == -1 or ty_tag(g.c, st) != TY_SET():
-            return gerr(g, "codegen: set_len on a non-set")
+            return gerr(g, "E_CODEGEN_001", "codegen: set_len on a non-set")
         g = emit_expr(g, node_child(g.c.p, a1))
         if g.err == 1:
             return g
@@ -4692,7 +4713,7 @@ def emit_call(g: Gen, e: int) -> Gen:
         g = hint_expr(g, node_child(g.c.p, a1))
         st = g.rt
         if st == -1 or ty_tag(g.c, st) != TY_SET():
-            return gerr(g, "codegen: set_clear on a non-set")
+            return gerr(g, "E_CODEGEN_001", "codegen: set_clear on a non-set")
         tok = type_token(g, ty_elem(g.c, st))
         g = emit_expr(g, node_child(g.c.p, a1))
         if g.err == 1:
@@ -4707,7 +4728,7 @@ def emit_call(g: Gen, e: int) -> Gen:
         g = hint_expr(g, node_child(g.c.p, a1))
         st = g.rt
         if st == -1 or ty_tag(g.c, st) != TY_SET():
-            return gerr(g, "codegen: " + name + " on a non-set")
+            return gerr(g, "E_CODEGEN_001", "codegen: " + name + " on a non-set")
         tok = type_token(g, ty_elem(g.c, st))
         fn = "ax_set_union"
         if name == "set_intersect":
@@ -4731,7 +4752,7 @@ def emit_call(g: Gen, e: int) -> Gen:
         g = hint_expr(g, inner)
         from = g.rt
         if from == -1:
-            return gerr(g, "codegen: cannot infer the type passed to " + name)
+            return gerr(g, "E_CODEGEN_001", "codegen: cannot infer the type passed to " + name)
         want = g.c.t_int
         if name == "to_float":
             want = g.c.t_float
@@ -4772,7 +4793,7 @@ def emit_call(g: Gen, e: int) -> Gen:
             return g
         if ft == TY_INT() and name == "to_int":
             return emit_expr(g, inner)
-        return gerr(g, "codegen: invalid " + name + "() conversion")
+        return gerr(g, "E_CODEGEN_001", "codegen: invalid " + name + "() conversion")
     if name == "to_bits" or name == "from_bits":
         g.used_bit_pun = 1
         a = node_child(g.c.p, e)
@@ -4890,7 +4911,7 @@ def emit_call(g: Gen, e: int) -> Gen:
             if g.rk == -1:
                 g.rk = RK_STRUCT()
             return g
-        return gerr(g, "codegen: call to undefined function '" + name + "'")
+        return gerr(g, "E_CODEGEN_001", "codegen: call to undefined function '" + name + "'")
     return emit_fn_call(g, e, fni)
 
 def emit_fn_call(g: Gen, e: int, fni: int) -> Gen:
@@ -4975,7 +4996,7 @@ def emit_methodcall(g: Gen, e: int) -> Gen:
         sname = ty_sname(g.c, rty)
         fni = sig_index(g.c, sname + "." + mname)
         if fni == -1:
-            return gerr(g, "codegen: method '" + mname + "' not found on struct '" + sname + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: method '" + mname + "' not found on struct '" + sname + "'")
         cname = as_string(vec_get(g.sig_cname, fni))
         text = cname + "(" + recv_text
         k = 0
@@ -4996,7 +5017,7 @@ def emit_methodcall(g: Gen, e: int) -> Gen:
         ti = trait_index(g.c, tname)
         row = trait_method_row(g.c, ti, mname)
         if row == -1:
-            return gerr(g, "codegen: trait '" + tname + "' has no method '" + mname + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: trait '" + tname + "' has no method '" + mname + "'")
         helper = "ax_call_" + c_ident(g, tname) + "_" + c_ident(g, mname)
         text = helper + "(" + recv_text
         k = 0
@@ -5012,7 +5033,7 @@ def emit_methodcall(g: Gen, e: int) -> Gen:
         g.rt = trait_method_ret(g.c, row)
         g.rk = ret_rk(g, g.rt)
         return g
-    return gerr(g, "codegen: cannot call method '" + mname + "' on a value of type " + ty_display(g.c, rty))
+    return gerr(g, "E_CODEGEN_001", "codegen: cannot call method '" + mname + "' on a value of type " + ty_display(g.c, rty))
 
 # codegen-side protocol method name for an overloadable binary operator
 def op_overload_name_c(op: int) -> string:
@@ -5064,7 +5085,7 @@ def emit_struct_lit(g: Gen, e: int, name: string) -> Gen:
     while a != -1 and g.err == 0:
         fname = node_sval(g.c.p, a)
         if fname == "":
-            return gerr(g, "codegen: unnamed argument in struct construction")
+            return gerr(g, "E_CODEGEN_001", "codegen: unnamed argument in struct construction")
         if first == 0:
             text = text + ", "
         first = 0
@@ -5134,7 +5155,7 @@ def emit_print(g: Gen, e: int) -> Gen:
 def emit_len(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     if a == -1 or node_next(g.c.p, a) != -1:
-        return gerr(g, "codegen: len expects exactly 1 argument")
+        return gerr(g, "E_CODEGEN_001", "codegen: len expects exactly 1 argument")
     g = emit_expr(g, node_child(g.c.p, a))
     if g.err == 1:
         return g
@@ -5154,12 +5175,12 @@ def emit_len(g: Gen, e: int) -> Gen:
         g.text = "(" + g.text + ")->len"
         g.rk = RK_INT()
         return g
-    return gerr(g, "codegen: len supports strings, arrays, dicts and sets")
+    return gerr(g, "E_CODEGEN_001", "codegen: len supports strings, arrays, dicts and sets")
 
 def emit_str(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     if a == -1 or node_next(g.c.p, a) != -1:
-        return gerr(g, "codegen: str expects exactly 1 argument")
+        return gerr(g, "E_CODEGEN_001", "codegen: str expects exactly 1 argument")
     g = emit_expr(g, node_child(g.c.p, a))
     if g.err == 1:
         return g
@@ -5179,7 +5200,7 @@ def emit_str(g: Gen, e: int) -> Gen:
         g.text = "((" + g.text + ") ? \"true\" : \"false\")"
         g.rk = RK_STR()
         return g
-    return gerr(g, "codegen: str supports int/float/bool/string")
+    return gerr(g, "E_CODEGEN_001", "codegen: str supports int/float/bool/string")
 
 # ---- f-string format specifiers ----
 
@@ -5204,12 +5225,12 @@ def fmt_register(g: Gen, key: string, sig: string, body: string) -> Gen:
 def emit_str_fmt(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     if a == -1 or node_next(g.c.p, a) == -1:
-        return gerr(g, "codegen: str_fmt expects (value, spec)")
+        return gerr(g, "E_CODEGEN_001", "codegen: str_fmt expects (value, spec)")
     spec_node = node_child(g.c.p, node_next(g.c.p, a))
     if node_next(g.c.p, spec_node) != -1:
-        return gerr(g, "codegen: str_fmt expects (value, spec)")
+        return gerr(g, "E_CODEGEN_001", "codegen: str_fmt expects (value, spec)")
     if node_tag(g.c.p, spec_node) != N_STR():
-        return gerr(g, "codegen: a non-literal str_fmt spec reached codegen")
+        return gerr(g, "E_CODEGEN_001", "codegen: a non-literal str_fmt spec reached codegen")
     spec_text = node_sval(g.c.p, spec_node)
     # emit the value first: registering its own helpers must keep first-use
     # order, exactly like the Rust emitter
@@ -5221,7 +5242,7 @@ def emit_str_fmt(g: Gen, e: int) -> Gen:
     if vk == RK_FLOAT():
         sp = fmt_parse_float(spec_text)
         if sp.ok == 0:
-            return gerr(g, "codegen: " + sp.msg)
+            return gerr(g, "E_CODEGEN_001", "codegen: " + sp.msg)
         if fmt_spec_is_plain(sp) == 1:
             g.used_str_f = 1
             g.text = "ax_str_f(" + val + ")"
@@ -5238,7 +5259,7 @@ def emit_str_fmt(g: Gen, e: int) -> Gen:
     if vk == RK_INT():
         sp = fmt_parse_int(spec_text)
         if sp.ok == 0:
-            return gerr(g, "codegen: " + sp.msg)
+            return gerr(g, "E_CODEGEN_001", "codegen: " + sp.msg)
         if fmt_spec_is_plain(sp) == 1:
             g.used_str_i = 1
             g.text = "ax_str_i(" + val + ")"
@@ -5265,19 +5286,19 @@ def emit_str_fmt(g: Gen, e: int) -> Gen:
         g.text = g.text + "(" + val + ")"
         g.rk = RK_STR()
         return g
-    return gerr(g, "codegen: str_fmt supports int and float only")
+    return gerr(g, "E_CODEGEN_001", "codegen: str_fmt supports int and float only")
 
 # ---- raw memory builtins ----
 
 def emit_mem_load(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     if a == -1 or node_next(g.c.p, a) != -1:
-        return gerr(g, "codegen: load expects exactly 1 argument")
+        return gerr(g, "E_CODEGEN_001", "codegen: load expects exactly 1 argument")
     g = emit_expr(g, node_child(g.c.p, a))
     if g.err == 1:
         return g
     if g.rk != RK_INT():
-        return gerr(g, "codegen: load address must be int")
+        return gerr(g, "E_CODEGEN_001", "codegen: load address must be int")
     g.used_raw = 1
     helper = "ax_load_i64"
     if node_sval(g.c.p, e) == "load_f64":
@@ -5292,7 +5313,7 @@ def emit_mem_load_u8(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     a2 = node_next(g.c.p, a)
     if a == -1 or a2 == -1 or node_next(g.c.p, a2) != -1:
-        return gerr(g, "codegen: load_u8 expects (base, offset)")
+        return gerr(g, "E_CODEGEN_001", "codegen: load_u8 expects (base, offset)")
     g = emit_expr(g, node_child(g.c.p, a))
     if g.err == 1:
         return g
@@ -5309,7 +5330,7 @@ def emit_mem_store(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     a2 = node_next(g.c.p, a)
     if a == -1 or a2 == -1 or node_next(g.c.p, a2) != -1:
-        return gerr(g, "codegen: store expects (address, value)")
+        return gerr(g, "E_CODEGEN_001", "codegen: store expects (address, value)")
     g = emit_expr(g, node_child(g.c.p, a))
     if g.err == 1:
         return g
@@ -5330,7 +5351,7 @@ def emit_mem_store_u8(g: Gen, e: int) -> Gen:
     a2 = node_next(g.c.p, a1)
     a3 = node_next(g.c.p, a2)
     if a1 == -1 or a2 == -1 or a3 == -1 or node_next(g.c.p, a3) != -1:
-        return gerr(g, "codegen: store_u8 expects (base, offset, value)")
+        return gerr(g, "E_CODEGEN_001", "codegen: store_u8 expects (base, offset, value)")
     g = emit_expr(g, node_child(g.c.p, a1))
     if g.err == 1:
         return g
@@ -5350,12 +5371,12 @@ def emit_mem_store_u8(g: Gen, e: int) -> Gen:
 def emit_as_string(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     if a == -1 or node_next(g.c.p, a) != -1:
-        return gerr(g, "codegen: as_string expects exactly 1 argument")
+        return gerr(g, "E_CODEGEN_001", "codegen: as_string expects exactly 1 argument")
     g = emit_expr(g, node_child(g.c.p, a))
     if g.err == 1:
         return g
     if g.rk != RK_INT():
-        return gerr(g, "codegen: as_string expects int")
+        return gerr(g, "E_CODEGEN_001", "codegen: as_string expects int")
     g.text = "((char*)(" + g.text + "))"
     g.rk = RK_STR()
     return g
@@ -5363,12 +5384,12 @@ def emit_as_string(g: Gen, e: int) -> Gen:
 def emit_as_ptr(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     if a == -1 or node_next(g.c.p, a) != -1:
-        return gerr(g, "codegen: as_ptr expects exactly 1 argument")
+        return gerr(g, "E_CODEGEN_001", "codegen: as_ptr expects exactly 1 argument")
     g = emit_expr(g, node_child(g.c.p, a))
     if g.err == 1:
         return g
     if g.rk != RK_STR():
-        return gerr(g, "codegen: as_ptr expects string")
+        return gerr(g, "E_CODEGEN_001", "codegen: as_ptr expects string")
     g.text = "((long long)(" + g.text + "))"
     g.rk = RK_INT()
     return g
@@ -5376,7 +5397,7 @@ def emit_as_ptr(g: Gen, e: int) -> Gen:
 def emit_addr_of(g: Gen, e: int) -> Gen:
     a = node_child(g.c.p, e)
     if a == -1 or node_next(g.c.p, a) != -1:
-        return gerr(g, "codegen: addr_of expects exactly 1 argument")
+        return gerr(g, "E_CODEGEN_001", "codegen: addr_of expects exactly 1 argument")
     target = node_child(g.c.p, a)
     g = emit_lvalue_or_expr(g, target)
     if g.err == 1:
@@ -5633,7 +5654,7 @@ def emit_fn(g: Gen, fni: int, node: int) -> Gen:
             k = k + 1
         kid = node_next(g.c.p, kid)
     if body == -1:
-        return gerr(g, "codegen: malformed function body")
+        return gerr(g, "E_CODEGEN_001", "codegen: malformed function body")
     if ty_tag(g.c, ret_ty) == TY_GENERATOR() and block_has_yield(g.c, body) == 1:
         return emit_gen_fn(g, fni, node, pnames, np, body, exit_label)
     # header + params
@@ -5776,7 +5797,7 @@ def emit_gen_fn(g: Gen, fni: int, node: int, pnames: Vec, np: int, body: int, ex
 # step function jumps straight to the label after this yield.
 def emit_yield(g: Gen, stmt: int, indent: int) -> Gen:
     if g.in_gen_frame == 0:
-        return gerr(g, "internal error: yield outside a generator at codegen")
+        return gerr(g, "E_INTERNAL_001", "internal error: yield outside a generator at codegen")
     ret_ty = vec_get(g.sig_ret, g.cur_fni)
     elem = ty_elem(g.c, ret_ty)
     ve = node_child(g.c.p, stmt)
@@ -5981,7 +6002,7 @@ def ensure_root(g: Gen, id: string) -> Gen:
         name = str_sub(id, 2, len(id))
         idx = dict_idx(g, name)
         if idx == -1:
-            return gerr(g, "codegen: unregistered dict type '" + name + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: unregistered dict type '" + name + "'")
         inner = vec_get(g.dict_inner, idx)
         # mark first: recursive aggregates are rejected by the checker, and a
         # repeated dependency must not recurse forever here
@@ -6007,7 +6028,7 @@ def ensure_root(g: Gen, id: string) -> Gen:
         name = str_sub(id, 2, len(id))
         idx = set_idx(g, name)
         if idx == -1:
-            return gerr(g, "codegen: unregistered set type '" + name + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: unregistered set type '" + name + "'")
         inner = vec_get(g.set_inner, idx)
         g.td_done = vec_push(g.td_done, as_ptr(id))
         g = ensure_ty(g, inner)
@@ -6035,7 +6056,7 @@ def ensure_root(g: Gen, id: string) -> Gen:
         name = str_sub(id, 2, len(id))
         idx = opt_idx(g, name)
         if idx == -1:
-            return gerr(g, "codegen: unregistered nullable type '" + name + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: unregistered nullable type '" + name + "'")
         inner = vec_get(g.opt_inner, idx)
         g.td_done = vec_push(g.td_done, as_ptr(id))
         g = ensure_ty(g, inner)
@@ -6048,7 +6069,7 @@ def ensure_root(g: Gen, id: string) -> Gen:
         tname = str_sub(id, 2, len(id))
         idx = tup_idx(g, tname)
         if idx == -1:
-            return gerr(g, "codegen: unregistered tuple type '" + tname + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: unregistered tuple type '" + tname + "'")
         tel = vec_get(g.tup_ty, idx)
         g.td_done = vec_push(g.td_done, as_ptr(id))
         k = 0
@@ -6086,7 +6107,7 @@ def ensure_root(g: Gen, id: string) -> Gen:
         name = str_sub(id, 2, len(id))
         idx = typedef_idx(g, name)
         if idx == -1:
-            return gerr(g, "codegen: unregistered array typedef '" + name + "'")
+            return gerr(g, "E_CODEGEN_001", "codegen: unregistered array typedef '" + name + "'")
         elem = vec_get(g.td_elem, idx)
         ln = vec_get(g.td_len, idx)
         g.td_done = vec_push(g.td_done, as_ptr(id))
@@ -6236,7 +6257,7 @@ def trait_defs_text(g: Gen) -> Gen:
                 mc = c_ident(g, mname)
                 fni = sig_index(g.c, sname + "." + mname)
                 if fni == -1:
-                    g = gerr(g, "internal error: trait impl method '" + sname + "." + mname + "' missing at codegen")
+                    g = gerr(g, "E_INTERNAL_001", "internal error: trait impl method '" + sname + "." + mname + "' missing at codegen")
                     g.text = out
                     return g
                 c_fn = as_string(vec_get(g.sig_cname, fni))
@@ -6318,7 +6339,7 @@ def gen_program(g: Gen) -> Gen:
     g = reg_all_types(g)
     main_fni = sig_index(c, "main")
     if main_fni == -1:
-        return gerr(g, "codegen: program has no 'main'")
+        return gerr(g, "E_CODEGEN_001", "codegen: program has no 'main'")
     # phase B: emit bodies (concrete then instances), collecting helper flags
     ch = node_child(c.p, root)
     while ch != -1 and g.err == 0:
@@ -7194,12 +7215,12 @@ def gen_emit_object(g: Gen, obj_path: string) -> Gen:
     if g.err == 1:
         return g
     if g.text == "":
-        return gerr(g, "codegen: no C text was generated")
+        return gerr(g, "E_CODEGEN_001", "codegen: no C text was generated")
     if len(obj_path) == 0:
-        return gerr(g, "codegen: empty object path")
+        return gerr(g, "E_CODEGEN_001", "codegen: empty object path")
     c_path = obj_path + ".c"
     if not write_file(c_path, g.text):
-        return gerr(g, "codegen: cannot write '" + c_path + "'")
+        return gerr(g, "E_INTERNAL_001", "codegen: cannot write '" + c_path + "'")
     args = vec_new()
     args = vec_push(args, as_ptr("-O" + str(g.opt_level)))
     # signed overflow is DEFINED as two's-complement wrap (unreleased, D3)
@@ -7210,7 +7231,7 @@ def gen_emit_object(g: Gen, obj_path: string) -> Gen:
     while i < g.extra_clang.len:
         a = as_string(vec_get(g.extra_clang, i))
         if not clang_arg_safe(a):
-            return gerr(g, "codegen: unsupported clang argument '" + a + "'")
+            return gerr(g, "E_CC_001", "codegen: unsupported clang argument '" + a + "'")
         args = vec_push(args, as_ptr(a))
         i = i + 1
     # automatic GC: inject the runtime header into this C compile (the emitted
@@ -7224,7 +7245,7 @@ def gen_emit_object(g: Gen, obj_path: string) -> Gen:
     if g.cpu != "":
         flag = clang_cpu_flag(g.cpu)
         if not clang_arg_safe(flag):
-            return gerr(g, "codegen: unsupported cpu '" + g.cpu + "'")
+            return gerr(g, "E_CC_001", "codegen: unsupported cpu '" + g.cpu + "'")
         args = vec_push(args, as_ptr(flag))
     args = vec_push(args, as_ptr("-c"))
     args = vec_push(args, as_ptr(c_path))
@@ -7232,6 +7253,5 @@ def gen_emit_object(g: Gen, obj_path: string) -> Gen:
     args = vec_push(args, as_ptr(obj_path))
     rc = run_process(g.clang_exe, args)
     if rc != 0:
-        g.err_stage = "cc"
-        return gerr(g, "codegen: clang failed on the generated C (kept at " + c_path + ", exit " + str(rc) + ")")
+        return gerr(g, "E_CC_001", "codegen: clang failed on the generated C (kept at " + c_path + ", exit " + str(rc) + ")")
     return g

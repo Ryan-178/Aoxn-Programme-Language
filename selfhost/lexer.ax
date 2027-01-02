@@ -328,6 +328,7 @@ struct LexState:
     error: int              # 0 / 1
     err_line: int
     err_col: int
+    err_code: string        # documented error code, E_LEX_001 for every lexical failure
     tok_line: int           # start of the token being scanned
     tok_col: int
     indents: Vec
@@ -350,6 +351,7 @@ def lex_state_new(src: string) -> LexState:
         error=0,
         err_line=0,
         err_col=0,
+        err_code="",
         tok_line=1,
         tok_col=1,
         indents=vec_push(vec_new(), 0),
@@ -529,6 +531,7 @@ def lex_all(st0: LexState) -> LexState:
                     if vec_get(st.indents, st.indents.len - 1) != indent:
                         st = emit(st, TK_ERROR(), 0, "unindent does not match any outer indentation level")
                         st.error = 1
+                        st.err_code = "E_LEX_001"
                 st.at_line_start = 0
                 # the first real token starts after the indentation
                 st.tok_line = st.line
@@ -577,6 +580,7 @@ def lex_all(st0: LexState) -> LexState:
                     if fc == -1:
                         st = emit(st, TK_ERROR(), 0, "unterminated f-string literal")
                         st.error = 1
+                        st.err_code = "E_LEX_001"
                         break
                     if fc == 34:
                         fstr_done = 1
@@ -618,6 +622,7 @@ def lex_all(st0: LexState) -> LexState:
                 if st.pos == dstart:
                     st = emit(st, TK_ERROR(), 0, "radix literal needs at least one digit")
                     st.error = 1
+                    st.err_code = "E_LEX_001"
                     break
                 rtext = str_slice(st.src, dstart, st.pos - dstart)
                 st = emit(st, TK_INT(), parse_radix(rtext, radix), rtext)
@@ -658,6 +663,7 @@ def lex_all(st0: LexState) -> LexState:
                 if sc == -1:
                     st = emit(st, TK_ERROR(), 0, "unterminated string literal")
                     st.error = 1
+                    st.err_code = "E_LEX_001"
                     break
                 if sc == 34:
                     st = bump(st)
@@ -680,6 +686,7 @@ def lex_all(st0: LexState) -> LexState:
                     else:
                         st = emit(st, TK_ERROR(), 0, "unknown escape sequence in string literal")
                         st.error = 1
+                        st.err_code = "E_LEX_001"
                         break
                     st = bump(st)
                 else:
@@ -706,6 +713,7 @@ def lex_all(st0: LexState) -> LexState:
             if st.paren_depth < 0:
                 st = emit(st, TK_ERROR(), 0, "unmatched closing bracket")
                 st.error = 1
+                st.err_code = "E_LEX_001"
                 break
             if c == 41:
                 st = emit(st, TK_RPAREN(), 0, "")
@@ -856,6 +864,7 @@ def lex_all(st0: LexState) -> LexState:
             continue
         st = emit(st, TK_ERROR(), 0, "unexpected character in input")
         st.error = 1
+        st.err_code = "E_LEX_001"
         break
 
     if st.error == 0:
@@ -871,6 +880,8 @@ def lex_all(st0: LexState) -> LexState:
     if st.error == 1:
         st.err_line = st.line
         st.err_col = st.col
+        if st.err_code == "":
+            st.err_code = "E_LEX_001"
     return st
 
 # the token-kind printer used by the demo / tests
