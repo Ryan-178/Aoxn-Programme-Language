@@ -724,13 +724,25 @@ impl<'a> Tc<'a> {
         try_depth: usize,
     ) -> Result<bool, Diag> {
         let mut guarantees_return = false;
+        let mut unreachable_after = false;
+        let empty_holes: HashMap<usize, Type> = HashMap::new();
         for stmt in &block.stmts {
-            if guarantees_return {
+            if unreachable_after {
                 let pos = stmt_pos(stmt);
-                return Err(self.err("E_TYPE_005", pos.line, pos.col, "unreachable statement after 'return' or a typed hole"));
+                return Err(self.err("E_TYPE_005", pos.line, pos.col, "unreachable statement after 'return'"));
             }
             self.check_stmt(stmt, f, scopes, loop_depth, try_depth)?;
-            guarantees_return = stmt_guarantees_return(stmt, try_depth, &self.hole_types);
+            if stmt_guarantees_return(stmt, try_depth, &self.hole_types) {
+                guarantees_return = true;
+            }
+            // A typed hole is a bottom VALUE: it traps only when execution
+            // reaches it at runtime. It satisfies all-paths-return, but it is
+            // not a compile-time unreachable barrier — later statements stay
+            // reachable and are still checked. Genuine control-flow exits
+            // (`return`/`raise`/all-exit branches) keep rejecting them.
+            if stmt_guarantees_return(stmt, try_depth, &empty_holes) {
+                unreachable_after = true;
+            }
         }
         Ok(guarantees_return)
     }

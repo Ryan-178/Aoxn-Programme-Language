@@ -744,17 +744,21 @@ compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`).
   <message>`, so `ok` stays `true`. A built-in `todo` call with a non-string
   argument or wrong arity is a `type` error (`E_TYPE_004`). In code generation
   a built-in `todo` compiles to a trap that prints `TODO: line <N>: <message>`
-  and exits with status `70`. Semantics of bottom/divergence: a built-in hole
-  is a diverging (bottom) expression whose evaluation never returns. At
-  statement level — an expression statement, or a `let`/assignment whose
-  direct right-hand side is the hole — it therefore satisfies the
-  all-paths-return analysis and terminates the block, so any following
-  statement is rejected as unreachable (`E_TYPE_005`); a hole nested inside a
-  larger expression (for example `return f(todo("x"))`) is typed at the
-  expected type of that position and still traps at runtime. Both the Rust
-  and selfhost drivers implement the same built-in identity rule, warning,
-  reachability semantics and C output. Evidence: `src/typecheck.rs`,
-  `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
+  and exits with status `70`. Semantics of bottom: a built-in hole is a
+  bottom **value** whose evaluation traps when execution reaches it at
+  runtime. A bare `todo("...")` statement satisfies the all-paths-return
+  analysis (as does a `let`/assignment whose direct right-hand side is the
+  hole), so `def f() -> int: todo("x")` is accepted; however, a statement-level
+  hole is **not** a compile-time unreachable barrier — following statements
+  remain reachable and are still type-checked (the trap happens only at
+  runtime when control reaches the hole). Only real control-flow exits such
+  as `return`/`raise` reject a following statement as unreachable
+  (`E_TYPE_005`, message `unreachable statement after 'return'`). A hole
+  nested inside a larger expression (for example `return f(todo("x"))`) is
+  typed at the expected type of that position and still traps at runtime.
+  Both the Rust and selfhost drivers implement the same built-in identity
+  rule, warning, reachability semantics and C output. Evidence:
+  `src/typecheck.rs`, `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
 
 ## Raw memory (unsafe, for the standard library and systems code)
 
