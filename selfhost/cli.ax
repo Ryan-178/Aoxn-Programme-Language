@@ -375,6 +375,10 @@ def cli_opt_string(o: CliOpts) -> string:
     while i < o.libdirs.len:
         s = s + as_string(vec_get(o.libdirs, i)) + ";"
         i = i + 1
+    # GC runtime injection changes the OBJECT (mirrors src/main.rs cache key):
+    # both the off switch and an alternate header path are build identity.
+    s = s + "|nogc=" + env_str("AOXN_NO_GC", "")
+    s = s + "|gcrt=" + env_str("AOXN_GC_RUNTIME", "")
     return s
 
 def cli_cache_key(source: string, o: CliOpts) -> string:
