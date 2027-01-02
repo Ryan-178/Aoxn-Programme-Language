@@ -210,12 +210,13 @@ fn link_failure_carries_documented_code() {
 fn cc_stage_failure_carries_documented_code() {
     let s = Scratch::new("cc");
     let f = s.write("ok.ax", "def main() -> int:\n    return 0\n");
-    // An empty PATH means no clang can be found: the C backend reports its own
-    // stage (`cc`), distinct from a link failure.
-    let empty = s.0.join("empty-bin");
-    std::fs::create_dir_all(&empty).expect("empty bin");
-    let empty_s = empty.to_string_lossy().into_owned();
-    let envs = [("PATH", empty_s.as_str())];
+    // Point AOXN_CLANG at a plain non-executable file (the `.ax` source
+    // itself). `find_clang` accepts any existing file, then spawning it fails:
+    // the C backend reports its own stage (`cc`), distinct from a link
+    // failure. Unlike an empty PATH this cannot fall back to a bundled/system
+    // clang on macOS or Windows.
+    let fake = f.to_string_lossy().into_owned();
+    let envs = [("AOXN_CLANG", fake.as_str())];
     let out = s.0.join("out-bin");
     let f_s = f.to_string_lossy().into_owned();
     let out_s = out.to_string_lossy().into_owned();
