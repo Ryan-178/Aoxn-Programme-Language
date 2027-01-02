@@ -133,7 +133,7 @@ pub fn parse(file: u32, src: &str) -> Result<Program, Diag> {
 
 impl Parser {
     fn err(&self, t: Token, msg: impl Into<String>) -> Diag {
-        Diag::at("parse", self.file, t.line, t.col, msg)
+        Diag::at("parse", self.file, t.line, t.col, "E_PARSE_001", msg)
     }
 
     fn err_here(&self, msg: impl Into<String>) -> Diag {

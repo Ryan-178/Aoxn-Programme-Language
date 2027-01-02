@@ -76,6 +76,7 @@ struct LoadState:
     err_col: int
     err_file: string
     err_raw: string
+    err_code: string
     n_imports: int
 
 def load_new() -> LoadState:
@@ -100,6 +101,7 @@ def load_new() -> LoadState:
         err_col=0,
         err_file="",
         err_raw="",
+        err_code="",
         n_imports=0,
     )
     ls.p = new_node(ls.p, N_BLOCK(), "program", 0)
@@ -112,17 +114,19 @@ def load_err(ls: LoadState, msg: string) -> LoadState:
         ls.err = 1
         ls.errmsg = msg
         ls.err_stage = "io"
+        ls.err_code = "E_IO_001"
         ls.err_line = 0
         ls.err_col = 0
         ls.err_file = ""
         ls.err_raw = msg
     return ls
 
-def load_err_at(ls: LoadState, stage: string, file: string, line: int, col: int, raw: string, msg: string) -> LoadState:
+def load_err_at(ls: LoadState, stage: string, code: string, file: string, line: int, col: int, raw: string, msg: string) -> LoadState:
     if ls.err == 0:
         ls.err = 1
         ls.errmsg = msg
         ls.err_stage = stage
+        ls.err_code = code
         ls.err_line = line
         ls.err_col = col
         ls.err_file = file
@@ -211,13 +215,13 @@ def ls_file_set(ls: LoadState, node: int, path: string) -> LoadState:
 def ls_splice_source(ls: LoadState, src: string, path: string) -> LoadState:
     lx = lex_all(lex_state_new(src))
     if lx.error == 1:
-        return load_err_at(ls, "parse", path, lx.err_line, lx.err_col, lex_error_msg(lx), path + ": " + lex_error_msg(lx))
+        return load_err_at(ls, "lex", "E_LEX_001", path, lx.err_line, lx.err_col, lex_error_msg(lx), path + ": " + lex_error_msg(lx))
     ls.p.st = lx
     ls.p.idx = 0
     ls.p.err = 0
     ls.p = parse_program(ls.p)
     if ls.p.err == 1:
-        return load_err_at(ls, "parse", path, ls.p.err_line, ls.p.err_col, ls.p.errmsg, path + ": " + ls.p.errmsg)
+        return load_err_at(ls, "parse", "E_PARSE_001", path, ls.p.err_line, ls.p.err_col, ls.p.errmsg, path + ": " + ls.p.errmsg)
     root = ls.p.root
     ch = node_child(ls.p, root)
     while ch != -1:
@@ -308,7 +312,7 @@ def load_file(ls: LoadState, path: string) -> LoadState:
     if ls.err == 1:
         return ls
     if path_in(ls.stack, path) == 1:
-        return load_err_at(ls, "io", path, 0, 0, "circular import involving '" + path + "'", "circular import involving '" + path + "'")
+        return load_err_at(ls, "io", "E_IO_001", path, 0, 0, "circular import involving '" + path + "'", "circular import involving '" + path + "'")
     if path_in(ls.files, path) == 1:
         return ls
     ls.files = vec_push(ls.files, as_ptr(path))
@@ -321,7 +325,7 @@ def load_file(ls: LoadState, path: string) -> LoadState:
         rs_src = read_file(path)
         if rs_src == "":
             ls.stack = vec_pop(ls.stack)
-            return load_err_at(ls, "io", path, 0, 0, "cannot open '" + path + "'", "cannot open '" + path + "'")
+            return load_err_at(ls, "io", "E_IO_001", path, 0, 0, "cannot open '" + path + "'", "cannot open '" + path + "'")
         gen = rs_scan(rs_src)
         if gen != "":
             ls = ls_splice_source(ls, gen, path)
@@ -332,16 +336,16 @@ def load_file(ls: LoadState, path: string) -> LoadState:
         return ls
     src = read_file(path)
     if src == "":
-        return load_err_at(ls, "io", path, 0, 0, "cannot open '" + path + "'", "cannot open '" + path + "'")
+        return load_err_at(ls, "io", "E_IO_001", path, 0, 0, "cannot open '" + path + "'", "cannot open '" + path + "'")
     lx = lex_all(lex_state_new(src))
     if lx.error == 1:
-        return load_err_at(ls, "lex", path, lx.err_line, lx.err_col, lex_error_msg(lx), path + ": " + lex_error_msg(lx))
+        return load_err_at(ls, "lex", "E_LEX_001", path, lx.err_line, lx.err_col, lex_error_msg(lx), path + ": " + lex_error_msg(lx))
     ls.p.st = lx
     ls.p.idx = 0
     ls.p.err = 0
     ls.p = parse_program(ls.p)
     if ls.p.err == 1:
-        return load_err_at(ls, "parse", path, ls.p.err_line, ls.p.err_col, ls.p.errmsg, path + ": " + ls.p.errmsg)
+        return load_err_at(ls, "parse", "E_PARSE_001", path, ls.p.err_line, ls.p.err_col, ls.p.errmsg, path + ": " + ls.p.errmsg)
     file_root = ls.p.root
     ch = node_child(ls.p, file_root)
     while ch != -1 and ls.err == 0:
@@ -349,7 +353,7 @@ def load_file(ls: LoadState, path: string) -> LoadState:
         if node_tag(ls.p, ch) == N_IMPORT():
             imp = node_child(ls.p, ch)
             if imp == -1:
-                return load_err(ls, path + ": malformed import")
+                return load_err_at(ls, "parse", "E_PARSE_001", path, 0, 0, "malformed import", path + ": malformed import")
             rel = node_sval(ls.p, imp)
             tgt = resolve_import(path, rel)
             kind = node_ival(ls.p, ch)

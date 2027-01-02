@@ -344,6 +344,7 @@ struct PState:
     errmsg: string
     err_line: int
     err_col: int
+    err_code: string        # documented error code, E_PARSE_001 for every parser failure
     root: int
     res_node: int
     res_vec: Vec
@@ -368,6 +369,7 @@ def parser_new(st: LexState) -> PState:
         errmsg="",
         err_line=0,
         err_col=0,
+        err_code="",
         root=-1,
         res_node=-1,
         res_vec=vec_new(),
@@ -475,6 +477,7 @@ def perr(p: PState, msg: string) -> PState:
     if p.err == 0:
         p.err = 1
         p.errmsg = msg
+        p.err_code = "E_PARSE_001"
         p.err_line = ppos_line(p)
         p.err_col = ppos_col(p)
     return p
@@ -895,6 +898,7 @@ def parse_fn(p: PState, is_extern: int) -> PState:
                 if p.err == 0:
                     p.err = 1
                     p.errmsg = "the `where` constraint names '" + tpname + "', which is not a type parameter of this function"
+                    p.err_code = "E_PARSE_001"
                     p.err_line = decl_line
                     p.err_col = decl_col
                 p.res_node = n

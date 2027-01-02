@@ -723,19 +723,29 @@ compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`).
 - **Warnings are part of the contract (v0.42.0)**: the compiler can report
   diagnostics that do not fail a build (`W001` unused variable). They go to
   stderr as text, or into the `warnings` array of the `--json` report.
-- `todo(message: string)` (v0.56.0) — a typed hole: a placeholder expression
-  whose type is the **expected type** of its position (the annotated binding,
-  parameter, return type, or `int` when no expectation exists; a statement in
-  a non-void function takes the function's return type, in a void function
-  `void`). `check` succeeds and emits one warning per hole with code `W002` and
-  the message `typed hole (expected <T>): <message>`, so `ok` stays `true`.
-  A `todo` call with a non-string argument, wrong arity or wrong expected
-  context is a `type` error. In code generation a `todo` compiles to a trap
-  that prints `TODO: line <N>: <message>` and exits with status `70`; the hole
-  is a bottom value, so it satisfies the all-paths-return analysis and code
-  after a `todo` statement remains reachable. Both the Rust and selfhost
-  drivers implement the same warning and C output. Evidence:
-  `src/typecheck.rs`, `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
+- `todo(message: string)` (v0.56.0) — a typed hole: a built-in placeholder
+  expression whose type is the **expected type** of its position (the
+  annotated binding, parameter, return type, or `int` when no expectation
+  exists; a statement in a non-void function takes the function's return type,
+  in a void function `void`). Only the built-in constructor has hole
+  semantics: a user-defined function/generic/type named `todo`, or a
+  local/parameter shadowing the name, is an ordinary callable and receives no
+  `W002` warning or trap. `check` succeeds and emits one warning per built-in
+  hole with code `W002` and the message `typed hole (expected <T>):
+  <message>`, so `ok` stays `true`. A built-in `todo` call with a non-string
+  argument or wrong arity is a `type` error (`E_TYPE_004`). In code generation
+  a built-in `todo` compiles to a trap that prints `TODO: line <N>: <message>`
+  and exits with status `70`. Semantics of bottom/divergence: a built-in hole
+  is a diverging (bottom) expression whose evaluation never returns. At
+  statement level — an expression statement, or a `let`/assignment whose
+  direct right-hand side is the hole — it therefore satisfies the
+  all-paths-return analysis and terminates the block, so any following
+  statement is rejected as unreachable (`E_TYPE_005`); a hole nested inside a
+  larger expression (for example `return f(todo("x"))`) is typed at the
+  expected type of that position and still traps at runtime. Both the Rust
+  and selfhost drivers implement the same built-in identity rule, warning,
+  reachability semantics and C output. Evidence: `src/typecheck.rs`,
+  `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
 
 ## Raw memory (unsafe, for the standard library and systems code)
 
@@ -2105,9 +2115,11 @@ Each `<Diag>` object has exactly these fields:
 Every error diagnostic carries a stable, non-null `code` of the form
 `E_<SUBSYS>_<NNN>`. Codes are **added, never renamed**: a diagnostic that is
 reclassified keeps the old code valid in the table, and new categories append
-new numbers. Classification is derived from the pipeline `stage` plus stable
-message keywords; an unrecognized message falls back to that stage's OTHER
-bucket, so a new or unexpected diagnostic can never serialize as `"code":null`.
+new numbers. Each diagnostic emission point carries its documented code
+explicitly: the code is chosen by trigger category at the call site, never
+inferred from the message wording. A diagnostic therefore always serializes
+with a documented code rather than `"code":null`; message prose is unstable
+(see [Stable identifiers vs prose](#stable-identifiers-vs-prose)).
 
 | Code | Stage | Trigger category | Description |
 |---|---|---|---|
@@ -2148,7 +2160,7 @@ Warning codes:
   report a column off by one for the documented edges (see
   [selfhost notes](selfhost.md)). Every error carries a documented non-null
   code; a caller should not tolerate `null` in `code`.
-- Evidence: `src/lib.rs::Diag` / `classify_error`, `src/typecheck.rs` (W001),
+- Evidence: `src/lib.rs::Diag` (every emission point passes its explicit `code`), `src/typecheck.rs` (W001),
   `tests/tooling_contract.rs` (schema field presence and `ok` true/false pins),
   `tests/error_codes.rs` (code non-null, in-table and determinism pins).
 

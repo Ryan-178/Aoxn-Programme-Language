@@ -3895,7 +3895,7 @@ fn warning_json_has_a_severity_and_a_code() {
     assert!(json.contains("\"severity\":\"warning\""), "{json}");
     assert!(json.contains("\"code\":\"W001\""), "{json}");
     // errors and warnings live in separate arrays
-    let e = aoxn::Diag::at("type", u32::MAX, 1, 1, "boom");
+    let e = aoxn::Diag::at("type", u32::MAX, 1, 1, "E_TYPE_008", "boom");
     let json = aoxn::report_to_json(&[e], &[aoxn::Diag::warn("type", u32::MAX, 2, 2, "W001", "w")]);
     assert!(json.contains("\"ok\":false"), "{json}");
     assert_eq!(json.matches("\"severity\":\"error\"").count(), 1, "{json}");

@@ -3748,8 +3748,8 @@ impl<'a> GenC<'a> {
 /// hint", or a struct in arithmetic for clang to reject). Mirrored by
 /// `c_block_returns_all` in `selfhost/codegen.ax`, which now calls the
 /// self-hosted checker's `block_returns_all` the same way.
-fn block_returns_all(block: &Block) -> bool {
-    crate::typecheck::block_returns_all(block)
+fn block_returns_all(block: &Block, holes: &HashMap<usize, Type>) -> bool {
+    crate::typecheck::block_returns_all(block, holes)
 }
 
 /// the codegen mirror of the checker's `narrow_target`: does this
@@ -4597,7 +4597,7 @@ fn block_returns_all(block: &Block) -> bool {
                     }
                     None => self.emit_block(then_block, indent + 1)?,
                 }
-                let then_exits = Self::block_returns_all(then_block);
+                let then_exits = Self::block_returns_all(then_block, self.hole_types);
                 match else_block {
                     Some(eb) => {
                         self.line(indent, "} else {");
@@ -6035,16 +6035,11 @@ fn block_returns_all(block: &Block) -> bool {
         // typed hole: emit a runtime trap that names the source line, then a
         // zero value of the expected type so the surrounding C stays typed.
         // The trap never returns; exit status 70 marks "unimplemented".
-        if name == "todo" {
+        if let Some(ty) = self.hole_types.get(&node).cloned() {
             let msg = match args.first().map(|a| &a.value) {
                 Some(Expr::Str(s, _)) => s.clone(),
                 _ => return Err("internal error: todo() argument was not checked".into()),
             };
-            let ty = self
-                .hole_types
-                .get(&node)
-                .cloned()
-                .ok_or_else(|| "internal error: typed hole has no recorded type".to_string())?;
             self.used_todo = true;
             self.used_exit = true;
             if ty == Type::Void {
@@ -7142,12 +7137,12 @@ if matches!(op, Is | IsNot) {
     }
 
     fn hint(&mut self, expr: &Expr) -> Result<Type, String> {
+        // only a call recorded by the typechecker as a BUILT-IN hole is a
+        // typed hole; a user function named `todo` is an ordinary call.
+        if let Some(ty) = self.hole_types.get(&(expr as *const Expr as usize)) {
+            return Ok(ty.clone());
+        }
         match expr {
-            Expr::Call { name, .. } if name == "todo" => self
-                .hole_types
-                .get(&(expr as *const Expr as usize))
-                .cloned()
-                .ok_or_else(|| "internal error: typed hole has no recorded type".to_string()),
             Expr::Cast { to, .. } => Ok(to.clone()),
             Expr::SizeOf { .. } => Ok(Type::Int),
             Expr::Lambda { .. } => self
