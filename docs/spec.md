@@ -746,19 +746,39 @@ compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`).
   a built-in `todo` compiles to a trap that prints `TODO: line <N>: <message>`
   and exits with status `70`. Semantics of bottom: a built-in hole is a
   bottom **value** whose evaluation traps when execution reaches it at
-  runtime. A bare `todo("...")` statement satisfies the all-paths-return
-  analysis (as does a `let`/assignment whose direct right-hand side is the
-  hole), so `def f() -> int: todo("x")` is accepted; however, a statement-level
-  hole is **not** a compile-time unreachable barrier — following statements
-  remain reachable and are still type-checked (the trap happens only at
-  runtime when control reaches the hole). Only real control-flow exits such
-  as `return`/`raise` reject a following statement as unreachable
-  (`E_TYPE_005`, message `unreachable statement after 'return'`). A hole
-  nested inside a larger expression (for example `return f(todo("x"))`) is
-  typed at the expected type of that position and still traps at runtime.
-  Both the Rust and selfhost drivers implement the same built-in identity
-  rule, warning, reachability semantics and C output. Evidence:
-  `src/typecheck.rs`, `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
+  runtime. Bottom **necessarily-diverges** propagates through expressions:
+  an expression diverges when evaluating it necessarily reaches a hole — a
+  hole itself, any strict operand/argument/receiver/index/field/slice/cast
+  or container element, an `if` condition, or all arms of a conditional
+  expression. It does not propagate into a `lambda` body (not evaluated at
+  creation), through a short-circuited `and`/`or` right operand unless the
+  left operand is statically `true` (for `and`) / `false` (for `or`), or out
+  of one arm only of an `if` expression (`false and todo("x")` and
+  `true or todo("x")` therefore do **not** diverge; `true and todo("x")` and
+  `false or todo("x")` do). A statement diverges when every path through it
+  exits or necessarily evaluates bottom: a hole in an expression statement,
+  `let`/assignment/multi-let RHS (or an assignment target/index), a bare
+  `return`/uncaught `raise`, a `with` resource/body, a `match` whose
+  scrutinee diverges or all arms diverge, a loop whose condition/iterable
+  diverges, or an `if` whose condition diverges or whose then **and** else
+  arms both diverge (a single arm without `else` does not diverge, because
+  the false path continues). All-paths-return is satisfied by a necessarily
+  diverging final statement: `def f() -> int: todo("x")`,
+  `y = todo("x") + 1`, `print(todo("x"))`, and
+  `if c: todo("x") else: todo("y")` are accepted, while
+  `def f(c: bool) -> int: if c: todo("x")` is still rejected (`E_TYPE_005`,
+  the false path does not return). A hole operand adopts its expected type
+  from context (bool for `and`/`or`/`not`, otherwise the other operand's
+  type), so the `W002` warning names that type. A statement whose expression
+  necessarily diverges due to a hole is nevertheless **not** a compile-time
+  unreachable barrier — following statements remain reachable and are still
+  type-checked (the trap happens only at runtime when control reaches the
+  hole). Only real control-flow exits such as `return`/`raise` reject a
+  following statement as unreachable (`E_TYPE_005`, message `unreachable
+  statement after 'return'`). Both the Rust and selfhost drivers implement
+  the same built-in identity rule, warning, divergence/reachability
+  semantics and C output. Evidence: `src/typecheck.rs`,
+  `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
 
 ## Raw memory (unsafe, for the standard library and systems code)
 

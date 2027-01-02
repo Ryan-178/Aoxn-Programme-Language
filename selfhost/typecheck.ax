@@ -1934,13 +1934,117 @@ def block_has_yield(c: CState, block: int) -> int:
         st = node_next(c.p, st)
     return 0
 
+# Constant boolean value of an expression when syntactically known; used
+# only for `and`/`or` short-circuit divergence analysis.
+# Returns -1 unknown, 0 false, 1 true.
+def expr_const_bool(c: CState, e: int) -> int:
+    if e == -1:
+        return -1
+    t = node_tag(c.p, e)
+    if t == N_BOOL():
+        if node_ival(c.p, e) == 1:
+            return 1
+        return 0
+    if t == N_UNARY() and node_ival(c.p, e) == OP_NOT():
+        b = expr_const_bool(c, node_child(c.p, e))
+        if b == -1:
+            return -1
+        return 1 - b
+    return -1
+
+# True when evaluating this expression NECESSARILY reaches a recorded typed
+# hole (bottom) and therefore diverges (traps) before producing a value.
+# Bottom propagates through every strict subexpression, but not into lambda
+# bodies, not through short-circuited and/or operands unless the left side is
+# statically known to evaluate the right, and not out of one arm of a
+# conditional expression (all arms must diverge; a diverging condition alone
+# is enough).
+def expr_diverges(c: CState, e: int) -> int:
+    if e == -1:
+        return 0
+    if node_is_hole(c, e) == 1:
+        return 1
+    t = node_tag(c.p, e)
+    if t == N_INT() or t == N_FLOAT() or t == N_STR() or t == N_BOOL() or t == N_NONE() or t == N_VAR() or t == N_SIZEOF() or t == N_LAMBDA():
+        return 0
+    if t == N_IFEXP():
+        then_n = node_child(c.p, e)
+        cond_n = node_next(c.p, then_n)
+        else_n = node_next(c.p, cond_n)
+        if expr_diverges(c, cond_n) == 1:
+            return 1
+        if expr_diverges(c, then_n) == 1 and expr_diverges(c, else_n) == 1:
+            return 1
+        return 0
+    if t == N_BINARY():
+        op = node_ival(c.p, e)
+        lhs = node_child(c.p, e)
+        rhs = node_next(c.p, lhs)
+        if expr_diverges(c, lhs) == 1:
+            return 1
+        if op == OP_AND():
+            if expr_const_bool(c, lhs) == 1:
+                return expr_diverges(c, rhs)
+            return 0
+        if op == OP_OR():
+            if expr_const_bool(c, lhs) == 0:
+                return expr_diverges(c, rhs)
+            return 0
+        return expr_diverges(c, rhs)
+    if t == N_UNARY() or t == N_REF() or t == N_FIELDACCESS():
+        return expr_diverges(c, node_child(c.p, e))
+    if t == N_CAST():
+        return expr_diverges(c, node_child(c.p, e))
+    if t == N_COMP():
+        # The source is always evaluated; the element/key/filter only run if
+        # there is at least one element.
+        return expr_diverges(c, node_child(c.p, e))
+    if t == N_CALL() or t == N_METHODCALL() or t == N_ARG() or t == N_INDEX() or t == N_SLICE() or t == N_ARRAYLIT() or t == N_DICTLIT() or t == N_DICTENTRY() or t == N_SETLIT() or t == N_TUPLIT():
+        ch = node_child(c.p, e)
+        while ch != -1:
+            if expr_diverges(c, ch) == 1:
+                return 1
+            ch = node_next(c.p, ch)
+        return 0
+    return 0
+
+# Does this statement's evaluated expression necessarily reach a bottom?
+def stmt_expr_diverges(c: CState, stmt: int) -> int:
+    t = node_tag(c.p, stmt)
+    if t == N_EXPRSTMT():
+        return expr_diverges(c, node_child(c.p, stmt))
+    if t == N_LET():
+        if node_ival(c.p, stmt) == 1:
+            ann = node_child(c.p, stmt)
+            return expr_diverges(c, node_next(c.p, ann))
+        return expr_diverges(c, node_child(c.p, stmt))
+    if t == N_ASSIGN():
+        target = node_child(c.p, stmt)
+        value = node_next(c.p, target)
+        if expr_diverges(c, target) == 1:
+            return 1
+        return expr_diverges(c, value)
+    if t == N_MULTILET():
+        nnames = node_ival(c.p, stmt)
+        ch = node_child(c.p, stmt)
+        i = 0
+        while i < nnames and ch != -1:
+            ch = node_next(c.p, ch)
+            i = i + 1
+        return expr_diverges(c, ch)
+    if t == N_RAISE() or t == N_YIELD() or t == N_WITH():
+        return expr_diverges(c, node_child(c.p, stmt))
+    return 0
+
+# True if control flow cannot continue past this statement. A statement
+# diverges when every path through it either exits (`return`/uncaught
+# `raise`), necessarily evaluates to a bottom typed hole, or is a compound
+# statement all of whose arms diverge.
 def stmt_guarantees_return(c: CState, stmt: int, try_depth: int) -> int:
     t = node_tag(c.p, stmt)
-    if t == N_RETURN():
+    if stmt_expr_diverges(c, stmt) == 1:
         return 1
-    # a built-in typed hole traps at runtime: expression statement, let
-    # initializer and assignment RHS all end the path.
-    if stmt_is_hole(c, stmt) == 1:
+    if t == N_RETURN():
         return 1
     if t == N_RAISE():
         # inside a try body a raise lands in that try's handler
@@ -1958,17 +2062,21 @@ def stmt_guarantees_return(c: CState, stmt: int, try_depth: int) -> int:
             return 0
         return block_returns_all(c, handler, 0)
     if t == N_IF():
-        then_b = node_child(c.p, stmt)
-        then_b = node_next(c.p, then_b)
-        c2 = c
+        cond = node_child(c.p, stmt)
+        if expr_diverges(c, cond) == 1:
+            return 1
+        then_b = node_next(c.p, cond)
         else_b = node_next(c.p, then_b)
-        if block_returns_all(c2, then_b, 0) == 0:
+        if block_returns_all(c, then_b, 0) == 0:
             return 0
         if else_b == -1:
             return 0
-        return block_returns_all(c2, else_b, 0)
+        return block_returns_all(c, else_b, 0)
     if t == N_MATCH():
-        arm = node_next(c.p, node_child(c.p, stmt))
+        scrut = node_child(c.p, stmt)
+        if expr_diverges(c, scrut) == 1:
+            return 1
+        arm = node_next(c.p, scrut)
         while arm != -1:
             body = match_arm_body(c, arm)
             if block_returns_all(c, body, try_depth) == 0:
@@ -1976,8 +2084,25 @@ def stmt_guarantees_return(c: CState, stmt: int, try_depth: int) -> int:
             arm = node_next(c.p, arm)
         return 1
     if t == N_WITH():
-        body = node_next(c.p, node_child(c.p, stmt))
+        res = node_child(c.p, stmt)
+        body = node_next(c.p, res)
+        if expr_diverges(c, res) == 1:
+            return 1
         return block_returns_all(c, body, 0)
+    if t == N_WHILE():
+        return expr_diverges(c, node_child(c.p, stmt))
+    if t == N_FOR():
+        last = -1
+        ch = node_child(c.p, stmt)
+        while ch != -1:
+            last = ch
+            ch = node_next(c.p, ch)
+        ch = node_child(c.p, stmt)
+        while ch != -1 and ch != last:
+            if expr_diverges(c, ch) == 1:
+                return 1
+            ch = node_next(c.p, ch)
+        return 0
     return 0
 
 # Same as stmt_guarantees_return but ignoring typed holes: used only for the
@@ -2026,46 +2151,11 @@ def stmt_blocks_after(c: CState, stmt: int, try_depth: int) -> int:
         return block_blocks_after(c, body, 0)
     return 0
 
-# every path through the block ends in a return or a raise -- asked of the
-# body of a `try`, where a raise lands in that try's own handler
+# Every path through the block ends in an exit (a return, a raise, or a
+# necessarily-diverging bottom expression) -- asked of the body of a `try`,
+# where a raise lands in that try's own handler.
 def block_ends_in_exit(c: CState, block: int) -> int:
-    st = node_child(c.p, block)
-    while st != -1:
-        if stmt_ends_in_exit(c, st) == 1:
-            return 1
-        st = node_next(c.p, st)
-    return 0
-
-def stmt_ends_in_exit(c: CState, stmt: int) -> int:
-    t = node_tag(c.p, stmt)
-    if t == N_RETURN() or t == N_RAISE():
-        return 1
-    if stmt_is_hole(c, stmt) == 1:
-        return 1
-    if t == N_IF():
-        then_b = node_child(c.p, stmt)
-        then_b = node_next(c.p, then_b)
-        if block_ends_in_exit(c, then_b) == 0:
-            return 0
-        else_b = node_next(c.p, then_b)
-        if else_b == -1:
-            return 0
-        return block_ends_in_exit(c, else_b)
-    if t == N_TRY():
-        body = node_child(c.p, stmt)
-        if block_ends_in_exit(c, body) == 0:
-            return 0
-        handler = node_next(c.p, body)
-        return block_ends_in_exit(c, handler)
-    if t == N_MATCH():
-        arm = node_next(c.p, node_child(c.p, stmt))
-        while arm != -1:
-            body = match_arm_body(c, arm)
-            if block_ends_in_exit(c, body) == 0:
-                return 0
-            arm = node_next(c.p, arm)
-        return 1
-    return 0
+    return block_returns_all(c, block, 0)
 
 # ---- statements ----
 
@@ -3303,16 +3393,54 @@ def check_binary(c: CState, e: int) -> CState:
     op = node_ival(c.p, e)
     lhs = node_child(c.p, e)
     rhs = node_next(c.p, lhs)
-    c = check_expr(c, lhs)
-    if c.err == 1:
-        return c
-    lt = c.r_ty
-    lname = ty_display(c, lt)
-    c = check_expr(c, rhs)
-    if c.err == 1:
-        return c
-    rt = c.r_ty
-    rname = ty_display(c, rt)
+    # A bottom `todo(...)` operand takes its expected type from the operator:
+    # bool operands for and/or, otherwise the other operand's type.
+    lhs_hole = is_todo_expr(c, lhs)
+    rhs_hole = is_todo_expr(c, rhs)
+    if op == OP_AND() or op == OP_OR():
+        c = check_expr_h(c, lhs, c.t_bool)
+        if c.err == 1:
+            return c
+        lt = c.r_ty
+        lname = ty_display(c, lt)
+        c = check_expr_h(c, rhs, c.t_bool)
+        if c.err == 1:
+            return c
+        rt = c.r_ty
+        rname = ty_display(c, rt)
+    elif lhs_hole == 1 and rhs_hole == 0:
+        c = check_expr(c, rhs)
+        if c.err == 1:
+            return c
+        rt = c.r_ty
+        rname = ty_display(c, rt)
+        c = check_expr_h(c, lhs, rt)
+        if c.err == 1:
+            return c
+        lt = c.r_ty
+        lname = ty_display(c, lt)
+    elif rhs_hole == 1 and lhs_hole == 0:
+        c = check_expr(c, lhs)
+        if c.err == 1:
+            return c
+        lt = c.r_ty
+        lname = ty_display(c, lt)
+        c = check_expr_h(c, rhs, lt)
+        if c.err == 1:
+            return c
+        rt = c.r_ty
+        rname = ty_display(c, rt)
+    else:
+        c = check_expr(c, lhs)
+        if c.err == 1:
+            return c
+        lt = c.r_ty
+        lname = ty_display(c, lt)
+        c = check_expr(c, rhs)
+        if c.err == 1:
+            return c
+        rt = c.r_ty
+        rname = ty_display(c, rt)
     ltag = ty_tag(c, lt)
     rtag = ty_tag(c, rt)
     # a nullable value has no operators: point at `is None` instead
@@ -3431,7 +3559,10 @@ def check_binary(c: CState, e: int) -> CState:
 def check_unary(c: CState, e: int) -> CState:
     op = node_ival(c.p, e)
     inner = node_child(c.p, e)
-    c = check_expr(c, inner)
+    if op == OP_NOT():
+        c = check_expr_h(c, inner, c.t_bool)
+    else:
+        c = check_expr(c, inner)
     if c.err == 1:
         return c
     t = ty_tag(c, c.r_ty)
