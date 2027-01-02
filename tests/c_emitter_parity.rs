@@ -440,12 +440,7 @@ const BUILTIN_REJECTIONS: &[(&str, &str, &str)] = &[
 
 fn run_comparison(known_gaps: bool) {
     let Some(clang) = aoxn::find_clang() else {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang is required for this test run; set AOXN_CLANG"
-        );
-        eprintln!("skipping: clang unavailable (set AOXN_CLANG)");
-        return;
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     assert!(Command::new(&clang)
         .arg("--version")

@@ -94,10 +94,9 @@ def main() -> int:
 
 #[test]
 fn math_module_floats() {
-    if aoxn::find_clang().is_none() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let Some(_clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
+    };
     // the drivers import stdlib modules BY NAME, which exercises the
     // AOXN_STDLIB resolution path (env -> <root>/lib/stdlib -> checkout)
     std::env::set_var("AOXN_STDLIB", abs("stdlib"));

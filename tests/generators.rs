@@ -945,12 +945,7 @@ fn invoke_selfhost(exe: &Path, dir: &Path, clang: &Path, args: &[&str]) -> Outpu
 #[test]
 fn selfhost_compiler_accepts_and_matches_generator_reference() {
     let Some(clang) = aoxn::find_clang() else {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang required"
-        );
-        eprintln!("skipping: clang unavailable");
-        return;
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let dir = scratch("selfhost");
     // stage1: the selfhost CLI built by the Rust compiler (selfhost/parser.ax

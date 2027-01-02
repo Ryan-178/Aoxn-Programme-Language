@@ -39,18 +39,13 @@ impl Drop for Scratch {
     }
 }
 
-/// `AOXN_TEST_REQUIRE_CLANG` turns a missing toolchain into a failure, the
-/// same contract the other clang-driven suites follow.
+/// Missing clang is a hard failure: these tests compile and run real
+/// executables, so a missing toolchain must never silently pass.
 fn need_clang() -> bool {
-    if aoxn::find_clang().is_some() {
-        return true;
-    }
-    assert!(
-        std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-        "clang is required (AOXN_TEST_REQUIRE_CLANG) but was not found"
-    );
-    eprintln!("skipping: clang unavailable");
-    false
+    aoxn::find_clang().is_some() || panic!(
+        "clang (C linker) is required for this test: \
+         set AOXN_CLANG to a clang driver or add clang to PATH"
+    )
 }
 
 /// Run `aoxn test <entry>` from the scratch dir, returning (code, stdout, stderr).

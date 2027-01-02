@@ -45,8 +45,12 @@ jobs:
         run: cargo build
 
       # A non-virtual workspace defaults to the root package, not every member.
+      # These suites compile/link real executables: clang must be present on
+      # the runner, and a missing toolchain fails rather than skipping green.
       - name: Test compiler (pipeline, stdlib, TS, UI)
         run: cargo test -p aoxn --locked
+        env:
+          AOXN_TEST_REQUIRE_CLANG: "1"
 
       - name: Test C emitter parity and ABI (clang required)
         run: cargo test -p aoxn --locked --test c_emitter_parity --test c_abi
@@ -127,8 +131,12 @@ jobs:
           AOXN_TEST_REQUIRE_RUSTC: "1"
 
       # A non-virtual workspace defaults to the root package, not every member.
+      # These suites compile/link real executables: clang must be present on
+      # the runner, and a missing toolchain fails rather than skipping green.
       - name: Test compiler (pipeline, stdlib, TS, UI)
         run: cargo test -p aoxn --locked
+        env:
+          AOXN_TEST_REQUIRE_CLANG: "1"
 
       - name: Test C emitter parity and ABI (clang required)
         run: cargo test -p aoxn --locked --test c_emitter_parity --test c_abi
@@ -221,8 +229,12 @@ jobs:
         run: cargo build
 
       # A non-virtual workspace defaults to the root package, not every member.
+      # These suites compile/link real executables: clang must be present on
+      # the runner, and a missing toolchain fails rather than skipping green.
       - name: Test compiler (pipeline, stdlib, TS, UI)
         run: cargo test -p aoxn --locked
+        env:
+          AOXN_TEST_REQUIRE_CLANG: "1"
 
       - name: Test C emitter parity and ABI (clang required)
         run: cargo test -p aoxn --locked --test c_emitter_parity --test c_abi

@@ -44,8 +44,8 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 /// clang is required to turn emitted C into an executable (see tests/ui.rs).
-fn have_clang() -> bool {
-    aoxn::find_clang().is_some()
+fn require_clang() -> PathBuf {
+    aoxn::find_clang().unwrap_or_else(|| panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH"))
 }
 
 fn build(src: &str, name: &str, libs: &[&str]) -> PathBuf {
@@ -394,10 +394,7 @@ def main() -> int:
 
 #[test]
 fn anthropic_sdk_pure_layers() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
     let src = format!("import * from \"{}\"\n{}", abs("stdlib/anthropic/client"), PURE_SRC);
     let exe = build(&src, "an_pure", &["winhttp"]);
     let out = Command::new(&exe).output().expect("failed to run pure driver");
@@ -819,10 +816,7 @@ def main() -> int:
 
 #[test]
 fn anthropic_sdk_end_to_end_mock() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
     // a free loopback port: grab an ephemeral listener, read its port, drop it
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind :0");

@@ -156,12 +156,7 @@ fn connect_retry(port: u16) -> TcpStream {
 #[test]
 fn loopback_roundtrip_both_directions_and_errors() {
     let Some(_clang) = aoxn::find_clang() else {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang required"
-        );
-        eprintln!("skipping: clang unavailable");
-        return;
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let dir = root().join("target").join(format!("socket-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -263,12 +258,7 @@ fn build_with_selfhost(cli: &Path, dir: &Path, name: &str, src: &str) -> PathBuf
 #[test]
 fn selfhost_built_socket_programs_roundtrip() {
     let Some(_) = aoxn::find_clang() else {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang required"
-        );
-        eprintln!("skipping: clang unavailable");
-        return;
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let dir = root().join("target").join(format!("socket-selfhost-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

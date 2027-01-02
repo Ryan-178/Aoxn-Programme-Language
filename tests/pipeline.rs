@@ -2041,14 +2041,6 @@ fn selfhost_frontend_handles_stdlib() {
 
 // ---- self-hosting stage 4: codegen slice 1 (int functions -> native exe) ----
 
-/// Directory containing the clang used for the C backend, for tests that run
-/// processes which shell out to `clang` themselves (the self-hosted driver's
-/// codegen and link steps do). Returns `None` when clang cannot be found
-/// (callers skip with a message; CI always has clang).
-fn clang_dir() -> Option<PathBuf> {
-    aoxn::find_clang().map(|p| p.parent().map(Path::to_path_buf).unwrap_or_default())
-}
-
 /// PATH with clang's directory prepended, using the host separator (`;` on
 /// Windows, `:` elsewhere).
 fn path_with_clang(clang: &std::path::Path) -> String {
@@ -2063,9 +2055,8 @@ fn path_with_clang(clang: &std::path::Path) -> String {
 
 #[test]
 fn selfhost_codegen_int_slice() {
-    let Some(clang) = clang_dir() else {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
+    let Some(clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let demo = manifest.join("selfhost").join("codegen_demo.ax");
@@ -2122,9 +2113,8 @@ fn selfhost_codegen_int_slice() {
 
 #[test]
 fn selfhost_driver_links_hello() {
-    let Some(clang) = clang_dir() else {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
+    let Some(clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let demo = manifest.join("selfhost").join("driver_demo.ax");
@@ -2180,9 +2170,8 @@ fn selfhost_driver_links_hello() {
 /// fixture and their programs must print the same bytes.
 #[test]
 fn selfhost_driver_mirrors_radix_literals_and_escapes() {
-    let Some(clang) = clang_dir() else {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
+    let Some(clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let demo = manifest.join("selfhost").join("driver_demo.ax");
@@ -2317,9 +2306,8 @@ const STDLIB_USE_OUT: &str = "1\n8\n2\n17\n4\napple\npear\n7\n30\ntrue\nfalse\n1
 
 #[test]
 fn selfhost_driver_compiles_stdlib() {
-    let Some(clang) = clang_dir() else {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
+    let Some(clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let demo = manifest.join("selfhost").join("driver_stdlib_demo.ax");
@@ -2376,9 +2364,8 @@ fn selfhost_driver_compiles_stdlib() {
 
 #[test]
 fn selfhost_driver_compiles_selfhost_frontend() {
-    let Some(clang) = clang_dir() else {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
+    let Some(clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let demo = manifest.join("selfhost").join("driver_frontend_demo.ax");
@@ -2446,9 +2433,8 @@ fn selfhost_driver_compiles_selfhost_frontend() {
 #[test]
 fn selfhost_driver_self_compiles() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Some(clang) = clang_dir() else {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
+    let Some(clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let demo = manifest.join("selfhost").join("driver_self_demo.ax");
 
