@@ -9,8 +9,22 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "dist" / "install-linux.sh"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "dist" / "install-linux.sh"
 BASH = shutil.which("bash")
+
+
+def package_version():
+    """Read the package version from Cargo.toml so this fixture cannot drift."""
+    import re
+    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+    if not m:
+        raise RuntimeError("version not found in Cargo.toml")
+    return m.group(1)
+
+
+VERSION = package_version()
 
 
 def shell_path(path):
@@ -188,20 +202,20 @@ class LinuxInstallerTests(unittest.TestCase):
         self.executable(self.tools / "uname",
                         'if [ "$1" = -m ]; then printf "x86_64\\n"; else printf "Linux\\n"; fi\n')
         self.executable(self.root / "target/release/aoxn",
-                        'if [ "$1" = version ]; then printf "aoxn 0.57.1\\n"; exit 0; fi\nexit 91\n')
+                        f'if [ "$1" = version ]; then printf "aoxn {VERSION}\\n"; exit 0; fi\nexit 91\n')
         output = self.base / "packages with spaces"
         command = [BASH, shell_path(self.root / "dist/package-linux.sh"),
                    "--skip-build", "--output", shell_path(output)]
         result = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        archive = output / "Aoxn-0.57.1-linux-x86_64.tar.gz"
+        archive = output / f"Aoxn-{VERSION}-linux-x86_64.tar.gz"
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.assertEqual(Path(str(archive) + ".sha256").read_text().split()[0], digest)
         with tarfile.open(archive) as package:
             names = set(package.getnames())
             for name in ("bin/aoxn", "lib/stdlib/net/native.rs", "examples/nested/native.rs",
                          "dist/install-linux.sh", "SECURITY.md"):
-                self.assertIn("Aoxn-0.57.1-linux-x86_64/" + name, names)
+                self.assertIn(f"Aoxn-{VERSION}-linux-x86_64/" + name, names)
         before = archive.read_bytes()
         repeated = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=30)
         self.assertNotEqual(repeated.returncode, 0)

@@ -272,7 +272,7 @@ fn cli_help_version_and_usage() {
         }
         let out = ctx.invoke(exe, &["version"]);
         status(&out, 0, &name);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "aoxn 0.57.1");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("aoxn {}", env!("CARGO_PKG_VERSION")));
         let rust = Command::new(RUST_CLI).arg("version").output().unwrap();
         assert_eq!(out.stdout, rust.stdout);
 
@@ -440,7 +440,7 @@ fn cli_symbols_and_doctor() {
         assert!(text.contains("\"smoke\":null"), "{text}");
         let out = ctx.invoke(exe, &["doctor", "--no-smoke"]);
         status(&out, 0, &name);
-        assert!(String::from_utf8_lossy(&out.stdout).contains("Aoxn 0.57.1 doctor"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("Aoxn {} doctor", env!("CARGO_PKG_VERSION"))));
     }
 }
 

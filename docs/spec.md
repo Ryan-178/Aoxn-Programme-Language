@@ -32,24 +32,24 @@ the deviation is called out explicitly below.
 | `string` | immutable byte string    | ptr to NUL-terminated bytes (heap when built, static when literal) |
 | `void`   | absence of a value       | (function return only) |
 | `[T; N]` | fixed-size array, N > 0  | C struct wrapping `T data[N]` |
-| `(T1, T2, ...)` | fixed tuple, two or more elements (unreleased) | generated C struct (`ax_tuple_<tokens>`) |
+| `(T1, T2, ...)` | fixed tuple, two or more elements (v0.56.0) | generated C struct (`ax_tuple_<tokens>`) |
 | `dict[V]`| string-keyed map of V (v0.40.0) | heap handle (`struct ax_dict_V*`) |
-| `set[T]` | insertion-ordered set of int/float/bool/string (unreleased) | heap handle (`struct ax_set_T*`) |
-| `generator[T]` | lazy, single-pass generator handle yielding `T` (unreleased, C3) | heap handle (`ax_gen*`; frame + step function) |
+| `set[T]` | insertion-ordered set of int/float/bool/string (v0.56.0) | heap handle (`struct ax_set_T*`) |
+| `generator[T]` | lazy, single-pass generator handle yielding `T` (v0.56.0, C3) | heap handle (`ax_gen*`; frame + step function) |
 | `T \| None` | nullable T; the only union form (v0.40.0) | carrier struct (value + tag) |
 | `fn(A, ...) -> R` | function pointer (v0.40.0) | raw address |
-| `closure(A, ...) -> R` | callable value carrying a captured environment (unreleased) | two-word value: code pointer + heap environment |
-| `ref T` | non-escaping reference to one live `T` (unreleased) | C `T*` — a parameter or a local binding only |
-| `Any` | runtime-tagged scalar box: int/float/bool/string (unreleased) | heap handle (`struct ax_any*`) |
-| `TypeInfo` | runtime type descriptor (unreleased, A4) | `const struct ax_typeinfo*`; `==`/`!=` only |
-| `ReflectValue` | boxed value + descriptor for dynamic traversal (unreleased, A4) | heap handle (`struct ax_reflect*`) |
+| `closure(A, ...) -> R` | callable value carrying a captured environment (v0.56.0) | two-word value: code pointer + heap environment |
+| `ref T` | non-escaping reference to one live `T` (v0.56.0) | C `T*` — a parameter or a local binding only |
+| `Any` | runtime-tagged scalar box: int/float/bool/string (v0.56.0) | heap handle (`struct ax_any*`) |
+| `TypeInfo` | runtime type descriptor (v0.56.0, A4) | `const struct ax_typeinfo*`; `==`/`!=` only |
+| `ReflectValue` | boxed value + descriptor for dynamic traversal (v0.56.0, A4) | heap handle (`struct ax_reflect*`) |
 | `Name`   | struct (see below)       | generated C struct |
-| `enum Name` | tagged union of variants (unreleased; declared with `enum`) | heap handle (`struct ax_enum_Name*`) |
+| `enum Name` | tagged union of variants (v0.56.0; declared with `enum`) | heap handle (`struct ax_enum_Name*`) |
 
 No implicit conversions. `int` and `float` never mix silently; `%` is
 int-only, and so are the bitwise/shift operators (`&`, `|`, `^`, `~`, `<<`,
 `>>`).
-**Division is defined for every input (unreleased).** Integer `/` and `%` with
+**Division is defined for every input (v0.56.0).** Integer `/` and `%` with
 a zero divisor raise `division by zero` / `modulo by zero` through the ordinary
 error slot, so `try`/`except` catches it and an uncaught one is one report +
 exit 1 (never a hardware fault); `MIN / -1` wraps to `MIN` and `MIN % -1` is
@@ -118,7 +118,7 @@ print("apple" < "banana")      # true (byte-wise lexicographic)
   use it for buffers you then address with `as_ptr`/`store_u8`.
 - Strings are **immutable**. Literals live in static storage; concatenation
   results are heap-allocated. In a GC-enabled build (`aoxn run`/`build`/`test`;
-  see [Memory management](#memory-management-unreleased-language-gaps-a3))
+  see [Memory management](#memory-management-v0560-language-gaps-a3))
   unreachable string blocks are reclaimed conservatively; in GC-free builds
   (`aoxn c` + manual clang, or `AOXN_NO_GC=1` on either driver) they are
   never freed. Immutability makes sharing/aliasing sound either way.
@@ -166,7 +166,7 @@ print(f"braces: {{literal}}")             # braces: {literal}
 - f-strings desugar to string concatenation via the `str()` builtin:
   ints format as decimal, floats as `%f` (6 decimals), bools as
   `true`/`false`.
-- `{expr:spec}` sets a format specifier (unreleased). The spec is literal
+- `{expr:spec}` sets a format specifier (v0.56.0). The spec is literal
   text and applies to `int` and `float` values only:
   - float: `[sign][0][width][.precision](f|e|E|g|G)` — `{x:.2f}`,
     `{x:+10.2f}`, `{x:g}` (the default precision is 6, the default kind `f`);
@@ -191,7 +191,7 @@ def sort[T, N](arr: [T; N]) -> [T; N] where T: Ord:
                 result[j + 1] = t
     return result
 
-# several array lengths in one signature (unreleased, language-gaps B5)
+# several array lengths in one signature (v0.56.0, language-gaps B5)
 def zip_sum[T, N, M](a: [T; N], b: [T; M]) -> int:
     return N + M
 
@@ -204,11 +204,11 @@ zip_sum([1, 2], [3, 4, 5])   # N = 2, M = 3 -> 5
 - Type parameters (`T`) and array-length parameters (`N`) are declared in
   `[...]` after the function name. **More than one length parameter is
   allowed** (`def zip_sum[T, N, M](a: [T; N], b: [T; M])`) since the
-  unreleased B5 batch: each `[T; N]` names its own length, and the two
+  v0.56.0 B5 batch: each `[T; N]` names its own length, and the two
   lengths are inferred independently from the arguments (so `[1, 2]` and
   `[3, 4, 5]` may differ in length in one call). A length parameter is any
   type parameter that appears in a `[T; N]` position; up to 16 per function.
-- **`where` constraints** (unreleased, language-gaps B5):
+- **`where` constraints** (v0.56.0, language-gaps B5):
   `def sort[T, N](arr: [T; N]) -> [T; N] where T: Ord` requires a capability
   on a type parameter. Supported capabilities: `Eq` (int/float/bool/string,
   or a struct with `op_eq`), `Ord` (int/float/string, or a struct with
@@ -229,8 +229,8 @@ zip_sum([1, 2], [3, 4, 5])   # N = 2, M = 3 -> 5
 - Operations on `T` are checked per instance: `sort` requires `<` on `T`
   (int, float, string work; structs do not — unless they declare `op_lt`).
 - Generic functions cannot be `main` or `extern`.
-- A `ref T` parameter (unreleased, see
-  [References](#references-unreleased)) unifies `T` with the **object** type:
+- A `ref T` parameter (v0.56.0, see
+  [References](#references-v0560)) unifies `T` with the **object** type:
   `def swap[T](a: ref T, b: ref T)` is one body for every type. `T` itself
   never binds to a reference — `id(ref x)` for `def id[T](x: T)` is an error.
 - Multiple array-length parameters and `where` constraints are mirrored in the
@@ -243,9 +243,9 @@ Assignment, parameter passing, and returns **copy** the whole aggregate value
 through generated C structs and explicit copies. Nothing is shared
 implicitly and there is no default reference semantics. The two explicit ways
 to reach an object instead of a copy leave what `=` means untouched:
-`addr_of(x)` (unreleased) yields a raw address for the load/store builtins,
-and a `ref T` **parameter** or **binding** (unreleased, see
-[References](#references-unreleased)) names one live object for the scope it
+`addr_of(x)` (v0.56.0) yields a raw address for the load/store builtins,
+and a `ref T` **parameter** or **binding** (v0.56.0, see
+[References](#references-v0560)) names one live object for the scope it
 is declared in — `b = a` is still a copy, and a `ref` can never be stored,
 returned, or left behind. Raw-memory builtins and function pointers exist,
 but do not turn an aggregate assignment into shared reference semantics:
@@ -278,7 +278,7 @@ def main() -> int:
   when both modules are imported; differing signatures are `E_RESOLVE_001`.
   Externs cannot be named `main`, be generic,
   take void or `ref` parameters, or have default parameters. A `fn(...) -> ...`
-  parameter is a real C function-pointer parameter (unreleased): the C
+  parameter is a real C function-pointer parameter (v0.56.0): the C
   prototype spells it with the parenthesised declarator and a call passes the
   function's address, so `qsort` and other callback-taking C APIs need no
   `to_int` cast. Supported scalar mappings are documented under C
@@ -427,7 +427,7 @@ x = x + 5           # re-assignment keeps the declared type
   type is an error. No shadowing within a function (parameters included).
 - `print(1)` prints `1`; `print(True)` prints `true` / `false` (readable).
 
-**Multiple assignment (unreleased)** destructures a tuple into new bindings:
+**Multiple assignment (v0.56.0)** destructures a tuple into new bindings:
 
 ```Aoxn
 q, r = divmod(7, 2)         # q is int, r is int
@@ -547,7 +547,7 @@ mul   := unary (("*" | "/" | "//" | "%") unary)*
 # `unary` wraps `power` (Python's `factor`), which is what puts `~`/`-`/`+`
 # ABOVE `**` in precedence, so `-2 ** 2` is `-(2 ** 2)`. The first spelling
 # had `unary` inside the left side and computed `(-2) ** 2` = 4.
-# `ref x` (unreleased) takes a POSTFIX operand, not a unary one: `ref a.b[i]`
+# `ref x` (v0.56.0) takes a POSTFIX operand, not a unary one: `ref a.b[i]`
 # names that element, and `ref a + b` is `(ref a) + b` — a reference has no
 # arithmetic of its own, `+` reads the object. It is not a general factor, so
 # `ref -x` does not parse. Identifier-led: see References.
@@ -555,9 +555,9 @@ unary := ("~" | "-" | "+") unary | "ref" postfix | power   # NO `not` here (v0.5
 power := postfix ("**" unary)?                    # right-associative (v0.51.0)
 primary := INT | FLOAT | STRING | True | False | FSTRING
          | IDENT ("(" args ")")? | "(" expr ")"
-         | "(" expr "," [expr ("," expr)* [","]] ")"   # tuple literal (unreleased)
+         | "(" expr "," [expr ("," expr)* [","]] ")"   # tuple literal (v0.56.0)
          | "[" expr ("," expr)* "]" | "[" "]"      # array literal / index
-         | "[" expr "for" IDENT "in" expr "]"      # list comprehension (unreleased)
+         | "[" expr "for" IDENT "in" expr "]"      # list comprehension (v0.56.0)
          | "{" expr ":" expr "for" IDENT "in" expr ["if" expr] "}"  # dict comprehension
 postfix := primary ("(" args ")" | "[" expr "]" | "[" expr? ":" expr? "]" | "." IDENT)*
 ```
@@ -636,7 +636,7 @@ in hexadecimal literal`) instead of lexing `0` plus an identifier, and an
 out-of-range value is rejected with the maximum spelled in its own radix.
 `int` is signed 64-bit, so `0xFFFFFFFFFFFFFFFF` does not fit.
 
-**Non-finite float literals (unreleased)**: `inf` and `nan` denote positive
+**Non-finite float literals (v0.56.0)**: `inf` and `nan` denote positive
 infinity and a quiet NaN, and `-inf` is the unary minus on `inf`. They lower to
 `__builtin_inf()` / `__builtin_nan("")` (no header). Only the lowercase
 spellings are literals; `Inf`/`NaN` stay ordinary identifiers (the stdlib
@@ -655,7 +655,7 @@ compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`).
   float, because Aoxn has no implicit int/float conversion at all. `<<` and
   `>>` shift by the right operand's value; a count of 64 or more, or a
   negative count, is undefined behaviour. (Signed overflow used to be listed
-  here too; since the unreleased D3 work it WRAPS — see above.) There
+  here too; since the v0.56.0 D3 work it WRAPS — see above.) There
   are no augmented bitwise forms (`&=`, `<<=`, …): write `x = x & y`.
   A single `&` or `|` is now the bitwise operator rather than a lex error;
   `&&` and `||` are unchanged.
@@ -708,18 +708,18 @@ compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`).
   removal; `dict_del` is `False` when the key was absent. Both mutate
   through the dict's handle.
 - `set_add(s, x) -> bool` / `set_has(s, x) -> bool` / `set_del(s, x) -> bool`
-  (unreleased) — insert / membership / removal on `set[T]`; `set_len(s)` and
+  (v0.56.0) — insert / membership / removal on `set[T]`; `set_len(s)` and
   `len(s)` give the count; `set_clear(s)` empties it; `set_union`,
   `set_intersect`, `set_diff` answer new sets. `x in s` is `set_has`.
 - `to_int(f)` on a function value (v0.40.0) is its raw address; `f = addr as
   fn(...) -> ...` converts back. The FFI escape hatch.
-- `to_bits(x: float) -> int` / `from_bits(bits: int) -> float` (unreleased) —
+- `to_bits(x: float) -> int` / `from_bits(bits: int) -> float` (v0.56.0) —
   the IEEE-754 bit pattern of a double, and back. `to_bits(1.0)` is
   `4607182418800017408`; `from_bits` reinterprets any 64-bit word. Together
   with the `inf` / `nan` literals (see Expressions) they let a program build
   and inspect any IEEE value — subnormals and signed zero included — without
   an `extern def`.
-- `sizeof(T) -> int` / `addr_of(x) -> int` (unreleased) -- see Raw memory.
+- `sizeof(T) -> int` / `addr_of(x) -> int` (v0.56.0) -- see Raw memory.
   `sizeof` takes a TYPE argument; `addr_of` takes an lvalue.
 - `assert(cond)` / `assert(cond, message)` (v0.42.0) — see Statements.
 - `exit(code: int)` (v0.42.0) — terminate with `code`; `void`.
@@ -792,14 +792,14 @@ IO in Aoxn itself; they perform no checks.
   an `int` address or a `string` (byte access into the string)
 - `as_string(p: int) -> string`, `as_ptr(s: string) -> int` — pointer
   reinterpretation
-- `sizeof(T) -> int` (unreleased) — the byte size of a TYPE's C representation,
+- `sizeof(T) -> int` (v0.56.0) — the byte size of a TYPE's C representation,
   folded at compile time. The argument is a type, not an expression:
   `sizeof(int)` is 8, `sizeof(bool)` is 4 (C `int`), `sizeof(string)` is 8
   (a pointer), `sizeof([int; 4])` is 32, `sizeof(int | None)` is 16 (the
   two-word wrapper). `sizeof(void)` and `sizeof(None)` are errors (no value
   representation); inside a generic body the type parameters are substituted
   per instantiation, so `sizeof(T)` and `sizeof([T; N])` work there.
-- `addr_of(x) -> int` (unreleased) — the LIVE address of ANY lvalue: a
+- `addr_of(x) -> int` (v0.56.0) — the LIVE address of ANY lvalue: a
   variable, a struct field, or an array element, whatever its type. Writes
   through `store_i64`/`store_f64` are seen by the owner. A struct
   parameter's address is the callee's own COPY (value semantics are
@@ -825,7 +825,7 @@ container copies a struct in wholesale, which is exactly how `stdlib/tvec`
 moves its elements (see
 [Variable-length containers](#variable-length-containers-v0390)). The typed
 and checked way to name a caller's object is a `ref` parameter (see
-[References](#references-unreleased)); `addr_of` stays the untyped one.
+[References](#references-v0560)); `addr_of` stays the untyped one.
 
 In a GC-enabled build, raw addresses do **not** root the block they name:
 `as_ptr(s)` / `addr_of(x)` / an integer stored with `store_i64` are not pinned.
@@ -839,7 +839,7 @@ scanned memory are found by byte-stride scanning, but the GC cannot tell a
 pointer from an integer that merely looks like one (conservative retention).
 GC-free builds (`aoxn c` + manual clang, or `AOXN_NO_GC=1` on either driver)
 have no collector and keep the old never-freed behaviour. See
-[Memory management](#memory-management-unreleased-language-gaps-a3).
+[Memory management](#memory-management-v0560-language-gaps-a3).
 
 ## Error channel (v0.39.0)
 
@@ -909,7 +909,7 @@ items uses the heap instead, and the stdlib ships what that needs:
   format needs: a JSON array of arrays, a table of variable-length rows.
   Nesting it again gives arbitrary depth with no new machinery.
 
-- **`TVec`** (`import * from "stdlib/tvec"`, unreleased) — a growable array
+- **`TVec`** (`import * from "stdlib/tvec"`, v0.56.0) — a growable array
   of ANY one type. Each element occupies `sizeof(T)` bytes of one contiguous
   heap buffer and is moved with `memcpy`; since every Aoxn type is plain
   data (assignment *is* a copy), that is the whole implementation. Structs,
@@ -989,7 +989,7 @@ get the handle back.** Return it (`-> Vec`), return it inside a result struct,
 or take the `Vec` as a field of a state struct and use the write-back
 discipline (`c = f(c)`). A function that pushes and then recurses cannot
 return a bare `int` for exactly this reason — **unless it takes the `Vec` as
-`ref Vec`** (unreleased, see [References](#references-unreleased)): the callee
+`ref Vec`** (v0.56.0, see [References](#references-v0560)): the callee
 then re-points the caller's own handle slot and may return whatever it likes.
 
 ```Aoxn
@@ -1096,7 +1096,7 @@ f = p as fn(int) -> int   # and back (a COM vtable slot, a Win32 callback)
   Ordinary and extern functions returning a function pointer are covered by
   native O0/O3 factory-call tests in `tests/c_abi.rs`.
 
-## Closures and lambdas (unreleased, language-gaps C2)
+## Closures and lambdas (v0.56.0, language-gaps C2)
 
 A closure is a first-class callable VALUE that carries the outer locals it
 reads; it is a **different type** from a raw function pointer.
@@ -1227,7 +1227,7 @@ for k in d:                 # walks KEYS, in insertion order
   iteration order, growth doubles, and `dict_del` keeps its shift (so a
   re-inserted key lands at the end and a delete reindexes the table).
 
-## Enums: tagged unions and `match` (unreleased)
+## Enums: tagged unions and `match` (v0.56.0)
 
 An `enum` is a tagged union: one of several named **variants**, each
 carrying its own positional **fields**. The value is a heap handle, so an
@@ -1278,7 +1278,7 @@ def area(s: Shape) -> float:
   (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`). A program without
   enums emits byte-identical C.
 
-## `Any`: a runtime-tagged box (unreleased)
+## `Any`: a runtime-tagged box (v0.56.0)
 
 `Any` is a heap handle holding ONE scalar — `int`, `float`, `bool` or
 `string` — with a runtime tag saying which.
@@ -1301,7 +1301,7 @@ print(any_int(a))            # unboxes; a wrong tag raises (catchable)
   byte-identical C. `Any` is mirrored in the self-hosted compiler; deep Any
   unwrapping is a documented residual edge.
 
-## Reflection (unreleased, language-gaps A4)
+## Reflection (v0.56.0, language-gaps A4)
 
 Aoxn programs can query types **at run time** and traverse values without
 naming their concrete structs. Two identifier-led builtin types (like `Any`;
@@ -1371,7 +1371,7 @@ order and runtime behavior). Metadata tables/helpers are emitted only when
 reflection is used, so reflection-free programs emit byte-identical C. See
 `docs/reflection-notes.md` for the complete API and boundaries.
 
-## Sets (unreleased)
+## Sets (v0.56.0)
 
 `set[T]` is an insertion-ordered set of values of one **comparable** type:
 `int`, `float`, `bool` or `string`. It is a heap handle, like `dict[V]`.
@@ -1409,7 +1409,7 @@ d = set_diff(a, b)           # new set {10}; all three keep insertion order
   mirrored in the self-hosted compiler (`tests/selfhost_cli.rs`,
   `tests/c_emitter_parity.rs`).
 
-## Tuples (unreleased)
+## Tuples (v0.56.0)
 
 Tuples exist to return several values from one function. They are fixed-size,
 read-only groupings - not Python's tuple object.
@@ -1448,7 +1448,7 @@ def main() -> int:
   generators inherit the documented element-type edges. Tuple-free programs
   emit unchanged C, so the fixed point is unaffected.
 
-## Comprehensions (unreleased)
+## Comprehensions (v0.56.0)
 
 A list comprehension maps a fixed array into a new array of the same length;
 a dict comprehension collects entries into a fresh dict. Neither form
@@ -1492,7 +1492,7 @@ ks = {k: 1 for k in d}                    # a dict iterates its KEYS
   Programs without comprehensions emit unchanged C, so the fixed point is
   unaffected.
 
-## Generators (unreleased, language-gaps C3)
+## Generators (v0.56.0, language-gaps C3)
 
 A generator is a **lazy, resumable** function whose body yields values one at a
 time. It is written with the ordinary loop you would use and runs until a
@@ -1566,7 +1566,7 @@ def main() -> int:
   pending cleanup; `while` conditions do not narrow nullables. See
   `docs/generators-notes.md`; tests `tests/generators.rs` (11).
 
-## References (unreleased)
+## References (v0.56.0)
 
 Language-gaps A1 ("no reference type") is closed as an **explicit,
 non-escaping reference** — not as default reference semantics. Value
@@ -1678,7 +1678,7 @@ def main() -> int:
   identifier-led: a program that merely uses the word as a name compiles to the
   same C in both compilers.
 
-## Methods (unreleased)
+## Methods (v0.56.0)
 
 A **method** is an ordinary top-level function whose name is `Type.name`
 (dotted): the first parameter is the receiver `self`, and a call
@@ -1731,7 +1731,7 @@ def main() -> int:
 - Struct methods are mirrored in the self-hosted compiler
   (`tests/classes_traits.rs`, `tests/selfhost_cli.rs`).
 
-## Traits and interfaces (unreleased, language-gaps C4)
+## Traits and interfaces (v0.56.0, language-gaps C4)
 
 A **trait** is an interface: method signatures only. A struct opts in with an
 `impl Trait for Struct:` block. Trait-typed values are heap handles (`{vtable,
@@ -1797,7 +1797,7 @@ def main() -> int:
   returning a new value. There is no user-facing free: in GC-enabled builds an
   unreachable box is reclaimed by the automatic GC (and in GC-free builds it
   is never freed), like other handles. See
-  [Memory management](#memory-management-unreleased-language-gaps-a3).
+  [Memory management](#memory-management-v0560-language-gaps-a3).
 - C vtable/box/shim/dispatch helpers are emitted only when traits/impls are
   declared, so programs without traits emit byte-identical C. Traits/impl are
   mirrored in the self-hosted compiler, with static `where` and dynamic
@@ -1807,7 +1807,7 @@ def main() -> int:
   trait methods, associated types, or traits for enums/scalars. See
   `docs/classes-traits-notes.md`.
 
-## Operator overloading (unreleased)
+## Operator overloading (v0.56.0)
 
 A struct type opts an operator in by declaring the protocol method
 `def T.op_<name>(self: T, other: <right operand type>) -> R` (unary ones take
@@ -1862,7 +1862,7 @@ def main() -> int:
 - Operator overloading is mirrored in the self-hosted compiler alongside
   struct methods (`tests/classes_traits.rs`, `tests/selfhost_cli.rs`).
 
-## `with` statements (unreleased)
+## `with` statements (v0.56.0)
 
 `with <resource> as <name>: <body>` acquires a resource, binds it to a fresh
 local `name`, and calls `def Type.close(self: Type)` when the block is left —
@@ -1916,7 +1916,7 @@ def main() -> int:
   syscall). Both compilers (Rust and self-hosted) resolve it the same way, so
   the value is stable within a build and identical between compilers on the
   same machine: each compiler folds the OS it was BUILT on. A Windows build
-  folds "windows"; a Linux build folds "linux" (v0.46.0); the unreleased
+  folds "windows"; a Linux build folds "linux" (v0.46.0); the v0.56.0
   macOS core port folds "macos"; other hosts fold "other". The self-hosted
   compiler needs no mirror
   of the platform check: `selfhost/codegen.ax`'s builtin emitter calls
@@ -1925,7 +1925,7 @@ def main() -> int:
   the fixed point (stage 1 and stage 2 built and run on the same machine)
 stays byte-identical by construction.
 
-## Memory management (unreleased, language-gaps A3)
+## Memory management (v0.56.0, language-gaps A3)
 
 ### Value copy vs shared handles
 
@@ -1957,7 +1957,7 @@ two things: the reference cannot escape the call it was passed into or the
 function it was bound in (it cannot be stored, returned, or held by a
 closure), and every use is definitely preceded by binding (the bound set is
 tracked through `if`/`else`, loops and `try`). Indexing through a reference is
-unchecked; `addr_of` performs no lifetime check. See [References](#references-unreleased).
+unchecked; `addr_of` performs no lifetime check. See [References](#references-v0560).
 
 ### Unchecked memory and defined edge cases
 
@@ -2072,10 +2072,10 @@ pins it; `tests/tooling_contract.rs` drives the compiled `aoxn` binary
 - `Aoxn build file.ax [-o out] [--O0|--O1|--O2|--O3]` — native executable
   (O3 default: the level selects the clang `-O` used to compile the generated C).
   The clang compile includes the injected GC runtime header by default
-  (`AOXN_NO_GC=1` opts out); see [Memory management](#memory-management-unreleased-language-gaps-a3).
+  (`AOXN_NO_GC=1` opts out); see [Memory management](#memory-management-v0560-language-gaps-a3).
 - `Aoxn run file.ax [-- args...]` — compile and run; the arguments after `--`
   reach the program through `argc()`/`arg(i)` (v0.42.0).
-- `Aoxn test <file.ax|dir> [--O0|--O1] [-l lib] [--json] [-- args...]` (unreleased)
+- `Aoxn test <file.ax|dir> [--O0|--O1] [-l lib] [--json] [-- args...]` (v0.56.0)
   — discover the entry file's top-level `def test_*` functions (no
   parameters, no generics, `void` return; a signature the driver cannot call
   is a diagnostic), generate a driver that registers them with
@@ -2339,7 +2339,7 @@ language's existing unsafe-memory or FFI contract.
 The GC runtime header is injected at compile time (`-include`), not into the
 emitted C, by both the Rust and selfhost drivers; `aoxn c`/manual-clang and
 `AOXN_NO_GC=1` builds are GC-free, and the FFI ownership/rooting rules are in
-[Memory management](#memory-management-unreleased-language-gaps-a3).
+[Memory management](#memory-management-v0560-language-gaps-a3).
 
 ## Platform support
 
@@ -2382,15 +2382,15 @@ Ordered by how much they cost the language's Python parity.
 1. ~~Remaining Python operators and forms~~ — **`**` shipped in v0.51.0**
    (right-associative power; `-2 ** 2` is `-4`); **`in` / `not in` shipped in
    v0.51.2** (array element, string substring, dict key); **list/dict
-   comprehensions** shipped (unreleased) — the list form keeps the source's
+   comprehensions** shipped (v0.56.0) — the list form keeps the source's
    length (so no filter), the dict form takes `if` and string keys.
 2. ~~Conditional expressions~~ — **`a if c else b` shipped in v0.51.0** (both
    branches must have the same type). ~~Multiple assignment / unpacking~~
-   **`a, b = f()` shipped (unreleased)** on tuple types `(A, B)`, which are
+   **`a, b = f()` shipped (v0.56.0)** on tuple types `(A, B)`, which are
    also return/parameter types; element reads take a literal index.
 3. ~~Default parameter values~~ — **`def f(x: int = 3)` shipped in v0.51.0**
    (materialized at the call site). ~~References (language-gaps A1)~~ —
-   **`ref T` shipped (unreleased)** as explicit, non-escaping parameters and
+   **`ref T` shipped (v0.56.0)** as explicit, non-escaping parameters and
    bindings: value semantics stay the default, and a reference can never be
    stored, returned, or passed to `extern def` (see §References).
 4. Package layout (`aoxn.toml` / legacy `aoxn.json` `exports` conventions are already honoured;
@@ -2399,11 +2399,11 @@ Ordered by how much they cost the language's Python parity.
 5. ~~String indexing / iteration~~ — **shipped in v0.51.2**: `s[i]` yields a
    **one-byte** string and `for c in s` walks bytes. There is no `char` type
    and none is coming — `len(s)` is `strlen`, so the language is byte-wise
-   end to end. ~~f-string format specifiers~~ — **shipped (unreleased)**
+   end to end. ~~f-string format specifiers~~ — **shipped (v0.56.0)**
    for `int`/`float` (`{x:.2f}`, `{n:08x}`, `{n:b}`), mirrored in the
    selfhost compiler with byte-identical C. Raw newlines are accepted inside
    string literals, so multi-line f-strings work in both front ends.
-6. ~~Memory~~ — **automatic conservative mark-sweep GC shipped (unreleased,
+6. ~~Memory~~ — **automatic conservative mark-sweep GC shipped (v0.56.0,
    language-gaps A3)** for ordinary single-threaded programs built by either
    compiler driver (`aoxn run`/`build`/`test`); `AOXN_NO_GC=1` opts out, and
    `stdlib/arena` remains an opt-in deterministic region allocator. GC-free
@@ -2422,7 +2422,7 @@ Ordered by how much they cost the language's Python parity.
    bisect, heapq; `docs/stdlib.md` is the reference). **Unreleased since:**
    `csv`, `random`, `socket` (snapshot 4-5) and `re` (a backtracking Python-`re`
    subset, differential-tested against CPython) joined them as standalone
-   modules. **The unreleased stdlib batch closes the roadmap**: shutil,
+   modules. **The v0.56.0 stdlib batch closes the roadmap**: shutil,
    collections, itertools, urllib (`net.ax`), threading, concurrent.futures
    (thread subset), sys, argparse, logging and unittest (degraded forms) all
    landed, so all 31 items are dispositioned — 27 shipped, 4 standing
@@ -2434,11 +2434,11 @@ Ordered by how much they cost the language's Python parity.
    set literals. (v0.40.0 took four off this list: function pointers, `None`
    optional types, `try`/`except`, and dict literals.) **Shipped since:**
    `set[T]`/set literals, `with`, `enum`/`match`/`Any`, **closures / lambdas**
-   (unreleased, language-gaps C2: `closure(...) -> ...` values and `lambda`
-   expressions), **generators** (unreleased, C3: `generator[T]`, `yield`,
-   `for`/`next`), **traits/interfaces** (unreleased, C4 residual: `trait` +
+   (v0.56.0, language-gaps C2: `closure(...) -> ...` values and `lambda`
+   expressions), **generators** (v0.56.0, C3: `generator[T]`, `yield`,
+   `for`/`next`), **traits/interfaces** (v0.56.0, C4 residual: `trait` +
    `impl`, static `where` and dynamic dispatch) and **automatic GC**
-   (unreleased, A3: injected conservative mark-sweep for ordinary
+   (v0.56.0, A3: injected conservative mark-sweep for ordinary
    single-threaded programs built by either driver; see §Memory management). Decorators,
    classes/inheritance/default trait methods, a precise/moving GC and
    multi-threaded automatic collection remain open.
