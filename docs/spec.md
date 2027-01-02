@@ -2172,6 +2172,14 @@ with a documented code rather than `"code":null`; message prose is unstable
 | `E_CC_001` | `cc` | C compiler backend | C compiler (clang/rustc) rejects the emitted text, or the backend process cannot be spawned. |
 | `E_INTERNAL_001` | `internal` | Compiler internal error | Compiler bookkeeping invariant violated, cache race, state that should not occur; reportable as a defect. |
 
+Coverage limits: the Rust CLI has real CLI probes for every code in the table
+except `E_CODEGEN_001` and `E_INTERNAL_001`; those two have no known
+source-level fixture and are pinned as **constructed-only** diagnostics in
+`tests/error_codes.rs`. `E_ASSET_001` and package-manager diagnostics are
+produced only by the Rust toolchain (the selfhost CLI explicitly refuses CSS
+assets and `pkg` commands). `E_TYPE_008` in selfhost also covers internal
+malformed-AST guards that user source cannot reach.
+
 Warning codes:
 
 | Code | Severity | Meaning |

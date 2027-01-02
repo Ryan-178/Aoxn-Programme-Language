@@ -311,11 +311,44 @@ unchanged). **Outside the guarantee:** `aoxn c` + manual clang,
 `AOXN_NO_GC=1` builds, multi-threaded automatic collection, and
 FFI/conservative-scan boundaries. Details: [`docs/gc-notes.md`](docs/gc-notes.md).
 
-### Known issues (deliberately unfixed — do not "drive by" fix)
+### Known issues and real limitations (keep honest)
 
+- **Windows selfhost linking (fixed in 0.58.0-snapshot-1 / PR #59; do not
+  regress):** `selfhost/cli.ax` used to call POSIX `opendir`/`readdir`/
+  `closedir` unconditionally, so the Windows `classes_traits` stage-2 selfhost
+  link failed with `lld-link: undefined symbol: opendir/readdir/closedir`.
+  Directory walking now has a Win32 `FindFirstFileA`/`FindNextFileA`/`FindClose`
+  branch, the generated test driver writes import paths with `/`, and Windows
+  drive paths (`D:/...`) are recognized as absolute by the selfhost loader.
+  Windows is a required CI check; re-verify the `windows` job after any
+  `selfhost/cli.ax`, `selfhost/load.ax`, or path-handling change.
 - The self-hosted loader opens files with narrow `fopen` (stdlib `read_file`), so
   non-ASCII paths fail there; the Rust compiler is unaffected. Tests keep fixture
   dirs ASCII.
+- Selfhost resolve diagnostics keep the same `E_RESOLVE_001` trigger and
+  identical-extern merge semantics as Rust, but the message can print a full
+  module path where Rust prints a short key, and columns/wording are not a stable
+  contract (`docs/selfhost.md`).
+- **Error-code coverage limits:** `E_CODEGEN_001` and `E_INTERNAL_001` have no
+  known source-level Rust CLI fixture, so `tests/error_codes.rs` covers them with
+  constructed `Diag` reports only (explicitly marked constructed-only).
+  `E_ASSET_001` and package-manager diagnostics exist only on the Rust side;
+  selfhost explicitly refuses CSS assets and `pkg` commands. `E_TYPE_008` is
+  lambda parameter inference in the Rust CLI; selfhost additionally uses it for
+  internal malformed-AST guards that user source cannot reach.
+- **Workflow patch pending `workflow` scope:** `ci.yml` changes
+  (`AOXN_TEST_REQUIRE_CLANG=1` on compiler test steps, `--no-fail-fast`, the
+  `--no-default-features` build/tree verification) and the `release.yml` test
+  gate before packaging are saved outside the repository
+  (`workflow-gates.patch`) because the local OAuth token lacks the `workflow`
+  scope. Until they land, CI runs the repository workflows unchanged.
+- Local Linux validation in the dev VM may use a gcc-backed clang wrapper
+  because LLVM/clang is not installed; that is not equivalent to real
+  clang/LLVM evidence. CI runners install real clang.
+- `aoxn-pkg` is optional behind the default `pkg` feature: default
+  `cargo tree -p aoxn` has external crates (96 lines) while
+  `--no-default-features` lists only `aoxn`. Release packaging must request
+  `--features pkg` explicitly if it wants package-manager commands.
 
 ### Deliberate non-goals / invariants worth knowing
 

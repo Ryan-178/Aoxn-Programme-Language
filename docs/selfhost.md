@@ -82,9 +82,14 @@ aligned with the Rust CLI. `symbols` records per-file line positions.
   deep Any unwrapping / set-index iteration / untyped lambda inference
   edges remain.
 - Diagnostics: some error wording/column positions and file prefixes differ
-  from the Rust compiler; comprehension loop variables may emit an extra
-  W001 unused-variable warning; module-alias imports keep bare member names
-  visible alongside `alias.member` rewriting.
+  from the Rust compiler; resolve errors can print a full module path where
+  Rust prints a short key (same `E_RESOLVE_001` code and identical-extern merge
+  semantics); comprehension loop variables may emit an extra W001
+  unused-variable warning; module-alias imports keep bare member names visible
+  alongside `alias.member` rewriting. `E_ASSET_001` and package-manager
+  diagnostics are Rust-only: selfhost explicitly refuses CSS assets and `pkg`
+  commands. `E_CODEGEN_001` / `E_INTERNAL_001` are emitted by selfhost codegen
+  only on internal invariant guards with no known source-level fixture.
 - Default parameter values (`def f(a: int, b: int = 3)`) are not parsed by
   the self-hosted parser; the self-hosted stage reports a parse error.
 - Generators: `generator[ref T]` is type-rejected (runtime ref-generators
