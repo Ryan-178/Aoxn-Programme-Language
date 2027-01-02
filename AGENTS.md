@@ -18,10 +18,11 @@ emitting backend is the only backend (history:
 
 - **This repo IS the compiler.** Rust workspace: root `aoxn` crate +
   `crates/aoxn-pkg` (package manager). Language sources use the `.ax` extension.
-- **Current state:** compiler version 0.55.0, snapshot 6 released; the `[Unreleased]`
-  batch on top adds closures/lambdas, generators, traits/impl, reflection, an
-  opt-in arena and automatic conservative mark-sweep GC. See
-  [`CHANGELOG.md`](CHANGELOG.md) for the current entry and
+- **Current state:** compiler version 0.56.0, released as `v0.56.0` (2027-01-02).
+  0.56.0 ships closures/lambdas, generators, traits/impl, reflection, an opt-in
+  arena, automatic conservative mark-sweep GC, typed holes (`todo("...")` with
+  `W002`), stable non-null error codes across both drivers, and the strict JSON
+  tooling contract. See [`CHANGELOG.md`](CHANGELOG.md) for the current entry and
   [`docs/language-gaps.md`](docs/language-gaps.md) for the gap list.
 - **Platforms:** Windows x86_64 is first-class; Linux x86_64 is supported
   (v0.46.0, including a rewritten X11 UI backend); a macOS core port is under

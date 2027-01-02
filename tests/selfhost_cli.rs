@@ -244,7 +244,7 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         }
         let out = ctx.invoke(exe, &["version"]);
         status(&out, 0, &name);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "aoxn 0.55.0");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "aoxn 0.56.0");
         let rust = Command::new(&rust_cli).arg("version").output().unwrap();
         assert_eq!(out.stdout, rust.stdout);
 
@@ -633,7 +633,7 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
         assert!(text.contains("\"smoke\":null"), "{text}");
         let out = ctx.invoke(exe, &["doctor", "--no-smoke"]);
         status(&out, 0, &name);
-        assert!(String::from_utf8_lossy(&out.stdout).contains("Aoxn 0.55.0 doctor"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Aoxn 0.56.0 doctor"));
 
         // --- newer language features: stage 2 matches the Rust reference ---
         // Every source below is either a complete program or a source both

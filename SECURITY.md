@@ -4,24 +4,19 @@
 
 ### Scope and reporting
 
-**Compiler 0.55.0; released as pre-release tag `v0.55.0-snapshot-6`
-(2026-12-19).** Fixes target current
-0.55.x. The tree carries snapshot 6 (CHANGELOG `[0.55.0-snapshot-6]`): f-string
-format specifiers, tuples with multiple assignment, list/dict comprehensions,
-the `aoxn test` runner, the hashed dict index, explicit non-escaping references
-(`ref`), `TVec`, checked division + wrap-around overflow, `inf`/`nan` literals +
-`to_bits`/`from_bits`, `extern def` function-pointer callback parameters,
-`set[T]`, struct methods, operator overloading, `with` statements, multiple
-array length parameters + `where` constraints, and `enum` tagged unions with
-`match` plus `Any`. **Unreleased work on top of snapshot 6** adds closures /
-lambdas (`closure(...) -> ...`, `lambda`, C2), lazy generators (`generator[T]`,
-`yield`, `for`, `next`, C3), traits/interfaces (`trait`/`impl`, static and
-dynamic dispatch, C4 residual), runtime reflection (`TypeInfo`, `ReflectValue`,
-dynamic field access, A4), automatic GC for ordinary single-threaded Rust-built
-programs (`runtime/aoxn_gc.h`, a header-only conservative mark-sweep runtime
-injected into clang by `aoxn run`/`build`/`test`; `AOXN_NO_GC=1` opts out; A3
-closed with the boundaries below), and an opt-in scoped arena (`stdlib/arena`,
-deterministic region memory).
+**Compiler 0.56.0; released as `v0.56.0` (2027-01-02).** Fixes target current
+0.56.x. The tree carries the 0.56.0 release (CHANGELOG `[0.56.0]`), which
+includes the snapshot-6 language baseline plus closures/lambdas (`closure(...) -> ...`,
+`lambda`, C2), lazy generators (`generator[T]`, `yield`, `for`, `next`, C3),
+traits/interfaces (`trait`/`impl`, static and dynamic dispatch, C4 residual),
+runtime reflection (`TypeInfo`, `ReflectValue`, dynamic field access, A4),
+automatic GC for ordinary single-threaded programs compiled by either driver
+(`runtime/aoxn_gc.h`, a header-only conservative mark-sweep runtime injected
+into clang by `aoxn run`/`build`/`test`; `AOXN_NO_GC=1` opts out; A3 closed
+with the boundaries below), an opt-in scoped arena (`stdlib/arena`,
+deterministic region memory), typed holes (`todo("...")` with `W002` warnings
+and exit-70 traps), stable non-null error codes on both drivers, and the strict
+JSON tooling contract.
 Windows is
 first-class; Linux has an established compiler/stdlib/X11
 baseline. The Linux HTTP, installer, socket and doctor changes were natively
@@ -103,10 +98,10 @@ captured locals are passed by value. A dict lookup probes an unkeyed FNV-1a
 index over the NUL-terminated key, so hostile keys can force collisions and
 degrade lookups toward a scan (the classic hash-flooding trade-off); probing
 still terminates, the table keeps load <= 1/2, and no access is unchecked.
-**Closures / lambdas (unreleased, C2)** capture free outer locals BY VALUE into
+**Closures / lambdas (v0.56.0, C2)** capture free outer locals BY VALUE into
 a heap environment at creation; outer reassignment is not seen, heap handles
 (dict/set/Vec/TVec) still share storage, and environments are GC-managed in
-GC-enabled Rust builds (never freed in GC-free builds). A
+GC-enabled builds (never freed in GC-free builds). A
 `ref` inside a lambda body is refused (a capture is a private copy). `fn(...) ->
 ...` remains a bare C function pointer for `extern def` callbacks; `closure(...)
 -> ...` is an Aoxn-internal two-word value (`code` + `env`), is not accepted by
@@ -115,7 +110,7 @@ non-capturing lambda in an expected `fn` context is emitted as an ordinary
 static function; a named function coerces to a `closure` of the exact signature.
 Raises inside a lambda body propagate through the closure call via the ordinary
 error slot. C argument evaluation order is unspecified (as everywhere in Aoxn).
-**Generators (unreleased, C3)** keep a heap frame (parameters, locals, loop and
+**Generators (v0.56.0, C3)** keep a heap frame (parameters, locals, loop and
 `with`/`try` state); a generator handle is a shared heap object and
 `for`/`next` resume it lazily. The frame is GC-managed in GC-enabled Rust
 builds (never freed in GC-free builds), and a dropped handle still runs no
@@ -123,19 +118,19 @@ cleanup: dropping mid-iteration skips pending `with` releases (no finalizer).
 There is no `send`, `yield from`, explicit `close`, or
 suspension across a C callback; errors surface at the consuming `for`/`next`
 statement boundary, and a `next(g)` inside a larger expression can step again
-before the pending check. **Traits / interfaces (unreleased, C4 residual)** are
+before the pending check. **Traits / interfaces (v0.56.0, C4 residual)** are
 compiler-generated heap boxes `{vtable*, copied value}` plus static vtables and
-shims; boxes are GC-managed in GC-enabled Rust builds (never freed in GC-free
+shims; boxes are GC-managed in GC-enabled builds (never freed in GC-free
 builds), copies share the handle, widening copies the struct, methods take
 `self` by value, and there is no downcast/runtime type
 test. A trait value is opaque; vtables are emitted only from validated `impl`
 blocks, and trait-free programs emit no trait machinery. **Reflection
-(unreleased, A4)** emits static metadata tables and helpers only when used.
+(v0.56.0, A4)** emits static metadata tables and helpers only when used.
 Runtime name/index/kind lookups check the recorded counts and raise through the
 ordinary error slot on a miss; `type_size` matches `sizeof(T)` for value types.
 `get_field_*`/`set_field_*` cover plain-struct scalar fields; `set_field_*`
 requires an lvalue and writes the caller's object (narrowed-nullable roots
-refused). `ReflectValue` boxes are GC-managed in GC-enabled Rust builds (never
+refused). `ReflectValue` boxes are GC-managed in GC-enabled builds (never
 freed in GC-free builds): struct/array/tuple boxes are copies, enum/dict/set/
 `Any` boxes share handles, and dict/set/`Any` are opaque.
 There is no dynamic construction, global type listing, locals/parameter-name/
@@ -152,7 +147,7 @@ under GC), there is no escape analysis or borrow checker, a `raise` payload
 built in the arena must be copied out with `arena_keep`, and an arena is
 single-threaded. `arena_keep` returns an ordinary allocation (GC-managed when
 GC is enabled, never freed otherwise).
-**Automatic GC (unreleased, A3)** is a header-only conservative mark-sweep
+**Automatic GC (v0.56.0, A3)** is a header-only conservative mark-sweep
 runtime (`runtime/aoxn_gc.h`) embedded in the Rust compiler and injected into
 each clang compile with `-include`, so `aoxn run`/`build`/`test` reclaim
 unreachable allocations by default; `AOXN_NO_GC=1` opts out and
@@ -180,7 +175,7 @@ an explicit owner collect after join, worker stacks are never scanned, and
 threads created outside the wrappers are not counted. `aoxn c` + manual clang,
 selfhost CLI/driver builds and `AOXN_NO_GC=1` builds are GC-free; ASan fake
 stacks and fibers/stack switching are unsupported; Linux pre-2.34 weak pthread
-may decline to collect. A3 is closed for ordinary single-threaded Rust-built
+may decline to collect. A3 is closed for ordinary single-threaded
 programs **within these boundaries**, not "all memory fully managed". The GC is
 not a memory-safety guarantee: UAF, double-free, freeing/reallocating an
 interior pointer, wrong FFI declarations and unchecked array/raw-memory access
@@ -257,19 +252,16 @@ ide/src-tauri/audit.toml, not newly endorsed by this update.
 
 ## 中文
 
-编译器 0.55.0，已发布预发布标签 **v0.55.0-snapshot-6**（2026-12-19），修复当前
-0.55.x；树中包含 snapshot 6（CHANGELOG `[0.55.0-snapshot-6]`）：f-string 格式化
-说明符、元组/多返回值、列表/字典推导式、`aoxn test` 运行器、字典哈希索引、显式
-不可逃逸的引用 `ref`、`TVec`、受检查的除法与回绕溢出、`inf`/`nan` 字面量与
-`to_bits`/`from_bits`、`extern def` 的真实 C 函数指针回调参数、`set[T]`、结构体
-方法、运算符重载、`with` 语句、多个数组长度参数 + `where` 约束，以及 `enum`
-可标记联合 + `match` 与 `Any`。**在 snapshot 6 之上的未发布工作**新增：闭包/lambda
-（`closure(...) -> ...`、`lambda`，C2）、惰性生成器（`generator[T]`、`yield`、
-`for`、`next`，C3）、trait/接口（`trait`/`impl`，静态与动态分派，C4 剩余部分）、
-运行期反射（`TypeInfo`、`ReflectValue`、动态字段访问，A4）、面向普通单线程 Rust
-构建的自动 GC（`runtime/aoxn_gc.h`：由 `aoxn run`/`build`/`test` 注入 clang 的
-header-only 保守 mark-sweep 运行时；`AOXN_NO_GC=1` 关闭；A3 按下文边界闭合），
-以及可选的区域分配器（`stdlib/arena`，确定性区域内存）。Windows 为一等平台，Linux 已有编译器/库/X11 基线；
+编译器 0.56.0，已发布正式版 **v0.56.0**（2027-01-02），修复针对当前 0.56.x；
+树中包含 0.56.0 发布内容（CHANGELOG `[0.56.0]`）：在 snapshot 6 语言基线之上，
+新增闭包/lambda（`closure(...) -> ...`、`lambda`，C2）、惰性生成器
+（`generator[T]`、`yield`、`for`、`next`，C3）、trait/接口（`trait`/`impl`，静态
+与动态分派，C4 剩余部分）、运行期反射（`TypeInfo`、`ReflectValue`、动态字段访问，
+A4）、两级编译器构建的普通单线程程序的自动 GC（`runtime/aoxn_gc.h`：由
+`aoxn run`/`build`/`test` 注入 clang 的 header-only 保守 mark-sweep 运行时；
+`AOXN_NO_GC=1` 关闭；A3 按下文边界闭合）、可选的区域分配器（`stdlib/arena`，
+确定性区域内存）、类型化空洞（`todo("...")` 发出 `W002` 警告并以 70 陷阱退出）、
+两端一致的稳定非空错误码，以及严格的 JSON 工具契约。Windows 为一等平台，Linux 已有编译器/库/X11 基线；
 本批 HTTP/安装器/socket/doctor 已由 2026-11-16 PR #11 原生验证（Ubuntu
 22.04/24.04 x86_64、Ubuntu 24.04 ARM64、macOS、Windows）；Alpine/musl 与原生
 Wayland 仍未验证；Intel macOS 无独立原生证据。
@@ -311,29 +303,29 @@ handler 必然离开时才算离开；`break`/`continue` 不追踪，只会多�
 推导式降为生成辅助函数，按源自身长度迭代（定长数组的静态 N、字典的实时键数，字符串
 走与 `s[i]` 相同的 clamp 取字节），不新增未检查访问，捕获的局部按值传入；字典查找用
 无密钥的 FNV-1a 索引，恶意键可制造冲突使其退化到接近扫描（经典哈希洪泛权衡），探测
-仍会终止、装载率 ≤ 1/2、且不新增未检查访问；**闭包/lambda（未发布，C2）**在创建时
+仍会终止、装载率 ≤ 1/2、且不新增未检查访问；**闭包/lambda（v0.56.0，C2）**在创建时
 把自由外层局部**按值**复制进堆环境；之后改外层变量不影响闭包，heap 句柄
-（dict/set/Vec/TVec）仍共享底层存储，环境在启用 GC 的 Rust 构建里由 GC 管理
+（dict/set/Vec/TVec）仍共享底层存储，环境在启用 GC 的构建里由 GC 管理
 （GC-free 构建里永不释放）。lambda 体内禁止 `ref`
 （捕获是私有副本）。`fn(...) -> ...` 仍是给 `extern def` 回调用的裸 C 函数指针；
 `closure(...) -> ...` 是 Aoxn 内部两字值（`code` + `env`），不能交给 `extern def`、
 `to_int` 或 C ABI 调用方，也不能转成 `fn`。期望 `fn` 的位置上的非捕获 lambda 会
 编译成普通静态函数；具名函数在签名完全相同时隐式转成 `closure`。lambda 体内的
-raise 经普通错误槽传播给闭包调用者；C 实参求值顺序未指定。**生成器（未发布，C3）**
-的堆帧（参数、局部、循环与 `with`/`try` 状态）在启用 GC 的 Rust 构建里由 GC 管理
+raise 经普通错误槽传播给闭包调用者；C 实参求值顺序未指定。**生成器（v0.56.0，C3）**
+的堆帧（参数、局部、循环与 `with`/`try` 状态）在启用 GC 的构建里由 GC 管理
 （GC-free 构建里永不释放）；生成器句柄是共享堆对象，
 `for`/`next` 惰性恢复它。`with` 清理在恢复跨过出口或 raise 时运行；中途丢弃句柄
 会跳过未完成的清理（没有 finalizer，但不可达帧可被 GC 回收）。没有 `send`、`yield from`、显式 `close`，也不能在 C 回调里
 挂起；错误在消费点的 `for`/`next` 语句边界上报，更大表达式里的 `next(g)` 可能在
-pending 检查前再次步进。**trait/接口（未发布，C4 剩余部分）**是编译器生成的堆 box
-`{vtable*, 拷贝的值}` 加静态 vtable/shim；box 在启用 GC 的 Rust 构建里由 GC 管理
+pending 检查前再次步进。**trait/接口（v0.56.0，C4 剩余部分）**是编译器生成的堆 box
+`{vtable*, 拷贝的值}` 加静态 vtable/shim；box 在启用 GC 的构建里由 GC 管理
 （GC-free 构建里永不释放），副本共享句柄，widen 拷贝
 struct，方法按值接收 `self`，没有 downcast/运行时类型测试。trait 值不透明；vtable
-只来自已校验的 `impl` 块，不用 trait 的程序不发射 trait 机制。**反射（未发布，
+只来自已校验的 `impl` 块，不用 trait 的程序不发射 trait 机制。**反射（v0.56.0，
 A4）**只在程序使用时发射静态元数据表与 helper。运行期名字/下标/kind 查询会检查
 记录的数量，失败经普通错误槽 raise；`type_size` 对值类型等于 `sizeof(T)`。
 `get_field_*`/`set_field_*` 只支持普通 struct 的标量字段；`set_field_*` 要求左值
-并写回调用方对象（收窄 nullable 根拒绝）。`ReflectValue` 盒在启用 GC 的 Rust 构建里
+并写回调用方对象（收窄 nullable 根拒绝）。`ReflectValue` 盒在启用 GC 的构建里
 由 GC 管理（GC-free 构建里永不释放）：
 struct/array/tuple 是拷贝，enum/dict/set/`Any` 共享句柄，dict/set/`Any` 不透明。
 没有动态构造、全局类型列举、局部变量/参数名/闭包捕获反射、字段偏移查询或
@@ -345,7 +337,7 @@ downcast；函数/闭包反射只暴露参数与返回类型。**`stdlib/arena`*
 释放行为。reset/close 后旧指针失效（即使有 GC，再用仍是未定义行为），没有逃逸
 分析/借用检查，arena 内构造的 `raise` payload 必须先 `arena_keep`，一个 arena 只供
 单线程使用；`arena_keep` 返回普通分配（启用 GC 时由 GC 管理，否则永不释放）。
-**自动 GC（未发布，A3）**是内嵌于 Rust 编译器、以 `-include` 注入每次 clang 编译
+**自动 GC（v0.56.0，A3）**是内嵌于 Rust 编译器、以 `-include` 注入每次 clang 编译
 的 header-only 保守 mark-sweep 运行时（`runtime/aoxn_gc.h`），因此 `aoxn run`/
 `build`/`test` 默认回收不可达分配；`AOXN_NO_GC=1` 关闭、`AOXN_GC_RUNTIME=<path>`
 换 header（两者都是缓存键输入）。它重定向生成 C 与 stdlib 的 `malloc`/`realloc`/
