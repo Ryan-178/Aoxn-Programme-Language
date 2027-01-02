@@ -4,15 +4,17 @@
 
 ### Scope and reporting
 
-**Compiler 0.57.1; released as `v0.57.1` (2027-01-02).** Fixes target current
-0.57.x. The tree carries the 0.57.1 release (CHANGELOG `[0.57.1]`): stdlib
-`getenv` conflict fixed by merging identical-signature `extern def`
-declarations across modules and removing duplicate declarations, selfhost
-resolve-stage parity (`E_RESOLVE_001`), refined type codes `E_TYPE_009`–
-`E_TYPE_013`, statement-level typed holes leaving following statements
-reachable, and `aoxn-pkg` behind the default `pkg` feature with a
-zero-dependency `--no-default-features` build. It builds on the 0.57.0 fixes
-(explicit error codes, typed-hole builtin identity, `--deny-warnings`). The
+**Compiler 0.58.0; released as pre-release tag `v0.58.0-snapshot-1`
+(2027-01-02).** Fixes target current 0.58.x. The tree carries the
+0.58.0-snapshot-1 snapshot (CHANGELOG `[0.58.0-snapshot-1]`): Windows selfhost
+linking/directory traversal/cache-copy/absolute-drive import fixes, unified
+typed-hole bottom propagation and all-paths-return checks on both drivers,
+hard-failure Python test prerequisites, `E_TYPE_014` lambda capture boundary,
+version-consistency guard, CI `--no-default-features` package-manager
+verification, and a Windows test gate before release packaging. It builds on
+the 0.57.x/0.56.0 baseline (merged identical-signature externs, selfhost
+resolve parity, refined error codes, reachable statements after typed holes,
+closures/generators/traits/reflection/GC/typed holes). The
 baseline includes closures/lambdas (`closure(...) -> ...`, `lambda`, C2), lazy
 generators (`generator[T]`, `yield`, `for`, `next`, C3), traits/interfaces
 (`trait`/`impl`, static and dynamic dispatch, C4 residual), runtime reflection
@@ -248,23 +250,32 @@ Doctor checks portable modules and native backend/provider source completeness
 and runs a smoke program, not every library/TLS/GUI. Optional rustc discovery
 does not prove bridge linking. Deterministic C, parity and fixed points cover
 finite subsets, not full equivalence or security. CI configuration does not
-prove this changed tree ran. The one fresh number is a local test run, not
-an audit: on 2026-12-27 (Windows x86_64, clang 23.1.2) `cargo test -p aoxn
---no-fail-fast` passed 544 tests and `bash run_pkg_tests.sh` 116, with 0
-failures; `cargo test --doc` reported 0 runnable tests and 0 failures. No
-other platform was run.
+prove this changed tree ran. Local test evidence (not an audit): on
+2026-12-27 (Windows x86_64, clang 23.1.2) `cargo test -p aoxn --no-fail-fast`
+passed 544 tests and `bash run_pkg_tests.sh` 116. For 0.58.0-snapshot-1
+(2027-01-02, Linux VM, clang supplied by a gcc-forwarding wrapper — not real
+clang) full `cargo test --locked --no-fail-fast` passed 590 tests, 0 failed,
+0 ignored across 57 test binaries (including `pipeline` 263,
+`tooling_contract` 9, `selfhost_cli` 9, `error_codes` 23, `typed_holes` 5,
+`deny_warnings` 3, `selfhost_error_codes` 3, `version_consistency` 1,
+`itertools` 2, `net` 3), `cargo test -p aoxn-pkg --locked` passed 116,
+`tools/test_install_linux.py` passed 13, and `cargo build -p aoxn --locked
+--no-default-features` listed only `aoxn` in `cargo tree` (1 line vs 96 with
+default features). PR #59–#66 CI runs were green on Windows, three Linux
+runners and macOS with real clang. The local wrapper is not a substitute for
+real clang evidence.
 Review lockfiles and rerun audits. The existing IDE glib exception stays in
 ide/src-tauri/audit.toml, not newly endorsed by this update.
 
 ## 中文
 
-编译器 0.57.1，已发布正式版 **v0.57.1**（2027-01-02），修复针对当前 0.57.x；
-树中包含 0.57.1 发布内容（CHANGELOG `[0.57.1]`）：通过跨模块合并同签名
-`extern def` 声明并清理重复声明修复 stdlib 的 `getenv` 冲突、自举 resolve 阶段
-检查 `E_RESOLVE_001` 对齐、细分类型错误码 `E_TYPE_009`–`E_TYPE_013`、语句级
-类型化空洞后代码保持可达、`aoxn-pkg` 改为默认 `pkg` feature 并支持零外部依赖的
-`--no-default-features` 构建；并包含 0.57.0 的显式错误码、类型化空洞内建身份与
-`--deny-warnings` 修复。该基线包含闭包/lambda（`closure(...) -> ...`、`lambda`，C2）、惰性生成器
+编译器 0.58.0，已发布预发布版本 **v0.58.0-snapshot-1**（2027-01-02），修复针对当前
+0.58.x；树中包含 0.58.0-snapshot-1 快照内容（CHANGELOG `[0.58.0-snapshot-1]`）：
+Windows 自举链接/目录遍历/缓存复制/盘符绝对路径导入修复、两端统一的类型化空洞
+bottom 发散传播与 all-paths-return 检查、缺失 Python 测试前置硬失败、`E_TYPE_014`
+lambda 捕获边界、版本一致性守卫、CI 中可选 `pkg` feature 的 `--no-default-features`
+验证，以及发布打包前的 Windows 测试门禁；并包含 0.57.x/0.56.0 基线（同签名 extern
+合并、自举 resolve 对齐、细化错误码、类型化空洞后续语句可达、闭包/生成器/trait/反射/GC/类型化空洞）。该基线包含闭包/lambda（`closure(...) -> ...`、`lambda`，C2）、惰性生成器
 （`generator[T]`、`yield`、`for`、`next`，C3）、trait/接口（`trait`/`impl`，静态
 与动态分派，C4 剩余部分）、运行期反射（`TypeInfo`、`ReflectValue`、动态字段访问，
 A4）、两级编译器构建的普通单线程程序的自动 GC（`runtime/aoxn_gc.h`：由
@@ -399,5 +410,12 @@ doctor 检查源文件并跑小程序，不证明全部库/TLS/GUI；rustc 行�
 固定点仅有限子集，非安全审计；CI 配置不证明修改树执行。唯一的新数字是一次本地测试
 运行，不是审计：2026-12-27（Windows x86_64，clang 23.1.2）
 `cargo test -p aoxn --no-fail-fast` 544 项、`bash run_pkg_tests.sh` 116 项，均 0 失败；
+0.58.0-snapshot-1（2027-01-02，Linux 虚拟机，clang 由转发 gcc 的 wrapper 提供，并非真实 clang）
+全量 `cargo test --locked --no-fail-fast` 57 个测试二进制共 590 项通过、0 失败、0 忽略
+（其中 `pipeline` 263、`tooling_contract` 9、`selfhost_cli` 9、`error_codes` 23、`typed_holes` 5、
+`deny_warnings` 3、`selfhost_error_codes` 3、`version_consistency` 1、`itertools` 2、`net` 3）；
+`cargo test -p aoxn-pkg --locked` 116 项、`tools/test_install_linux.py` 13 项、
+`cargo build -p aoxn --locked --no-default-features` + `cargo tree` 仅 1 行（默认 feature 为 96 行）
+均通过；PR #59–#66 的 Windows、三个 Linux runner、macOS CI 均用真实 clang 通过。
 `cargo test --doc` 报告 0 个可运行测试、0 失败；未在其他平台运行。须重审
 锁文件。glib 例外仍在 ide/src-tauri/audit.toml，本次不重新背书。

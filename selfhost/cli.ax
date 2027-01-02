@@ -32,7 +32,7 @@ extern def FindNextFileA(h: int, data: int) -> int
 extern def FindClose(h: int) -> int
 
 def cli_version() -> string:
-    return "0.57.1"
+    return "0.58.0"
 
 def cli_stdout(text: string):
     n = len(text)
