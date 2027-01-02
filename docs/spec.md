@@ -2065,9 +2065,9 @@ Each `<Diag>` object has exactly these fields:
 
 | Field | Type | Value |
 |---|---|---|
-| `stage` | string | One of the stable tokens: `lex`, `parse`, `type`, `internal`, `link`, `io`, `asset`, `cc`. |
+| `stage` | string | One of the stable tokens: `lex`, `parse`, `type`, `resolve`, `codegen`, `internal`, `link`, `io`, `asset`, `cc`. |
 | `severity` | string | `"error"` or `"warning"`. |
-| `code` | string or `null` | Stable machine-readable tag for the diagnostic (e.g. `"W001"` for an unused binding); `null` when the diagnostic is unclassified. |
+| `code` | string | Stable machine-readable tag for the diagnostic. Errors always carry a non-null code from the [error-code table](#error-codes); warnings use `W001` (unused binding) or the reserved `W002` (typed hole). |
 | `file` | string | Source file path as registered in the compilation; `""` for positionless compiler/link/cc-stage diagnostics. |
 | `line` | int | 1-based source line; `0` when the diagnostic carries no source position. |
 | `col` | int | 1-based source column; `0` when positionless. |
@@ -2087,19 +2087,56 @@ Each `<Diag>` object has exactly these fields:
   `doctor`; without the flag the same diagnostics are printed as human text on
   stderr.
 
+### Error codes
+
+Every error diagnostic carries a stable, non-null `code` of the form
+`E_<SUBSYS>_<NNN>`. Codes are **added, never renamed**: a diagnostic that is
+reclassified keeps the old code valid in the table, and new categories append
+new numbers. Classification is derived from the pipeline `stage` plus stable
+message keywords; an unrecognized message falls back to that stage's OTHER
+bucket, so a new or unexpected diagnostic can never serialize as `"code":null`.
+
+| Code | Stage | Trigger category | Description |
+|---|---|---|---|
+| `E_LEX_001` | `lex` | Lexical error | Illegal character, unterminated string/literal, unmatched bracket, invalid numeric/float literal, bad escape. |
+| `E_PARSE_001` | `parse` | Syntax structure error | Expected token missing, unexpected token, incomplete block/declaration/statement, malformed top-level declaration. |
+| `E_TYPE_001` | `type` | Name / declaration conflict | Function/struct/enum/trait/impl duplicate definition, duplicate parameter/field/variant/binding, duplicate import name, redeclaration clash. |
+| `E_TYPE_002` | `type` | Type mismatch | Incompatible types in assignment/initialization/return/operator/branch; misuse of `void`; element/container element type mismatch. |
+| `E_TYPE_003` | `type` | Undefined name | Reference to an undeclared/undefined variable, function, type, field, variant or member. |
+| `E_TYPE_004` | `type` | Call / arguments | Wrong argument count or type, closure/function calling convention, default-parameter rules, extern signature constraints, `main` signature. |
+| `E_TYPE_005` | `type` | Control flow | Illegal `return`/`break`/`continue`, unreachable control flow, program with no `main`. |
+| `E_TYPE_006` | `type` | Reference | `ref` binding/assignment/deref error, reference storage constraint, assignment through a read-only target. |
+| `E_TYPE_007` | `type` | Generic / trait / impl | Generic constraint unsatisfied, duplicate/missing trait method, impl resolution, generic edge cases. |
+| `E_TYPE_008` | `type` | Other type-check edge | Type-stage diagnostic that does not fit the categories above (documented OTHER bucket). |
+| `E_RESOLVE_001` | `resolve` | Module / symbol resolution | Imported name absent, module name bound twice, same-named symbol coming from multiple modules. |
+| `E_CODEGEN_001` | `codegen` | Codegen backend failure | C backend hit an invariant while emitting C text or writing its artifact. |
+| `E_LINK_001` | `link` | Link failure | Linker executable missing, link process cannot be spawned, linker returns non-zero. |
+| `E_IO_001` | `io` | File / import error | Cannot open/read/create a file, circular import, invalid entry/path. |
+| `E_ASSET_001` | `asset` | Asset load error | Stylesheet or referenced resource (font, image, SVG) fails to read, inline or rewrite. |
+| `E_CC_001` | `cc` | C compiler backend | C compiler (clang/rustc) rejects the emitted text, or the backend process cannot be spawned. |
+| `E_INTERNAL_001` | `internal` | Compiler internal error | Compiler bookkeeping invariant violated, cache race, state that should not occur; reportable as a defect. |
+
+Warning codes:
+
+| Code | Severity | Meaning |
+|---|---|---|
+| `W001` | warning | Unused binding (assigned/declared but never read). |
+| `W002` | warning | Reserved for the future typed-hole feature; not emitted this round. |
+
 ### Stable identifiers vs prose
 
-- Stable across releases and across compiler stages: the eight `stage` tokens,
-  the two `severity` values, and warning `code` tags (`W001` unused binding;
-  new tags are added, not renamed). A tool should match on `stage`,
-  `severity` and `code`, not on message text.
+- Stable across releases and across compiler stages: the `stage` tokens,
+  the two `severity` values, the error `code` table above, and warning `code`
+  tags (`W001`; reserved `W002`; new tags are added, not renamed). A tool
+  should match on `stage`, `severity` and `code`, not on message text.
 - Not a stable contract: diagnostic wording, file prefixes, and some column
   offsets. The self-hosted stage may phrase a few diagnostics differently or
   report a column off by one for the documented edges (see
-  [selfhost notes](selfhost.md)). Error `code` is `null` for the majority of
-  errors today; callers must tolerate `null`.
-- Evidence: `src/lib.rs::Diag`, `src/typecheck.rs` (W001),
-  `tests/tooling_contract.rs` (schema field presence and `ok` true/false pins).
+  [selfhost notes](selfhost.md)). Every error carries a documented non-null
+  code; a caller should not tolerate `null` in `code`.
+- Evidence: `src/lib.rs::Diag` / `classify_error`, `src/typecheck.rs` (W001),
+  `tests/tooling_contract.rs` (schema field presence and `ok` true/false pins),
+  `tests/error_codes.rs` (code non-null, in-table and determinism pins).
 
 ### Determinism and reproducible C output
 

@@ -1065,7 +1065,7 @@ pub fn generate_to_object(
     closure_info: &HashMap<usize, ClosureInfo>,
     gen_sites: &HashSet<usize>,
 ) -> Result<(), Diag> {
-    let text = generate_c_text(program, call_map, closure_info, gen_sites).map_err(Diag::internal)?;
+    let text = generate_c_text(program, call_map, closure_info, gen_sites).map_err(Diag::codegen)?;
     if std::env::var("AOXN_DUMP_C").is_ok() {
         eprintln!("{text}");
     }

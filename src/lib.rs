@@ -51,16 +51,40 @@ pub struct Diag {
     pub message: String,
     /// errors stop the pipeline; warnings are reported and dropped (v0.42.0)
     pub severity: Severity,
-    /// stable machine-readable tag (`W001`), for tools that must not match on
-    /// message text; `None` for the unclassified majority
+    /// stable machine-readable tag. Errors always carry a non-`None` code from
+    /// the documented table in `docs/spec.md` (Tooling contract → Error codes);
+    /// warnings use `W001` (unused binding) / reserved `W002` (typed hole).
     pub code: Option<&'static str>,
 }
 
 impl Diag {
     /// constructor at a source position (B1 in docs/p2-compiler-performance.md:
-    /// one place to build diagnostics, keeping error-site diffs small)
+    /// one place to build diagnostics, keeping error-site diffs small). The
+    /// error code is derived from `stage` + message by [`classify_error`].
     pub fn at(stage: &'static str, file: u32, line: usize, col: usize, message: impl Into<String>) -> Diag {
-        Diag { stage, file, line, col, message: message.into(), severity: Severity::Error, code: None }
+        let message = message.into();
+        Diag {
+            stage,
+            file,
+            line,
+            col,
+            code: Some(classify_error(stage, &message)),
+            message,
+            severity: Severity::Error,
+        }
+    }
+
+    /// explicit code constructor: use only when the automatic classification
+    /// below would misfile a diagnostic that needs a fixed documented code.
+    pub fn at_code(
+        stage: &'static str,
+        file: u32,
+        line: usize,
+        col: usize,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Diag {
+        Diag { stage, file, line, col, message: message.into(), severity: Severity::Error, code: Some(code) }
     }
 
     /// a warning at a source position (never stops the pipeline)
@@ -76,7 +100,7 @@ impl Diag {
             col: 0,
             message: message.into(),
             severity: Severity::Error,
-            code: None,
+            code: Some("E_INTERNAL_001"),
         }
     }
 
@@ -92,7 +116,22 @@ impl Diag {
             col: 0,
             message: message.into(),
             severity: Severity::Error,
-            code: None,
+            code: Some("E_CC_001"),
+        }
+    }
+
+    /// codegen backend invariant the emitter hit while producing C text.
+    /// Distinct from [`Self::internal`]: the failure lives in the C backend
+    /// rather than in compiler bookkeeping.
+    pub(crate) fn codegen(message: impl Into<String>) -> Diag {
+        Diag {
+            stage: "codegen",
+            file: u32::MAX,
+            line: 0,
+            col: 0,
+            message: message.into(),
+            severity: Severity::Error,
+            code: Some("E_CODEGEN_001"),
         }
     }
 
@@ -136,6 +175,117 @@ impl Diag {
 pub fn diags_to_json(diags: &[Diag]) -> String {
     let items: Vec<String> = diags.iter().map(|d| d.to_json()).collect();
     format!("{{\"ok\":false,\"errors\":[{}]}}", items.join(","))
+}
+
+/// Stable error-code classification for the Tooling contract.
+///
+/// Every error diagnostic carries a non-`None` code from the table in
+/// `docs/spec.md` (Tooling contract → Error codes). Classification is keyed
+/// by the pipeline `stage` first, then by stable message keywords; an
+/// unrecognized stage or message falls back to that stage's documented OTHER
+/// code rather than producing `null`. New or unexpected messages therefore
+/// never serialize as `"code":null`.
+pub fn classify_error(stage: &str, message: &str) -> &'static str {
+    match stage {
+        "lex" => "E_LEX_001",
+        "parse" => "E_PARSE_001",
+        "resolve" => "E_RESOLVE_001",
+        "io" => "E_IO_001",
+        "asset" => "E_ASSET_001",
+        "cc" => "E_CC_001",
+        "link" => "E_LINK_001",
+        "codegen" => "E_CODEGEN_001",
+        "internal" => "E_INTERNAL_001",
+        "type" => classify_type(message),
+        // Defensive fallback: an unknown stage is an internal invariant break,
+        // never a null code.
+        _ => "E_INTERNAL_001",
+    }
+}
+
+/// `type` stage subtype split; the fall-through code is the documented type
+/// OTHER bucket (`E_TYPE_008`).
+fn classify_type(message: &str) -> &'static str {
+    let m = message;
+    // 001 — declaration / name conflicts (duplicates, redeclarations, bound twice).
+    const DECL_KEYWORDS: &[&str] = &[
+        "defined more than once",
+        "already defined",
+        "already declared",
+        "re-declare",
+        "re-bind",
+        "duplicate",
+        "more than once",
+        "given more than once",
+        "bound twice",
+        "comes from two modules",
+    ];
+    if DECL_KEYWORDS.iter().any(|k| m.contains(k)) {
+        return "E_TYPE_001";
+    }
+    // 003 — undefined name / missing member reference.
+    const UNDEF_KEYWORDS: &[&str] = &[
+        "undefined",
+        "undeclared",
+        "has no variant",
+        "no top-level name",
+        "has no field",
+        "unknown variable",
+    ];
+    if UNDEF_KEYWORDS.iter().any(|k| m.contains(k)) {
+        return "E_TYPE_003";
+    }
+    // 006 — reference handling.
+    const REF_KEYWORDS: &[&str] = &["ref ", "reference", "read-only", "immutable", "takes a reference"];
+    if REF_KEYWORDS.iter().any(|k| m.contains(k)) {
+        return "E_TYPE_006";
+    }
+    // 007 — generic / trait / impl surface.
+    const TRAIT_KEYWORDS: &[&str] = &["trait", "impl", "generic", "constraint", "satisfied", "method "];
+    if TRAIT_KEYWORDS.iter().any(|k| m.contains(k)) {
+        return "E_TYPE_007";
+    }
+    // 004 — call / argument shape.
+    const CALL_KEYWORDS: &[&str] = &[
+        "expects",
+        "argument",
+        "positional",
+        "parameter",
+        "takes ",
+        "default value",
+    ];
+    if CALL_KEYWORDS.iter().any(|k| m.contains(k)) {
+        return "E_TYPE_004";
+    }
+    // 005 — control flow.
+    const FLOW_KEYWORDS: &[&str] = &["return", "break", "continue", "unreachable", "no 'main'"];
+    if FLOW_KEYWORDS.iter().any(|k| m.contains(k)) {
+        return "E_TYPE_005";
+    }
+    // 002 — type mismatch (assignment / init / operator / branches / elements).
+    const MISMATCH_KEYWORDS: &[&str] = &[
+        "must be",
+        "found ",
+        "incompatible",
+        "same type",
+        "cannot assign",
+        "cannot initialize",
+        "cannot convert",
+        "cannot compare",
+        "cannot index",
+        "cannot bind",
+        "cannot take",
+        "array element",
+        "dict value",
+        "set element",
+        "branch",
+        "void",
+    ];
+    if MISMATCH_KEYWORDS.iter().any(|k| m.contains(k)) {
+        return "E_TYPE_002";
+    }
+    // 008 — other type-checking edge (documented OTHER bucket).
+    "E_TYPE_008"
 }
 
 /// The full machine-readable report: errors AND warnings, with `ok` derived
@@ -301,7 +451,7 @@ fn finish_to_c(program: Program, _opt_level: u8) -> Result<String, Vec<Diag>> {
     // this arm did not, so the one command whose whole job IS codegen could
     // not be measured. Wrapping it changes stderr only, never the C text.
     timed("codegen", || codegen_c::generate_c_text(&program, &call_map, &closure_info, &gen_sites))
-        .map_err(|m| vec![Diag::internal(m)])
+        .map_err(|m| vec![Diag::codegen(m)])
 }
 
 /// source-code based entry (no import resolution; imports are an error)

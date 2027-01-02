@@ -362,7 +362,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
                             );
                         } else {
                             errs.push(Diag::at(
-                                "type",
+                                "resolve",
                                 imp.pos.file,
                                 imp.pos.line,
                                 imp.pos.col,
@@ -378,7 +378,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
                     let bound = alias.clone().unwrap_or(first);
                     match aliases[i].get(&bound) {
                         Some(prev) if prev != &target_key => errs.push(Diag::at(
-                            "type",
+                            "resolve",
                             imp.pos.file,
                             imp.pos.line,
                             imp.pos.col,
@@ -604,7 +604,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
 fn add_binding(map: &mut HashMap<String, (usize, String)>, local: String, src: (usize, String), pos: Pos, errs: &mut Vec<Diag>) {
     match map.get(&local) {
         Some(prev) if *prev != src => errs.push(Diag::at(
-            "type",
+            "resolve",
             pos.file,
             pos.line,
             pos.col,
