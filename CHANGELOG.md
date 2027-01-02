@@ -3,6 +3,80 @@
 Notable changes to the Aoxn compiler and language. Aoxn follows semver-ish
 minor bumps while pre-1.0: each minor version is a language milestone.
 
+## [0.57.1] - 2027-01-02
+
+**Aoxn 0.57.1** is a correctness and packaging release on top of 0.57.0. It
+fixes the stdlib `getenv` conflict and the remaining 0.57.0 review findings:
+resolve-stage parity in the selfhost loader, refined type error codes, typed
+holes no longer blocking following statements, and an optional package-manager
+feature for zero-dependency builds. `v0.56.0` and `v0.57.0` tags remain
+unchanged.
+
+- **Identical-signature `extern def` declarations merge; stdlib `getenv`
+  fixed (PR #54)** — `src/resolve.rs` now treats two cross-module `extern def`
+  declarations with the same signature (return type, parameter types, generic
+  header) as one C symbol, while differing signatures remain `E_RESOLVE_001`.
+  Removed duplicate `getenv` declarations from `stdlib/os.ax`,
+  `stdlib/openai/client.ax` and `stdlib/anthropic/client.ax`; `os.ax` now uses
+  the `stdlib.ax` string-returning `getenv` via `as_ptr`. This unblocks
+  `json_fileio`, `osglob`, `shutil`, `linux_abi`, `stdlib_defect_pins`,
+  `stdlib_perf_pins`, `linux_sdks` and `anthropic_sdk`, which failed on
+  0.57.0 with `E_RESOLVE_001: name 'getenv' comes from two modules`.
+- **Selfhost resolve pass (PR #54)** — `selfhost/load.ax` records module
+  exports and metadata and now reports `E_RESOLVE_001` for missing selective
+  import names, duplicate module aliases, same-named top-level symbols from
+  two modules, and differing-signature `extern def` redeclarations; identical
+  extern signatures merge like Rust. `tests/selfhost_error_codes.rs` gained a
+  resolve parity test (3 tests total) and Rust-side regression coverage lives
+  in `tests/error_codes.rs`. Rust-only `E_ASSET_001` (CSS asset pipeline) and
+  package-manager diagnostics remain Rust-side; documented in
+  `docs/selfhost.md`.
+- **Typed holes no longer make following statements unreachable (PR #55)** —
+  a statement-level built-in `todo` (bare call, `let` initializer or assignment
+  RHS) still satisfies all-paths-return, but following statements remain
+  reachable and type-checked: the hole is a bottom value that traps only when
+  execution reaches it at runtime. Only real `return`/`raise` exits reject a
+  following statement (`E_TYPE_005`, message `unreachable statement after
+  'return'`). Both drivers updated; `docs/spec.md`, `README.md` and
+  `tests/typed_holes.rs` (5 tests) cover `let`/assignment/bare-hole and
+  unreachable-after-return cases.
+- **`aoxn-pkg` feature gate (PR #56)** — `Cargo.toml` makes `aoxn-pkg`
+  `optional = true` with `[features] default = ["pkg"]` and
+  `pkg = ["dep:aoxn-pkg"]`; `src/main.rs` gates package-manager subcommands
+  with `#[cfg(feature = "pkg")]` and prints a clear disabled-build error (exit
+  2) otherwise. Verified `cargo build --locked --no-default-features` succeeds
+  and `cargo tree -p aoxn --no-default-features` lists only `aoxn` (1 line),
+  while the default `cargo tree -p aoxn` remains 96 lines; README EN/ZH and
+  `AGENTS.md` say exactly that.
+- **`E_TYPE_008` OTHER split into `E_TYPE_009`–`E_TYPE_013` (PR #57)** —
+  `E_TYPE_009` match/pattern shape; `E_TYPE_010` assignment/addressability
+  (narrowed nullable field write and address-of); `E_TYPE_011` literal/
+  collection/tuple-index shape; `E_TYPE_012` f-string format specifier;
+  `E_TYPE_013` declaration/constraint/recursive-struct shape. `E_TYPE_008`
+  remains for lambda parameter-inference/raw-`fn` capture edges and selfhost
+  residual guards. Rust and selfhost typecheckers emit the same categories;
+  `docs/spec.md`, `tests/tooling_contract.rs`, `tests/error_codes.rs` (22
+  tests) and `tests/selfhost_error_codes.rs` (differential fixtures for
+  E_TYPE_008–013) updated. `E_ASSET_001` is now covered by a real CLI probe
+  (missing/circular stylesheet `@import`); `E_CODEGEN_001` and
+  `E_INTERNAL_001` have no known source-level CLI probe and are explicitly
+  marked constructed-only coverage in the test.
+- **Release 0.57.1 and validation** — version bumped in `Cargo.toml`,
+  `Cargo.lock`, `crates/aoxn-pkg/Cargo.toml`, `selfhost/cli.ax`, release test
+  fixtures; `docs/releases/v0.57.1.md` added. Full
+  `cargo test --locked --no-fail-fast` on the release commit (Linux VM,
+  clang replaced by a gcc-forwarding wrapper — not real clang): **57 test
+  binaries, 586 passed, 0 failed, 0 ignored**, including `pipeline` 263,
+  `tooling_contract` 8, `selfhost_cli` 8, `error_codes` 22, `typed_holes` 5,
+  `deny_warnings` 3, `selfhost_error_codes` 3 and `rust_interop` 13. CI runners
+  use real clang/LLVM.
+- **Known CI workflow follow-up** — the `AOXN_TEST_REQUIRE_CLANG=1` additions
+  on the three `Test compiler (pipeline, stdlib, TS, UI)` CI steps still could
+  not be pushed because the GitHub OAuth token lacks the `workflow` scope; a
+  patch is kept outside the repository until the token is refreshed. Tests
+  themselves now fail unconditionally when clang is missing and do not depend
+  on the variable.
+
 ## [0.57.0] - 2027-01-02
 
 **Aoxn 0.57.0** is a correctness and tooling release on top of the 0.56.0

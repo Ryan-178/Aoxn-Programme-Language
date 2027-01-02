@@ -6,11 +6,11 @@
 
 ## English
 
-> **Compiler 0.57.0** · latest release [`v0.57.0`](https://github.com/Ryan-178/Aoxn-Programme-Language/releases/tag/v0.57.0) (2027-01-02) · [MITNC-1.1](LICENSE) (source-available)
+> **Compiler 0.57.1** · latest release [`v0.57.1`](https://github.com/Ryan-178/Aoxn-Programme-Language/releases/tag/v0.57.1) (2027-01-02) · [MITNC-1.1](LICENSE) (source-available)
 
 Aoxn is an AI-native compiled language. It keeps Python-like indentation, `def`, `elif`, `#` comments and f-strings, adds strict static typing, and compiles through ISO C with external **clang**. The Rust compiler library (`src/`) has **zero external Rust crate dependencies and no LLVM dependency**. The `aoxn` CLI binary links the separate `aoxn-pkg` crate (clap/serde/pubgrub and their locked transitive dependencies) through the default `pkg` feature for package-manager subcommands, so the default `cargo tree -p aoxn` is not dependency-free (96 lines). Build with `--no-default-features` for a zero-external-crate binary: `cargo build --no-default-features` succeeds and `cargo tree -p aoxn --no-default-features` lists only `aoxn`; package-manager commands (`pkg`, `init`, `add`, `install`, ...) then exit with a clear "disabled in this build" message.
 
-Release 0.57.0 is a correctness and tooling release on top of 0.56.0’s language baseline. It removes message-keyword error-code guessing and makes every diagnostic emission site carry its code explicitly on both compiler drivers, fixes typed-hole builtin identity and bottom/reachability semantics (`todo` is a builtin, not a name lookup; user `def todo` is ordinary, and statements after a hole are unreachable), adds `--deny-warnings` / `-Werror`, makes tests fail loudly when clang is missing and splits the 332s `selfhost_cli` mega-test into eight focused tests, and clarifies that the compiler library (`src/`) has zero external Rust crates while the `aoxn` binary links `aoxn-pkg`. The 0.56.0 language surface remains as described in the [CHANGELOG](CHANGELOG.md): `enum`/`match`, `Any`, `set[T]`, struct methods, operator overloading, `with`, `ref`, `TVec`, tuples/comprehensions/hashed `dict`, `aoxn test`, closures/lambdas, generators, traits/impl, reflection, automatic GC and arena, typed holes, and the strict JSON tooling contract.
+Release 0.57.1 is a correctness and packaging release on top of 0.57.0. It fixes the stdlib `getenv` conflict by merging identical-signature `extern def` declarations across modules (differing signatures remain `E_RESOLVE_001`) and removes duplicate stdlib declarations; adds resolve-stage checks to the selfhost loader (missing selective names, duplicate module aliases, duplicate top-level names, extern signature conflicts); splits the old `E_TYPE_008` OTHER bucket into `E_TYPE_009`–`E_TYPE_013` with a real CLI probe for `E_ASSET_001`; keeps statements after typed holes reachable (holes still satisfy all-paths-return, trapping at runtime only); feature-gates `aoxn-pkg` behind default feature `pkg` so `cargo build --no-default-features` has zero external crates; and ships honest tests (missing clang fails, `selfhost_cli` split, full suite green). The 0.57.0 fixes (explicit error codes, typed-hole builtin identity, `--deny-warnings`/`-Werror`) and the 0.56.0 language baseline remain as described in the [CHANGELOG](CHANGELOG.md).
 
 ### Why Aoxn
 
@@ -98,7 +98,7 @@ More examples: [`examples/closures_demo.ax`](examples/closures_demo.ax); design 
 
 ### Install and platforms
 
-- **Windows x86_64 (first-class).** Download `Aoxn-0.57.0-Setup.exe` from [Releases](https://github.com/Ryan-178/Aoxn-Programme-Language/releases) and double-click it, or pass `-Console` for a scripted install. By default it installs to `%LOCALAPPDATA%\aoxn`, adds `aoxn` to `PATH`, and finishes by running `aoxn doctor`. It downloads no toolchain by default; `-InstallClang` opts in. clang and MSVC Build Tools are still required to build and link your programs.
+- **Windows x86_64 (first-class).** Download `Aoxn-0.57.1-Setup.exe` from [Releases](https://github.com/Ryan-178/Aoxn-Programme-Language/releases) and double-click it, or pass `-Console` for a scripted install. By default it installs to `%LOCALAPPDATA%\aoxn`, adds `aoxn` to `PATH`, and finishes by running `aoxn doctor`. It downloads no toolchain by default; `-InstallClang` opts in. clang and MSVC Build Tools are still required to build and link your programs.
 - **Linux x86_64.** The compiler, portable standard library, and X11 UI backend have been supported since v0.46.0. With Rust/cargo, clang, and C development tools installed:
 
   ```bash
@@ -180,7 +180,7 @@ pnpm --dir ide typecheck
 cargo test --manifest-path ide/src-tauri/Cargo.toml
 ```
 
-Feature-batch validation (2026-12-27, Windows x86_64, clang 23.1.2): **544 compiler tests passed, 0 failed, 0 ignored** (including 264 in `tests/pipeline.rs`; the 54 language-batch tests are `closures` 7, `generators` 11, `classes_traits` 13, `reflection` 10, arena `gc` 5 and automatic-GC `gc_auto` 8) and **116 package-manager tests passed, 0 failed**. `cargo test --doc` reported 0 runnable tests and 0 failures. The 0.56.0 additions are covered by `tests/typed_holes.rs` (4), `tests/error_codes.rs` (7), the rewritten `tests/tooling_contract.rs` (8), and the selfhost GC probe in `tests/selfhost_cli.rs`. For 0.57.0 (2027-01-02, Linux VM, clang provided by a gcc-forwarding wrapper — not real clang): `deny_warnings` 3 passed, `error_codes` 19 passed, `typed_holes` 5 passed, `selfhost_error_codes` 2 passed, `tooling_contract` 8 passed (51.12s), `selfhost_cli` 8 passed (178.52s, down from the 332s single test), and `pipeline` 263 passed (251.30s). This is one machine's test record, not a security audit. See the [CHANGELOG](CHANGELOG.md) for CI coverage.
+Feature-batch validation (2026-12-27, Windows x86_64, clang 23.1.2): **544 compiler tests passed, 0 failed, 0 ignored** (including 264 in `tests/pipeline.rs`; the 54 language-batch tests are `closures` 7, `generators` 11, `classes_traits` 13, `reflection` 10, arena `gc` 5 and automatic-GC `gc_auto` 8) and **116 package-manager tests passed, 0 failed**. `cargo test --doc` reported 0 runnable tests and 0 failures. The 0.56.0 additions are covered by `tests/typed_holes.rs` (4), `tests/error_codes.rs` (7), the rewritten `tests/tooling_contract.rs` (8), and the selfhost GC probe in `tests/selfhost_cli.rs`. For 0.57.1 (2027-01-02, Linux VM, clang provided by a gcc-forwarding wrapper — not real clang): full `cargo test --locked --no-fail-fast` passed **586 tests, 0 failed, 0 ignored across 57 test binaries** (including `pipeline` 263, `tooling_contract` 8, `selfhost_cli` 8, `error_codes` 22, `typed_holes` 5, `deny_warnings` 3, `selfhost_error_codes` 3, `rust_interop` 13). The gcc wrapper supplies `/usr/bin:/bin` when a test clears `PATH` so `as`/`ld` remain reachable while `rustc` stays hidden. This is one machine's test record, not a security audit. See the [CHANGELOG](CHANGELOG.md) for CI coverage.
 
 ### License
 
@@ -201,11 +201,11 @@ Aoxn's original code and documentation are source-available under the [MIT + No 
 
 ## 中文
 
-> **编译器 0.57.0** · 最新正式版 [`v0.57.0`](https://github.com/Ryan-178/Aoxn-Programme-Language/releases/tag/v0.57.0)（2027-01-02）· [MITNC-1.1](LICENSE)（源码可用）
+> **编译器 0.57.1** · 最新正式版 [`v0.57.1`](https://github.com/Ryan-178/Aoxn-Programme-Language/releases/tag/v0.57.1)（2027-01-02）· [MITNC-1.1](LICENSE)（源码可用）
 
 Aoxn 是一门 AI 原生编译语言。它保留 Python 风格的缩进、`def`、`elif`、`#` 注释与 f-string，同时采用严格的静态类型；编译器由 Rust 编写，先生成 ISO C，再调用外部 **clang** 编译并链接。编译器库（`src/`）**不依赖任何外部 Rust crate，也不依赖 LLVM**；`aoxn` 二进制为包管理子命令通过默认 `pkg` feature 额外链接独立的 `aoxn-pkg` crate（clap/serde/pubgrub 等），因此默认的 `cargo tree -p aoxn` 并非零依赖（96 行）。使用 `--no-default-features` 可构建零外部依赖的二进制：`cargo build --no-default-features` 可通过，`cargo tree -p aoxn --no-default-features` 只列出 `aoxn`；此时 `pkg`、`init`、`add`、`install` 等包管理命令会以清晰的“此构建已禁用”错误退出。
 
-0.57.0 正式版是在 0.56.0 语言基线之上的正确性与工具链版本：两端（Rust 与自举）编译器移除了按消息关键词猜错误码的做法，所有错误发出点显式携带错误码；修复类型化空洞的内建身份识别与 bottom/可达性语义（`todo` 是内建而不是按名字查找；用户自定义 `def todo` 是普通函数，内建空洞之后的语句判为不可达）；新增 `--deny-warnings` / `-Werror`；测试在缺少 clang 时直接失败而不是静默跳过，并把 332 秒的 `selfhost_cli` 巨测拆成 8 个聚焦测试；明确说明 `src/` 零外部 Rust crate 而 `aoxn` 二进制链接 `aoxn-pkg`。0.56.0 的语言表面（`enum`/`match`、`Any`、`set[T]`、结构体方法、运算符重载、`with`、`ref`、`TVec`、元组/推导式/哈希 `dict`、`aoxn test`、闭包/lambda、生成器、trait/impl、反射、自动 GC 与 arena、类型化空洞、严格 JSON 工具契约）保持不变，详见[变更日志](CHANGELOG.md)。
+0.57.1 正式版是在 0.57.0 之上的正确性与打包修复版本：通过跨模块合并同签名 `extern def` 声明修复 stdlib 的 `getenv` 冲突（不同签名仍报 `E_RESOLVE_001`），并清理 stdlib 重复声明；为自举 loader 补齐 resolve 阶段检查（选择性导入缺名、模块别名重复、跨模块顶层重名、extern 签名冲突）；把旧的 `E_TYPE_008` OTHER 桶拆为 `E_TYPE_009`–`E_TYPE_013`，并为 `E_ASSET_001` 增加真实 CLI 探针；让语句级类型化空洞之后的语句保持可达（空洞仍满足所有路径返回检查，只在运行时执行到才 trap）；把 `aoxn-pkg` 改为默认 feature `pkg` 门控，`cargo build --no-default-features` 零外部依赖；测试保持诚实并全量通过。0.57.0 的修复（错误码显式化、类型化空洞内建身份、`--deny-warnings`/`-Werror`）与 0.56.0 的语言基线保持不变，详见[变更日志](CHANGELOG.md)。
 
 ### 为什么是 Aoxn
 
@@ -293,7 +293,7 @@ def main() -> int:
 
 ### 安装与平台
 
-- **Windows x86_64（一等平台）：** 从 [Releases](https://github.com/Ryan-178/Aoxn-Programme-Language/releases) 下载 `Aoxn-0.57.0-Setup.exe` 并双击安装，脚本安装可传 `-Console`。默认安装到 `%LOCALAPPDATA%\aoxn`，把 `aoxn` 加入 `PATH`，最后运行 `aoxn doctor`。默认不下载工具链，`-InstallClang` 才显式启用；编译和链接程序仍需 clang 与 MSVC Build Tools。
+- **Windows x86_64（一等平台）：** 从 [Releases](https://github.com/Ryan-178/Aoxn-Programme-Language/releases) 下载 `Aoxn-0.57.1-Setup.exe` 并双击安装，脚本安装可传 `-Console`。默认安装到 `%LOCALAPPDATA%\aoxn`，把 `aoxn` 加入 `PATH`，最后运行 `aoxn doctor`。默认不下载工具链，`-InstallClang` 才显式启用；编译和链接程序仍需 clang 与 MSVC Build Tools。
 - **Linux x86_64：** 自 v0.46.0 起支持编译器、可移植标准库与 X11 界面后端。准备 Rust/cargo、clang 与 C 开发工具后运行：
 
   ```bash
@@ -375,7 +375,7 @@ pnpm --dir ide typecheck
 cargo test --manifest-path ide/src-tauri/Cargo.toml
 ```
 
-特性批次验证记录（2026-12-27，Windows x86_64，clang 23.1.2）：**编译器 544 项通过、0 失败、0 忽略**（其中 `tests/pipeline.rs` 264 项；语言批次 54 项为 `closures` 7、`generators` 11、`classes_traits` 13、`reflection` 10、arena `gc` 5、自动 GC `gc_auto` 8），**包管理器 116 项通过、0 失败**。`cargo test --doc` 报告 0 个可运行测试、0 失败。0.56.0 新增内容由 `tests/typed_holes.rs`（4 项）、`tests/error_codes.rs`（7 项）、重写的 `tests/tooling_contract.rs`（8 项）以及 `tests/selfhost_cli.rs` 中的自举 GC 探针覆盖。0.57.0 的验证记录（2027-01-02，Linux 虚拟机，clang 由转发 gcc 的 wrapper 提供，并非真实 clang）：`deny_warnings` 3 项通过、`error_codes` 19 项通过、`typed_holes` 5 项通过、`selfhost_error_codes` 2 项通过、`tooling_contract` 8 项通过（51.12s）、`selfhost_cli` 8 项通过（178.52s，原单测 332s），`pipeline` 263 项通过（251.30s）。这是单机测试记录，不是安全审计；CI 覆盖情况见[变更日志](CHANGELOG.md)。
+特性批次验证记录（2026-12-27，Windows x86_64，clang 23.1.2）：**编译器 544 项通过、0 失败、0 忽略**（其中 `tests/pipeline.rs` 264 项；语言批次 54 项为 `closures` 7、`generators` 11、`classes_traits` 13、`reflection` 10、arena `gc` 5、自动 GC `gc_auto` 8），**包管理器 116 项通过、0 失败**。`cargo test --doc` 报告 0 个可运行测试、0 失败。0.56.0 新增内容由 `tests/typed_holes.rs`（4 项）、`tests/error_codes.rs`（7 项）、重写的 `tests/tooling_contract.rs`（8 项）以及 `tests/selfhost_cli.rs` 中的自举 GC 探针覆盖。0.57.1 的验证记录（2027-01-02，Linux 虚拟机，clang 由转发 gcc 的 wrapper 提供，并非真实 clang）：全量 `cargo test --locked --no-fail-fast` **57 个测试二进制共 586 项通过、0 失败、0 忽略**（其中 `pipeline` 263、`tooling_contract` 8、`selfhost_cli` 8、`error_codes` 22、`typed_holes` 5、`deny_warnings` 3、`selfhost_error_codes` 3、`rust_interop` 13）。wrapper 在测试清空 `PATH` 时补充 `/usr/bin:/bin`，使 `as`/`ld` 可用而 `rustc` 仍被隐藏。这是单机测试记录，不是安全审计；CI 覆盖情况见[变更日志](CHANGELOG.md)。
 
 ### 许可证
 
