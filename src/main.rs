@@ -218,15 +218,32 @@ match args[0].as_str() {
         // `ir` was the LLVM-IR dump until v0.28.0; it now forwards to `c`
         "ir" => cmd_c(&args[1..]),
         "doctor" => std::process::exit(doctor::cmd(&args[1..])),
+        #[cfg(feature = "pkg")]
         "pkg" => std::process::exit(aoxn_pkg::run(&args[1..])),
+        #[cfg(not(feature = "pkg"))]
+        "pkg" => pkg_disabled(),
+        #[cfg(feature = "pkg")]
         "init" | "add" | "remove" | "install" | "update" | "outdated" | "tree" | "why"
         | "publish" | "yank" | "audit" | "uninstall" | "cache" | "npm-import" | "list"
         | "freeze" | "trust" | "migrate" => std::process::exit(aoxn_pkg::run(&args)),
+        #[cfg(not(feature = "pkg"))]
+        "init" | "add" | "remove" | "install" | "update" | "outdated" | "tree" | "why"
+        | "publish" | "yank" | "audit" | "uninstall" | "cache" | "npm-import" | "list"
+        | "freeze" | "trust" | "migrate" => pkg_disabled(),
         other => {
             eprintln!("error: unknown command '{other}' (try: Aoxn --help)");
             std::process::exit(2);
         }
     }
+}
+
+#[cfg(not(feature = "pkg"))]
+fn pkg_disabled() -> ! {
+    eprintln!(
+        "error: package-manager commands are disabled in this build (compiled with --no-default-features); \
+         rebuild with `--features pkg` (the default) to enable `aoxn pkg`, `init`, `add`, `install` and related commands"
+    );
+    std::process::exit(2);
 }
 
 fn print_help() {
