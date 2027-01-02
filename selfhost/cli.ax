@@ -23,7 +23,7 @@ extern def readdir(dir: int) -> int
 extern def closedir(dir: int) -> int
 
 def cli_version() -> string:
-    return "0.55.0"
+    return "0.56.0"
 
 def cli_stdout(text: string):
     n = len(text)

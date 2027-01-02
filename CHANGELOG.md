@@ -3,7 +3,70 @@
 Notable changes to the Aoxn compiler and language. Aoxn follows semver-ish
 minor bumps while pre-1.0: each minor version is a language milestone.
 
-## [Unreleased]
+## [0.56.0] - 2027-01-02
+
+**Aoxn 0.56.0** is the first stable release since `0.55.0-snapshot-6`. It rolls
+up the language-gaps batch below (closures/lambdas, lazy generators, traits and
+impls, runtime reflection, automatic conservative mark-sweep GC, opt-in arena)
+with the 0.56.0 compiler/tooling batch:
+
+- **Typed holes (`todo("message")`)** — a placeholder expression whose type is
+  the expected type of its position (binding annotation, parameter, return,
+  call argument, or `int` by default; a statement in a non-void function takes
+  the function's return type, in a void function `void`). `aoxn check` succeeds
+  and emits a `W002` warning `typed hole (expected <T>): <message>` for each
+  hole; a non-string/arity error is a `type` error (`E_TYPE_004`). Codegen
+  emits a trap that prints `TODO: line N: message` and exits 70. Both the Rust
+  and selfhost drivers implement the same warning and byte-identical C; the
+  hole also satisfies all-paths-return and keeps following statements
+  reachable. Docs: `docs/spec.md` (§Builtins, warning table), `README.md`
+  (English + Chinese). Tests: `tests/typed_holes.rs` (4 passed locally:
+  expected-type report, bad signature, Rust vs selfhost C parity + trap exit
+  70, selfhost warning parity).
+- **Stable error codes on every diagnostic** — all error diagnostics now carry
+  a non-null `E_<SUBSYS>_<NNN>` tag from the documented 16-code table
+  (`E_LEX_001`, `E_PARSE_001`, `E_TYPE_001`–`E_TYPE_008`, `E_RESOLVE_001`,
+  `E_CODEGEN_001`, `E_LINK_001`, `E_IO_001`, `E_ASSET_001`, `E_CC_001`,
+  `E_INTERNAL_001`) instead of `"code": null`. Classification derives from the
+  pipeline stage plus stable message keywords, mirrored in
+  `src/lib.rs::classify_error` and `selfhost/cli.ax`; module/alias/binding
+  conflicts are stage `resolve` and C-emitter invariants are stage `codegen`
+  (two stages added to the documented stable token set). `docs/spec.md` carries
+  the full code table. Tests: `tests/error_codes.rs` (7 passed locally:
+  classifier table, lex/parse/type categories/io/link/cc codes, determinism).
+- **Strict JSON tooling contract** — `tests/tooling_contract.rs` was rewritten
+  around an in-file zero-dependency JSON parser (objects/arrays/escapes
+  including `\uXXXX` surrogate pairs/numbers/booleans/null; rejects trailing
+  data, duplicate keys, malformed numbers/escapes, unterminated input; 6 parser
+  self-tests) and validates the exact schemas with typed values: top-level
+  report `{ok, errors, warnings}`, each diagnostic's 7 fields/types/stage/code
+  ranges, the 10-stage token set and prefix-stage consistency, warning codes
+  `W001`/`W002`, symbols document exact fixture values, exit codes 0/1/2, and
+  stdout/stderr stream separation. It builds stage1/stage2 and drives the Rust
+  CLI and both selfhost CLIs through the same strict matrix (no per-CLI
+  relaxations); C output is checked byte-identical across processes and
+  against the Rust reference. Selfhost gaps fixed to meet the contract: usage
+  errors keep the help banner on stderr (stdout empty) and `symbols --json`
+  failures emit a JSON error report. Tests: `tests/tooling_contract.rs`
+  (8 passed locally: 6 parser + Rust CLI + stage1/stage2).
+- **Selfhost GC anchors + cache-key fix** — `tests/selfhost_cli.rs` adds a GC
+  probe exercising `ax_gc_collect`/`live_blocks`/`allocation_count`/
+  `collection_count` on stage1 and stage2 (allocation > 0, collection >= 1,
+  live blocks drop after collect, output identical to the Rust CLI, emitted C
+  contains no runtime-private symbols), plus `AOXN_NO_GC=1` checks (GC-symbol
+  program fails to link, GC-free program builds/runs). Fixed a real selfhost
+  bug: `selfhost/cli.ax`'s `cli_opt_string` cache key omitted `AOXN_NO_GC` and
+  `AOXN_GC_RUNTIME`, which could bypass opt-out via a cached GC-on executable;
+  both are now in the cache key, matching `src/main.rs`.
+- **README positioning** — English and Chinese `Why Aoxn / 为什么是 Aoxn` now
+  describe "a small compiled core with a batteries-included distribution":
+  zero-crate/no-LLVM core compiler + C backend + selfhost, with stdlib,
+  `aoxn-pkg`, IDE, web/server examples and installers as layered consumers.
+- **Release artifacts** — stable tag `v0.56.0`; the release workflow builds the
+  Windows one-file installer `Aoxn-0.56.0-Setup.exe` and verifies it into a
+  scratch prefix (`doctor` + `stdlib_demo.ax`) before attaching it with
+  `SHA256SUMS.txt`. See `docs/releases/v0.56.0.md`.
+
 
 ### Automatic GC: header-only conservative mark-sweep runtime (language-gaps A3)
 
