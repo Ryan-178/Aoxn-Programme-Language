@@ -18,14 +18,14 @@ emitting backend is the only backend (history:
 
 - **This repo IS the compiler.** Rust workspace: root `aoxn` crate +
   `crates/aoxn-pkg` (package manager). Language sources use the `.ax` extension.
-- **Current state:** compiler version 0.57.0, released as `v0.57.0` (2027-01-02).
-  On top of the 0.56.0 language baseline (closures/lambdas, generators,
-  traits/impl, reflection, opt-in arena, automatic conservative mark-sweep GC,
-  typed holes with `W002`, strict JSON tooling contract), 0.57.0 ships explicit
-  error codes emitted at every diagnostic site in both drivers, typed-hole
-  builtin identity and bottom/reachability semantics, `--deny-warnings` /
-  `-Werror`, and honest tests (missing clang fails; `selfhost_cli` split into
-  eight focused tests). See [`CHANGELOG.md`](CHANGELOG.md) for the current entry and
+- **Current state:** compiler version 0.57.1, released as `v0.57.1` (2027-01-02).
+  On top of the 0.56.0 language baseline and 0.57.0 fixes, 0.57.1 merges
+  identical-signature cross-module `extern def` declarations (fixing the stdlib
+  `getenv` conflict), adds selfhost resolve checks (`E_RESOLVE_001`), splits
+  `E_TYPE_008` into `E_TYPE_009`–`E_TYPE_013`, keeps statements after typed
+  holes reachable, and feature-gates `aoxn-pkg` behind the default `pkg`
+  feature (`--no-default-features` is dependency-free). See
+  [`CHANGELOG.md`](CHANGELOG.md) for the current entry and
   [`docs/language-gaps.md`](docs/language-gaps.md) for the gap list.
 - **Platforms:** Windows x86_64 is first-class; Linux x86_64 is supported
   (v0.46.0, including a rewritten X11 UI backend); a macOS core port is under
