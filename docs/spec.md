@@ -2070,6 +2070,9 @@ pins it; `tests/tooling_contract.rs` drives the compiled `aoxn` binary
   one-line program that imports the stdlib; exit code 0 means the toolchain
   works. `--json` is the machine-readable form. Evidence: `src/doctor.rs`.
 - `Aoxn version` — the compiler version.
+- `--deny-warnings` / `-Werror` (v0.57.0) — treat warnings as errors on
+  `check`/`c`/`build`/`run`/`test` (see the JSON report schema below); both
+  the Rust and selfhost CLIs accept it.
 
 The compiler never reads source from stdin and never prompts; every input is a
 file argument. A closed/empty stdin is the normal batch mode. Evidence:
@@ -2096,9 +2099,19 @@ Each `<Diag>` object has exactly these fields:
 | `col` | int | 1-based source column; `0` when positionless. |
 | `message` | string | Human-readable description; JSON-escaped. Not a stable machine contract (see below). |
 
-- `ok` is `true` exactly when `errors` is empty; `warnings` never flip it to
-  `false`. The document is printed on success too (with an empty `errors`
-  array), so a caller never has to parse human text to learn the outcome.
+- By default `ok` is `true` exactly when `errors` is empty; `warnings` never
+  flip it to `false`. With `--deny-warnings` (alias `-Werror`), any warning
+  makes the command exit `1` and sets `ok` to `false` even though `errors`
+  stays `[]`; warning entries keep `"severity":"warning"` and their `W001`/
+  `W002` code (they are not rewritten as errors). In plain text the warnings
+  are followed by `error: warnings treated as errors (--deny-warnings)`.
+  `--deny-warnings` is accepted by `check`, `c`, `build`, `run` and `test`;
+  the command fails before printing C text, publishing an executable or
+  running the program/tests, and `build`/`run` bypass the cache so warnings
+  are always re-evaluated. The document is printed on success too (with an
+  empty `errors` array), so a caller never has to parse human text to learn
+  the outcome. Evidence: `src/lib.rs::report_to_json_with_policy`,
+  `src/main.rs`, `selfhost/cli.ax`, `tests/deny_warnings.rs`.
 - Stream placement: for `check`, `c`, `build`, `run`, `test` and `doctor`, the
   report goes to **stderr**; stdout holds the command's product (C text, symbol
   document, executable path, or the child program's stdout). For `symbols`,

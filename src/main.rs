@@ -52,6 +52,9 @@ struct Opts {
     /// show clang's own warnings about the generated C (drops the hard-coded
     /// `-w`) — this is how a wrong `extern def` signature becomes visible
     cc_warnings: bool,
+    /// `--deny-warnings` / `-Werror`: warnings fail the invocation (exit 1).
+    /// With `--json`, the report keeps severity `warning` and sets `ok:false`.
+    deny_warnings: bool,
 }
 
 fn parse_opts(args: &[String]) -> Opts {
@@ -69,6 +72,7 @@ fn parse_opts(args: &[String]) -> Opts {
         backend: None,
         clang_args: Vec::new(),
         cc_warnings: false,
+        deny_warnings: false,
     };
     let mut level_flags = 0usize;
     let mut i = 0;
@@ -148,6 +152,10 @@ fn parse_opts(args: &[String]) -> Opts {
             }
             "--cc-warnings" => {
                 opts.cc_warnings = true;
+                i += 1;
+            }
+            "--deny-warnings" | "-Werror" => {
+                opts.deny_warnings = true;
                 i += 1;
             }
             "--" => {
@@ -250,7 +258,9 @@ fn print_help() {
                      output executable's directory). build only\n  \
          --tailwind    scan the sources for Tailwind-style class names and generate a\n\
                      utility subset into the CSS bundle (see docs/css-assets.md)\n  \
-         --json      emit diagnostics as JSON (AI-agent friendly)\n\n\
+         --json      emit diagnostics as JSON (AI-agent friendly)\n  \
+         --deny-warnings, -Werror  treat warnings as errors (exit 1; --json keeps\n  \
+                     warnings with severity warning and sets ok:false)\n\n\
          PACKAGES:\n  \
          Aoxn pkg <cmd>         package management (same as the direct aliases below)\n  \
          Aoxn init|install|uninstall|migrate|add|remove|update|outdated|tree|why|list|freeze\n  \
@@ -287,15 +297,20 @@ fn report(diags: &[Diag], json: bool) {
 /// Report a SUCCESSFUL compile: warnings only, plus the report document when
 /// `--json` asked for machine output. Always on stderr — stdout belongs to the
 /// program (`run`) or to the C text (`c`).
-fn report_ok(json: bool) {
+fn report_ok(json: bool, deny_warnings: bool) -> bool {
     let warnings = aoxn::take_warnings();
+    let denied = deny_warnings && !warnings.is_empty();
     if json {
-        eprintln!("{}", aoxn::report_to_json(&[], &warnings));
+        eprintln!("{}", aoxn::report_to_json_with_policy(&[], &warnings, deny_warnings));
     } else {
         for d in &warnings {
             eprintln!("{}", aoxn::diag_to_string(d));
         }
+        if denied {
+            eprintln!("error: warnings treated as errors (--deny-warnings)");
+        }
     }
+    denied
 }
 
 fn cmd_build(args: &[String]) {
@@ -315,7 +330,14 @@ fn cmd_build(args: &[String]) {
     // unchanged sources copies the cached executable instead of recompiling
     // and re-linking. Same key as `run`, so a `run` followed by a `build` of
     // the same program shares one cache entry.
-    let cache_path = cache_key(&opts).map(|k| cache_dir().join(format!("{k}{}", exe_suffix())));
+    // `--deny-warnings` needs the checker to see the warnings on every run,
+    // so bypass the build cache instead of reusing an artifact with no
+    // diagnostics.
+    let cache_path = if opts.deny_warnings {
+        None
+    } else {
+        cache_key(&opts).map(|k| cache_dir().join(format!("{k}{}", exe_suffix())))
+    };
     if let Some(cached) = &cache_path {
         if cached.is_file() {
             // bump the mtime so a hot entry survives `prune_cache`'s
@@ -355,7 +377,10 @@ fn cmd_build(args: &[String]) {
     }
     // the compile produced the warnings; drain them before the asset step
     // (which re-runs the loader and would otherwise be reported against)
-    report_ok(opts.json);
+    if report_ok(opts.json, opts.deny_warnings) {
+        let _ = std::fs::remove_file(&build_path);
+        std::process::exit(1);
+    }
 
     match &cache_path {
         Some(final_path) => {
@@ -441,7 +466,11 @@ fn cmd_run(args: &[String]) {
     // itself is ~18ms). Key the cached executable on the *content* of the
     // whole program (entry + all transitive imports), the compiler binary
     // itself, and every option that changes codegen.
-    let cache_path = cache_key(&opts).map(|k| cache_dir().join(format!("{k}{}", exe_suffix())));
+    let cache_path = if opts.deny_warnings {
+        None
+    } else {
+        cache_key(&opts).map(|k| cache_dir().join(format!("{k}{}", exe_suffix())))
+    };
     if let Some(cached) = &cache_path {
         if cached.is_file() {
             // bump the mtime so a hot entry survives `prune_cache`'s
@@ -474,7 +503,10 @@ fn cmd_run(args: &[String]) {
         std::process::exit(1);
     }
     // warnings belong to the compile, not to the program's own output
-    report_ok(opts.json);
+    if report_ok(opts.json, opts.deny_warnings) {
+        let _ = std::fs::remove_file(&build_path);
+        std::process::exit(1);
+    }
 
     let exe = match &cache_path {
         Some(final_path) => {
@@ -641,7 +673,10 @@ fn run_suite(opts: &Opts, entry: &Path, idx: usize) -> Result<i32, ()> {
         report(&diags, opts.json);
         return Err(());
     }
-    report_ok(opts.json);
+    if report_ok(opts.json, opts.deny_warnings) {
+        let _ = std::fs::remove_file(&exe);
+        return Err(());
+    }
     let code = run_exe(&exe, &opts.passthrough);
     let _ = std::fs::remove_file(&exe);
     Ok(code)
@@ -656,7 +691,9 @@ fn cmd_c(args: &[String]) {
     match aoxn::compile_paths_to_c_lvl(&opts.positional, opts.opt_level) {
         Ok(text) => {
             // warnings first: stdout is the C text, stderr is the metadata
-            report_ok(opts.json);
+            if report_ok(opts.json, opts.deny_warnings) {
+                std::process::exit(1);
+            }
             print!("{text}")
         }
         Err(diags) => {
@@ -677,7 +714,11 @@ fn cmd_check(args: &[String]) {
         std::process::exit(2);
     }
     match aoxn::compile_paths_to_c_lvl(&opts.positional, opts.opt_level) {
-        Ok(_) => report_ok(opts.json),
+        Ok(_) => {
+            if report_ok(opts.json, opts.deny_warnings) {
+                std::process::exit(1);
+            }
+        }
         Err(diags) => {
             report(&diags, opts.json);
             std::process::exit(1);
