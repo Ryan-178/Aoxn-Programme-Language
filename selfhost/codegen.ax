@@ -1810,14 +1810,14 @@ def hint_expr(g: Gen, e: int) -> Gen:
         return g
     if t == N_CALL():
         name = node_sval(g.c.p, e)
-        if name == "todo":
-            i = 0
-            while i < g.c.hole_node.len:
-                if vec_get(g.c.hole_node, i) == e:
-                    g.rt = vec_get(g.c.hole_ty, i)
-                    return g
-                i = i + 1
-            return g
+        # only a call recorded by the typechecker as a BUILT-IN hole is a
+        # typed hole; a user function named `todo` is an ordinary call.
+        i = 0
+        while i < g.c.hole_node.len:
+            if vec_get(g.c.hole_node, i) == e:
+                g.rt = vec_get(g.c.hole_ty, i)
+                return g
+            i = i + 1
         if is_reflection_name(name) == 1:
             g.rt = reflect_hint_type(g, name)
             return g
@@ -4488,19 +4488,17 @@ def emit_reflect_call(g: Gen, e: int, name: string) -> Gen:
 
 def emit_call(g: Gen, e: int) -> Gen:
     name = node_sval(g.c.p, e)
-    if name == "todo":
+    ty = -1
+    i = 0
+    while i < g.c.hole_node.len:
+        if vec_get(g.c.hole_node, i) == e:
+            ty = vec_get(g.c.hole_ty, i)
+        i = i + 1
+    if ty != -1:
         arg = node_child(g.c.p, e)
         if arg == -1 or node_child(g.c.p, arg) == -1:
             return gerr(g, "E_CODEGEN_001", "codegen: typed hole lost its message")
         msg = node_sval(g.c.p, node_child(g.c.p, arg))
-        ty = -1
-        i = 0
-        while i < g.c.hole_node.len:
-            if vec_get(g.c.hole_node, i) == e:
-                ty = vec_get(g.c.hole_ty, i)
-            i = i + 1
-        if ty == -1:
-            return gerr(g, "E_CODEGEN_001", "codegen: typed hole has no recorded type")
         g.used_todo = 1
         g.used_exit = 1
         line = vec_get(g.c.p.n_line, e)

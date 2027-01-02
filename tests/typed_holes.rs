@@ -22,27 +22,28 @@ struct P:
     y: float
 
 def no_impl(name: string) -> string:
-    todo("replace with real implementation")
+    return todo("replace with real implementation")
 
 def need_int(x: int) -> int:
     return x + 1
+
+def answer() -> int:
+    todo("compute answer")
+
+def caller() -> int:
+    return need_int(todo("pass the value"))
 
 def log_it():
     todo("write the logger")
 
 def main() -> int:
-    n: int = todo("compute answer")
-    print(need_int(todo("pass the value")))
-    print(no_impl("x"))
-    return n
+    return answer()
 "#;
 
 const TRAP_SRC: &str = r#"
 def main() -> int:
     print("before")
     x: int = todo("wire the answer")
-    print(x)
-    return 0
 "#;
 
 fn run(exe: &Path, args: &[&str], cwd: &Path, clang: Option<&Path>, stdlib: Option<&Path>) -> Output {
@@ -64,6 +65,10 @@ fn tool(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join(name);
     fs::write(&p, HOLES_SRC).unwrap();
     p
+}
+
+fn require_clang() -> PathBuf {
+    aoxn::find_clang().expect("clang is required for typed-hole tests; set AOXN_CLANG or install clang")
 }
 
 #[test]
@@ -110,11 +115,7 @@ fn bad_todo_signature_is_a_type_error() {
 }
 
 fn trap_both_drivers() {
-    let Some(clang) = aoxn::find_clang() else {
-        assert!(std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(), "clang required");
-        eprintln!("skipping: clang unavailable");
-        return;
-    };
+    let clang = require_clang();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dir = root.join("target").join(format!("typed-holes-trap-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -174,11 +175,7 @@ fn typed_hole_traps_and_selfhost_matches_rust() {
 
 #[test]
 fn selfhost_warns_with_the_same_w002_messages() {
-    let Some(_clang) = aoxn::find_clang() else {
-        assert!(std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(), "clang required");
-        eprintln!("skipping: clang unavailable");
-        return;
-    };
+    let _clang = require_clang();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dir = root.join("target").join(format!("typed-holes-warn-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -201,4 +198,83 @@ fn selfhost_warns_with_the_same_w002_messages() {
         assert!(report.contains(want), "missing {want:?} in {report}");
     }
     assert_eq!(report.matches("\"code\":\"W002\"").count(), 4, "warnings: {report}");
+}
+
+
+fn check_json(exe: &Path, src: &Path, dir: &Path, clang: Option<&Path>, stdlib: Option<&Path>) -> (i32, String) {
+    let out = run(exe, &["check", &src.display().to_string(), "--json"], dir, clang, stdlib);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn reachability_assignment_and_user_todo_match_across_drivers() {
+    let clang = require_clang();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("target").join(format!("typed-holes-semantics-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let rust_cli = PathBuf::from(env!("CARGO_BIN_EXE_aoxn"));
+    let stage1 = dir.join(format!("selfhost-stage1{}", exe_suffix()));
+    aoxn::build_paths_exe(&[root.join("selfhost/cli.ax").display().to_string()], &stage1, true)
+        .expect("build selfhost stage1");
+    let stdlib = root.join("stdlib");
+
+    let files = [
+        (
+            "assign_ok.ax",
+            "def f() -> int:\n    x: int = 0\n    x = todo(\"replace assignment\")\n\ndef main() -> int:\n    return f()\n",
+            0,
+            Some("typed hole (expected int): replace assignment"),
+            Some("W002"),
+        ),
+        (
+            "unreachable_stmt.ax",
+            "def main() -> int:\n    todo(\"stop\")\n    return 1\n",
+            1,
+            Some("unreachable statement after 'return' or a typed hole"),
+            Some("E_TYPE_005"),
+        ),
+        (
+            "unreachable_assign.ax",
+            "def main() -> int:\n    x: int = 0\n    x = todo(\"stop\")\n    return x\n",
+            1,
+            Some("unreachable statement after 'return' or a typed hole"),
+            Some("E_TYPE_005"),
+        ),
+        (
+            "user_todo.ax",
+            "def todo(msg: string) -> int:\n    return 7\n\ndef main() -> int:\n    x: int = todo(\"not a hole\")\n    return x + 1\n",
+            0,
+            None,
+            None,
+        ),
+    ];
+    for (name, body, want_exit, want_msg, want_code) in files {
+        let src = dir.join(name);
+        fs::write(&src, body).unwrap();
+        let (rc_rust, rust_report) = check_json(&rust_cli, &src, &dir, Some(&clang), None);
+        let (rc_self, self_report) = check_json(&stage1, &src, &dir, Some(&clang), Some(&stdlib));
+        assert_eq!(rc_rust, want_exit, "{name}: rust check report: {rust_report}");
+        assert_eq!(rc_self, want_exit, "{name}: selfhost check report: {self_report}");
+        if let Some(msg) = want_msg {
+            assert!(rust_report.contains(msg), "{name}: rust report {rust_report}");
+            assert!(self_report.contains(msg), "{name}: selfhost report {self_report}");
+        }
+        if let Some(code) = want_code {
+            assert!(rust_report.contains(&format!("\"code\":\"{code}\"")), "{name}: rust report {rust_report}");
+            assert!(self_report.contains(&format!("\"code\":\"{code}\"")), "{name}: selfhost report {self_report}");
+        }
+        if name == "user_todo.ax" {
+            assert!(!rust_report.contains("\"W002\""), "{name}: built-in hole fired for user todo: {rust_report}");
+            assert!(!self_report.contains("\"W002\""), "{name}: built-in hole fired for user todo: {self_report}");
+            for (label, exe, extra_stdlib) in [("rust", &rust_cli, None), ("selfhost", &stage1, Some(stdlib.as_path()))] {
+                let c_out = run(exe, &["c", &src.display().to_string()], &dir, Some(&clang), extra_stdlib);
+                assert_eq!(c_out.status.code(), Some(0), "{label} c: {}", String::from_utf8_lossy(&c_out.stderr));
+                let c_text = String::from_utf8_lossy(&c_out.stdout);
+                assert!(!c_text.contains("ax_todo_trap"), "{label} user todo must not compile to a trap");
+                let run_out = run(exe, &["run", &src.display().to_string()], &dir, Some(&clang), extra_stdlib);
+                assert_eq!(run_out.status.code(), Some(8), "{label} run: {}", String::from_utf8_lossy(&run_out.stderr));
+            }
+        }
+    }
 }

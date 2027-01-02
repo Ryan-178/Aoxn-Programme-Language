@@ -1938,9 +1938,10 @@ def stmt_guarantees_return(c: CState, stmt: int, try_depth: int) -> int:
     t = node_tag(c.p, stmt)
     if t == N_RETURN():
         return 1
-    if t == N_EXPRSTMT():
-        if is_todo_expr(c, node_child(c.p, stmt)) == 1:
-            return 1
+    # a built-in typed hole traps at runtime: expression statement, let
+    # initializer and assignment RHS all end the path.
+    if stmt_is_hole(c, stmt) == 1:
+        return 1
     if t == N_RAISE():
         # inside a try body a raise lands in that try's handler
         if try_depth == 0:
@@ -1993,6 +1994,8 @@ def stmt_ends_in_exit(c: CState, stmt: int) -> int:
     t = node_tag(c.p, stmt)
     if t == N_RETURN() or t == N_RAISE():
         return 1
+    if stmt_is_hole(c, stmt) == 1:
+        return 1
     if t == N_IF():
         then_b = node_child(c.p, stmt)
         then_b = node_next(c.p, then_b)
@@ -2032,19 +2035,11 @@ def match_arm_body(c: CState, arm: int) -> int:
 def check_block(c: CState, block: int) -> CState:
     st = node_child(c.p, block)
     terminated = 0
-    prev_todo = 0
     while st != -1 and c.err == 0:
-        if terminated == 1 and prev_todo == 0:
-            return cerr(c, "E_TYPE_005", "unreachable statement after 'return'")
+        if terminated == 1:
+            return cerr(c, "E_TYPE_005", "unreachable statement after 'return' or a typed hole")
         c = check_stmt(c, st)
-        prev_todo = 0
-        if node_tag(c.p, st) == N_EXPRSTMT() and is_todo_expr(c, node_child(c.p, st)) == 1:
-            prev_todo = 1
-        if prev_todo == 1:
-            # a placeholder hole traps at runtime, but later source is still
-            # allowed while the program is unfinished (mirrors Rust)
-            terminated = 0
-        elif stmt_guarantees_return(c, st, c.try_depth) == 1:
+        if stmt_guarantees_return(c, st, c.try_depth) == 1:
             terminated = 1
         st = node_next(c.p, st)
     return c
@@ -3014,12 +3009,66 @@ def check_lambda(c: CState, node: int, expected: int) -> CState:
 
 # ---- expressions ----
 
+def scope_has_name(c: CState, name: string) -> int:
+    i = 0
+    while i < c.sc_name.len:
+        if as_string(vec_get(c.sc_name, i)) == name:
+            return 1
+        i = i + 1
+    return 0
+
+# True only for the BUILT-IN typed-hole constructor `todo(...)`. A user
+# function/generic/type named todo, or a local/parameter shadowing it, is an
+# ordinary callable and gets no hole semantics (mirrors Rust).
 def is_todo_expr(c: CState, e: int) -> int:
     if e == -1:
         return 0
-    if node_tag(c.p, e) == N_CALL() and node_sval(c.p, e) == "todo":
-        return 1
+    if node_tag(c.p, e) != N_CALL():
+        return 0
+    if node_sval(c.p, e) != "todo":
+        return 0
+    if sig_index(c, "todo") != -1:
+        return 0
+    if gen_index(c, "todo") != -1:
+        return 0
+    if struct_known(c, "todo") == 1:
+        return 0
+    if enum_known(c, "todo") == 1:
+        return 0
+    if trait_index(c, "todo") != -1:
+        return 0
+    if scope_has_name(c, "todo") == 1:
+        return 0
+    return 1
+
+def node_is_hole(c: CState, e: int) -> int:
+    if e == -1:
+        return 0
+    i = 0
+    while i < c.hole_node.len:
+        if vec_get(c.hole_node, i) == e:
+            return 1
+        i = i + 1
     return 0
+
+# the direct expression of a hole-capable statement (expression statement,
+# let initializer, or assignment RHS), or -1
+def stmt_hole_expr(c: CState, stmt: int) -> int:
+    t = node_tag(c.p, stmt)
+    if t == N_EXPRSTMT():
+        return node_child(c.p, stmt)
+    if t == N_LET():
+        if node_ival(c.p, stmt) == 1:
+            ann = node_child(c.p, stmt)
+            return node_next(c.p, ann)
+        return node_child(c.p, stmt)
+    if t == N_ASSIGN():
+        target = node_child(c.p, stmt)
+        return node_next(c.p, target)
+    return -1
+
+def stmt_is_hole(c: CState, stmt: int) -> int:
+    return node_is_hole(c, stmt_hole_expr(c, stmt))
 
 # typed hole: `todo("message")` is a bottom-typed placeholder. It takes the
 # surrounding expected type when one is known (else int), records a W002
@@ -3051,7 +3100,7 @@ def check_todo(c: CState, e: int, want: int) -> CState:
 
 # expected-type-aware wrapper for the contexts where a typed hole matters
 def check_expr_h(c: CState, e: int, want: int) -> CState:
-    if want != -1 and is_todo_expr(c, e) == 1:
+    if is_todo_expr(c, e) == 1:
         return check_todo(c, e, want)
     return check_expr(c, e)
 
@@ -3172,7 +3221,7 @@ def check_expr(c: CState, e: int) -> CState:
     if t == N_SETLIT():
         return check_setlit(c, e)
     if t == N_CALL():
-        if node_sval(c.p, e) == "todo":
+        if is_todo_expr(c, e) == 1:
             return check_todo(c, e, -1)
         return check_call(c, e)
     if t == N_METHODCALL():
