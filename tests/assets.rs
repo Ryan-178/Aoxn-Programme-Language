@@ -21,14 +21,8 @@ fn tmp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn have_clang() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("AOXN_CLANG") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+fn require_clang() -> PathBuf {
+    aoxn::find_clang().unwrap_or_else(|| panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH"))
 }
 
 /// Build `main` (with its sibling assets) and run it, returning stdout.
@@ -211,10 +205,7 @@ fn distinct_modules_hash_the_same_name_differently() {
 
 #[test]
 fn styles_returns_bundle_and_fingerprint() {
-    let Some(_clang) = have_clang() else {
-        eprintln!("skipping: set AOXN_CLANG to run (needs clang)");
-        return;
-    };
+    let _clang = require_clang();
     let dir = tmp_dir("e2e");
     std::fs::write(dir.join("a.css"), "/* c */\n.a { color : red ; }").unwrap();
     let main = dir.join("main.ax");
@@ -240,10 +231,7 @@ fn styles_returns_bundle_and_fingerprint() {
 
 #[test]
 fn module_accessor_returns_hashed_name() {
-    let Some(_clang) = have_clang() else {
-        eprintln!("skipping: set AOXN_CLANG to run (needs clang)");
-        return;
-    };
+    let _clang = require_clang();
     let dir = tmp_dir("mod");
     std::fs::write(dir.join("page.module.css"), ".title { color: red }").unwrap();
     let main = dir.join("main.ax");

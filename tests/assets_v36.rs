@@ -21,13 +21,8 @@ fn tmp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn have_clang() -> Option<PathBuf> {
-    let p = std::env::var("AOXN_CLANG").ok().map(PathBuf::from)?;
-    if p.is_file() {
-        Some(p)
-    } else {
-        None
-    }
+fn require_clang() -> PathBuf {
+    aoxn::find_clang().unwrap_or_else(|| panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH"))
 }
 
 /// Build an entry, run it, and return stdout.
@@ -158,10 +153,7 @@ fn scan_css_urls_finds_only_local_targets() {
 
 #[test]
 fn the_bundle_name_is_the_file_on_disk() {
-    let Some(_clang) = have_clang() else {
-        eprintln!("skipping: set AOXN_CLANG to run (needs clang)");
-        return;
-    };
+    let _clang = require_clang();
     let dir = tmp_dir("emit-name");
     std::fs::write(dir.join("a.css"), ".a{color:red}").unwrap();
     let main = write_main(
@@ -222,10 +214,7 @@ fn an_empty_asset_set_emits_nothing() {
 
 #[test]
 fn module_binding_gives_dot_access() {
-    let Some(_clang) = have_clang() else {
-        eprintln!("skipping: set AOXN_CLANG to run (needs clang)");
-        return;
-    };
+    let _clang = require_clang();
     let dir = tmp_dir("dot");
     std::fs::write(dir.join("page.module.css"), ".title{color:red}\n.body{margin:0}").unwrap();
     let main = dir.join("main.ts");

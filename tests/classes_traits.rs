@@ -817,9 +817,7 @@ fn trait_value_and_constraint_errors_are_named() {
 #[test]
 fn stage2_selfhost_supports_traits_and_impls() {
     let Some(clang) = aoxn::find_clang() else {
-        assert!(std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(), "clang required");
-        eprintln!("skipping: clang unavailable");
-        return;
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let root = root();
     let dir = scratch_dir("stage2");

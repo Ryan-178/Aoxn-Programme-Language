@@ -1248,12 +1248,10 @@ fn rust_cli_report_symbols_schema_and_streams() {
 #[test]
 fn selfhost_stage1_stage2_match_the_same_contract() {
     let Some(clang) = aoxn::find_clang() else {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang required by AOXN_TEST_REQUIRE_CLANG"
+        panic!(
+            "clang (C linker) is required for this test: \
+             set AOXN_CLANG to a clang driver or add clang to PATH"
         );
-        eprintln!("skipping: clang unavailable");
-        return;
     };
 
     let scratch = Scratch::new("selfhost");

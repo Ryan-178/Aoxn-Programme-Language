@@ -93,12 +93,7 @@ fn checked(command: &mut Command) -> Output {
 #[test]
 fn linux_headers_match_aoxn_layouts_and_native_operations() {
     let Some(clang) = aoxn::find_clang() else {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang required"
-        );
-        eprintln!("SKIP Linux ABI fixture: clang not found");
-        return;
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let scratch =
         Scratch(std::env::temp_dir().join(format!("aoxn-linux-abi-{}", std::process::id())));

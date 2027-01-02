@@ -7,10 +7,9 @@ use std::process::Command;
 #[cfg(unix)]
 #[test]
 fn posix_local_time_observes_timezone() {
-    if aoxn::find_clang().is_none() {
-        assert!(std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none());
-        return;
-    }
+    let Some(_clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
+    };
     std::env::set_var("AOXN_STDLIB", abs("stdlib"));
     let dir = std::env::temp_dir().join(format!("aoxn-local-zone-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -210,10 +209,9 @@ def find(s: string, needle: string) -> bool:
 
 #[test]
 fn datetime_module_conversions() {
-    if aoxn::find_clang().is_none() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let Some(_clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
+    };
     // the drivers import stdlib modules BY NAME, which exercises the
     // AOXN_STDLIB resolution path (env -> <root>/lib/stdlib -> checkout)
     std::env::set_var("AOXN_STDLIB", abs("stdlib"));
@@ -294,10 +292,9 @@ stderr:
 /// Running the same assertion on Linux CI is what makes it a two-way pin.
 #[test]
 fn clock_modules_reference_only_this_platform() {
-    if aoxn::find_clang().is_none() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let Some(_clang) = aoxn::find_clang() else {
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
+    };
     std::env::set_var("AOXN_STDLIB", abs("stdlib"));
     let dir = std::env::temp_dir().join(format!("aoxn-clock-platforms-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

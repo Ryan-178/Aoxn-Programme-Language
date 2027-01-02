@@ -1110,12 +1110,7 @@ fn status_code(out: &Output) -> Option<i32> {
 #[test]
 fn selfhost_stage2_supports_reflection() {
     let Some(clang) = aoxn::find_clang() else {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang required"
-        );
-        eprintln!("skipping: clang unavailable");
-        return;
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dir = root.join("target").join(format!("reflection-selfhost-{}", std::process::id()));

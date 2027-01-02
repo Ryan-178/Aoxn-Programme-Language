@@ -116,12 +116,7 @@ fn threading_and_futures() {
 #[test]
 fn threading_runs_through_the_selfhost_cli() {
     let Some(clang) = aoxn::find_clang() else {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang required"
-        );
-        eprintln!("skipping: clang unavailable");
-        return;
+        panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH");
     };
     let dir = root().join("target").join(format!("threading-selfhost-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

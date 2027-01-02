@@ -55,19 +55,16 @@ impl Drop for Scratch {
     }
 }
 
-/// (clang, rustc) when both are available; otherwise skip (or fail under the
-/// CI require-envs). The two requirements are separate so a machine with
-/// only one toolchain still runs the other's tests.
+/// (clang, rustc) when both are available; clang is required unconditionally,
+/// rustc still honors the `AOXN_TEST_REQUIRE_RUSTC` opt-out.
 fn toolchains() -> Option<(PathBuf, PathBuf)> {
-    let clang = aoxn::find_clang();
-    let rustc = aoxn::rust::find_rustc();
-    if clang.is_none() {
-        assert!(
-            std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-            "clang is required for this test run; set AOXN_CLANG"
+    let Some(clang) = aoxn::find_clang() else {
+        panic!(
+            "clang (C linker) is required for this test run; \
+             set AOXN_CLANG to a clang driver or add clang to PATH"
         );
-        eprintln!("SKIP: clang not found; set AOXN_CLANG");
-    }
+    };
+    let rustc = aoxn::rust::find_rustc();
     if rustc.is_none() {
         assert!(
             std::env::var_os("AOXN_TEST_REQUIRE_RUSTC").is_none(),
@@ -75,7 +72,7 @@ fn toolchains() -> Option<(PathBuf, PathBuf)> {
         );
         eprintln!("SKIP: rustc not found; set AOXN_RUSTC");
     }
-    match (clang, rustc) {
+    match (Some(clang), rustc) {
         (Some(c), Some(r)) => Some((c, r)),
         _ => None,
     }
@@ -367,16 +364,11 @@ fn check_c_symbols_work_without_rustc() {
     // NO rustc at all, while `build` fails with the bridge's own diagnostic.
     // Run the real CLI with rustc hidden (empty PATH + an empty HOME) so the
     // guarantee is pinned end to end, not just by reading the call graph.
-    let clang = match aoxn::find_clang() {
-        Some(c) => c,
-        None => {
-            assert!(
-                std::env::var_os("AOXN_TEST_REQUIRE_CLANG").is_none(),
-                "clang is required for this test run; set AOXN_CLANG"
-            );
-            eprintln!("SKIP: clang not found");
-            return;
-        }
+    let Some(clang) = aoxn::find_clang() else {
+        panic!(
+            "clang (C linker) is required for this test run; \
+             set AOXN_CLANG to a clang driver or add clang to PATH"
+        );
     };
     let scratch = Scratch::new();
     std::fs::write(scratch.0.join("native.rs"), NATIVE_RS).unwrap();

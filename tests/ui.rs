@@ -34,8 +34,8 @@ fn temp_dir(name: &str) -> PathBuf {
 /// without it (this dev box included) the runnable tests cannot run at all,
 /// so they report a skip instead of failing — same pattern as the
 /// self-hosting tests in tests/pipeline.rs.
-fn have_clang() -> bool {
-    aoxn::find_clang().is_some()
+fn require_clang() -> PathBuf {
+    aoxn::find_clang().unwrap_or_else(|| panic!("clang (C linker) is required for this test: set AOXN_CLANG to a clang driver or add clang to PATH"))
 }
 
 /// run an exe with a hard timeout so a wedged frame loop can never hang CI
@@ -66,10 +66,7 @@ fn run_with_timeout(exe: &PathBuf, secs: u64) -> (Option<i32>, String) {
 
 #[test]
 fn ui_pure_helpers_utf16_rgb_ids() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     // exercises the platform-independent half of stdlib/ui.ax: UTF-8 ->
     // UTF-16 (ASCII, 2/3-byte and astral), COLORREF packing, i32 assembly,
@@ -138,10 +135,7 @@ fn ui_pure_helpers_utf16_rgb_ids() {
 #[cfg(windows)]
 #[test]
 fn ui_window_selfclose_smoke() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     // creates a real window, runs ~90 frames (~1.5s at the 15ms frame cap),
     // then closes itself cleanly. Exit code 3 = no window (headless CI
@@ -204,10 +198,7 @@ fn ui_window_selfclose_smoke() {
 /// logic over the shared heap block — no window, every platform.
 #[test]
 fn ui_layout_text_focus_portable() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     let dir = temp_dir("v2pure");
     let src = dir.join("ui_v2pure.ax");
@@ -359,10 +350,7 @@ fn ui_layout_text_focus_portable() {
 #[cfg(windows)]
 #[test]
 fn ui_window_v2_widgets_smoke() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     let dir = temp_dir("v2smoke");
     let src = dir.join("ui_v2smoke.ax");
@@ -443,10 +431,7 @@ fn ui_window_v2_widgets_smoke() {
 /// every platform.
 #[test]
 fn ui_v3_portable() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     let dir = temp_dir("v3pure");
     let src = dir.join("ui_v3pure.ax");
@@ -591,10 +576,7 @@ fn ui_v3_portable() {
 #[cfg(windows)]
 #[test]
 fn ui_window_v3_widgets_smoke() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     let dir = temp_dir("v3smoke");
     let src = dir.join("ui_v3smoke.ax");
@@ -718,10 +700,7 @@ fn ui_window_v3_widgets_smoke() {
 #[test]
 #[cfg(windows)]
 fn ui_clip_stack_restores_and_culls() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     let dir = temp_dir("clip");
     let src = dir.join("ui_clip.ax");
@@ -862,10 +841,7 @@ def main() -> int:
 /// leans on.
 #[test]
 fn ui_layout_overflow_and_arena_escape() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     let dir = temp_dir("layovf");
     let src = dir.join("ui_layovf.ax");
@@ -972,10 +948,7 @@ fn ui_layout_overflow_and_arena_escape() {
 #[cfg(windows)]
 #[test]
 fn ui_press_claim_cycle() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     let dir = temp_dir("press");
     let src = dir.join("ui_press.ax");
@@ -1084,10 +1057,7 @@ fn ui_press_claim_cycle() {
 #[cfg(windows)]
 #[test]
 fn ui_font_height_is_a_cached_constant() {
-    if !have_clang() {
-        eprintln!("skipping: clang not found (set AOXN_CLANG or add clang to PATH)");
-        return;
-    }
+    let _clang = require_clang();
 
     let dir = temp_dir("fonth");
     let src = dir.join("ui_fonth.ax");
