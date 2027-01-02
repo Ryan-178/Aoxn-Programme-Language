@@ -351,30 +351,18 @@ fn missing_file_is_an_io_error_with_documented_code() {
 #[test]
 fn link_failure_carries_documented_code() {
     let s = Scratch::new("link");
-    let f = s.write("ok.ax", "def main() -> int:\n    return 0\n");
-    // Test-only clang stand-in: compile the object with gcc, reject the link
-    // step so the failure reaches the `link` stage.
-    let bin = s.0.join("bin");
-    std::fs::create_dir_all(&bin).expect("bin dir");
-    let clang = bin.join("clang");
-    std::fs::write(
-        &clang,
-        "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"-c\" ]; then exec gcc \"$@\"; fi; done\nexit 1\n",
-    )
-    .expect("write wrapper");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&clang, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-    let path = format!("{}:/usr/bin:/bin", bin.display());
-    let clang_s = clang.to_string_lossy().into_owned();
-    let envs = [("PATH", path.as_str()), ("AOXN_CLANG", clang_s.as_str())];
+    // A call to an undefined C symbol compiles cleanly and fails at link time
+    // with the real toolchain on every platform (a shell-script clang stand-in
+    // cannot be spawned on Windows).
+    let f = s.write(
+        "ok.ax",
+        "extern def aoxn_missing_symbol_for_link_test() -> int\n\ndef main() -> int:\n    return aoxn_missing_symbol_for_link_test()\n",
+    );
     let out = s.0.join("out-bin");
     let f_s = f.to_string_lossy().into_owned();
     let out_s = out.to_string_lossy().into_owned();
     let args = ["build", f_s.as_str(), "-o", out_s.as_str(), "--json"];
-    let (status, _out, err) = run(&args, &envs);
+    let (status, _out, err) = run(&args, &[]);
     assert_eq!(status, 1, "stderr: {err}");
     assert!(!err.contains("\"code\":null"), "{err}");
     let codes = codes(&err);
