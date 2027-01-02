@@ -53,7 +53,7 @@ pub struct Diag {
     pub severity: Severity,
     /// stable machine-readable tag. Errors always carry a non-`None` code from
     /// the documented table in `docs/spec.md` (Tooling contract → Error codes);
-    /// warnings use `W001` (unused binding) / reserved `W002` (typed hole).
+    /// warnings use `W001` (unused binding) / `W002` (typed hole).
     pub code: Option<&'static str>,
 }
 
@@ -428,14 +428,14 @@ pub fn compile_paths_to_c_lvl(paths: &[String], opt_level: u8) -> Result<String,
 
 fn finish_to_object(program: Program, obj_path: &Path, opt_level: u8) -> Result<(), Vec<Diag>> {
     let out = timed("typecheck", || typecheck::check(&program)).map_err(|d| vec![d])?;
-    let typecheck::CheckOutput { instances, call_map, closure_info, gen_sites, .. } = out;
+    let typecheck::CheckOutput { instances, call_map, closure_info, gen_sites, hole_types, .. } = out;
     let mut program = program;
     // only concrete functions reach codegen: drop generic declarations,
     // append their monomorphized instances
     program.funcs.retain(|f| f.type_params.is_empty());
     program.funcs.extend(instances);
     timed("codegen", || {
-        codegen_c::generate_to_object(&program, obj_path, opt_level, &call_map, &closure_info, &gen_sites)
+        codegen_c::generate_to_object(&program, obj_path, opt_level, &call_map, &closure_info, &gen_sites, &hole_types)
     })
     .map_err(|d| vec![d])?;
     Ok(())
@@ -443,14 +443,14 @@ fn finish_to_object(program: Program, obj_path: &Path, opt_level: u8) -> Result<
 
 fn finish_to_c(program: Program, _opt_level: u8) -> Result<String, Vec<Diag>> {
     let out = timed("typecheck", || typecheck::check(&program)).map_err(|d| vec![d])?;
-    let typecheck::CheckOutput { instances, call_map, closure_info, gen_sites, .. } = out;
+    let typecheck::CheckOutput { instances, call_map, closure_info, gen_sites, hole_types, .. } = out;
     let mut program = program;
     program.funcs.retain(|f| f.type_params.is_empty());
     program.funcs.extend(instances);
     // `aoxn c` had no codegen timer at all — finish_to_object wraps it and
     // this arm did not, so the one command whose whole job IS codegen could
     // not be measured. Wrapping it changes stderr only, never the C text.
-    timed("codegen", || codegen_c::generate_c_text(&program, &call_map, &closure_info, &gen_sites))
+    timed("codegen", || codegen_c::generate_c_text(&program, &call_map, &closure_info, &gen_sites, &hole_types))
         .map_err(|m| vec![Diag::codegen(m)])
 }
 

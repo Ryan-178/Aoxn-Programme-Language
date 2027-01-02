@@ -109,9 +109,14 @@ def cli_warnings_json(names: Vec, lines: Vec, cols: Vec, file: string) -> string
         if i > 0:
             out = out + ","
         nm = as_string(vec_get(names, i))
-        out = out + "{\"stage\":\"type\",\"severity\":\"warning\",\"code\":\"W001\""
+        code = "W001"
+        text = "unused variable '" + nm + "' (assigned but never read)"
+        if starts_with(nm, "W002|") == 1:
+            code = "W002"
+            text = str_sub(nm, 5, len(nm))
+        out = out + "{\"stage\":\"type\",\"severity\":\"warning\",\"code\":\"" + code + "\""
         out = out + ",\"file\":" + js_str(file) + ",\"line\":" + str(vec_get(lines, i)) + ",\"col\":" + str(vec_get(cols, i))
-        out = out + ",\"message\":" + js_str("unused variable '" + nm + "' (assigned but never read)") + "}"
+        out = out + ",\"message\":" + js_str(text) + "}"
         i = i + 1
     return out + "]"
 
@@ -119,7 +124,10 @@ def cli_warnings_text(names: Vec, lines: Vec, cols: Vec, file: string):
     i = 0
     while i < names.len:
         nm = as_string(vec_get(names, i))
-        cli_stderr_text("[type] " + file + ":" + str(vec_get(lines, i)) + ":" + str(vec_get(cols, i)) + ": unused variable '" + nm + "' (assigned but never read)
+        text = "unused variable '" + nm + "' (assigned but never read)"
+        if starts_with(nm, "W002|") == 1:
+            text = str_sub(nm, 5, len(nm))
+        cli_stderr_text("[type] " + file + ":" + str(vec_get(lines, i)) + ":" + str(vec_get(cols, i)) + ": " + text + "
 ")
         i = i + 1
 

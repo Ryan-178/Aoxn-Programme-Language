@@ -1064,8 +1064,9 @@ pub fn generate_to_object(
     call_map: &HashMap<usize, String>,
     closure_info: &HashMap<usize, ClosureInfo>,
     gen_sites: &HashSet<usize>,
+    hole_types: &HashMap<usize, Type>,
 ) -> Result<(), Diag> {
-    let text = generate_c_text(program, call_map, closure_info, gen_sites).map_err(Diag::codegen)?;
+    let text = generate_c_text(program, call_map, closure_info, gen_sites, hole_types).map_err(Diag::codegen)?;
     if std::env::var("AOXN_DUMP_C").is_ok() {
         eprintln!("{text}");
     }
@@ -1150,8 +1151,9 @@ pub fn generate_c_text(
     call_map: &HashMap<usize, String>,
     closure_info: &HashMap<usize, ClosureInfo>,
     gen_sites: &HashSet<usize>,
+    hole_types: &HashMap<usize, Type>,
 ) -> Result<String, String> {
-    let mut g = GenC::new(program, call_map, closure_info, gen_sites)?;
+    let mut g = GenC::new(program, call_map, closure_info, gen_sites, hole_types)?;
     let mut protos: Vec<String> = Vec::new();
     let mut bodies: Vec<String> = Vec::new();
     for f in &program.funcs {
@@ -1172,6 +1174,8 @@ struct GenC<'a> {
     /// language-gaps C3). Drives the raise analysis: stepping a generator can
     /// set the error slot.
     gen_sites: &'a HashSet<usize>,
+    /// typed-hole call sites -> expected type (recorded by the checker)
+    hole_types: &'a HashMap<usize, Type>,
     /// every concrete function (user + monomorphized instances + externs)
     sigs: HashMap<String, FnSig, FastBuild>,
     struct_fields: HashMap<String, Vec<(String, Type)>, FastBuild>,
@@ -1279,6 +1283,8 @@ struct GenC<'a> {
     /// `s[i]`, `s[a:b]`, `x in s` and `for c in s` (v0.51.2) all ride on the
     /// same three byte-wise string helpers, so they share one flag.
     used_str_seq: bool,
+    /// `todo("...")` typed holes: emit the abort helper `ax_todo_trap`
+    used_todo: bool,
     /// `x in <array>` (v0.51.2): one linear-scan helper per element type and
     /// length. A `BTreeMap`, not a `HashSet`: the preamble must be byte-
     /// identical across processes (see docs — `c_text_is_stable_across_
@@ -1369,6 +1375,7 @@ impl<'a> GenC<'a> {
         call_map: &'a HashMap<usize, String>,
         closure_info: &'a HashMap<usize, ClosureInfo>,
         gen_sites: &'a HashSet<usize>,
+        hole_types: &'a HashMap<usize, Type>,
     ) -> Result<GenC<'a>, String> {
         let mut generator_fns: HashSet<String> = HashSet::new();
         for f in &program.funcs {
@@ -1387,6 +1394,7 @@ impl<'a> GenC<'a> {
             call_map,
             closure_info,
             gen_sites,
+            hole_types,
             sigs: HashMap::default(),
             struct_fields: HashMap::default(),
             struct_names: HashSet::new(),
@@ -1429,6 +1437,7 @@ impl<'a> GenC<'a> {
             used_pow_i: false,
             used_bit_pun: false,
             used_str_seq: false,
+            used_todo: false,
             in_helpers: BTreeMap::new(),
             fmt_helpers: BTreeMap::new(),
             fmt_count: 0,
@@ -2665,6 +2674,17 @@ impl<'a> GenC<'a> {
             s.push_str(
                 "void exit(int);\n\
                  static void ax_exit(long long code) { exit((int)code); }\n\n",
+            );
+        }
+        if self.used_todo {
+            // typed holes: print the message + source line and abort. Uses
+            // __builtin_printf (no headers) and ax_exit (emitted because
+            // used_exit is set alongside used_todo).
+            s.push_str(
+                "static long long ax_todo_trap(long long line, const char* msg) {\n    \
+                 __builtin_printf(\"TODO: line %lld: %s\\n\", line, msg);\n    \
+                 ax_exit(70);\n    \
+                 return 0;\n}\n\n",
             );
         }
         // argc()/arg(i) (v0.42.0): the wrapper `main` fills these; `ax_arg`
@@ -6011,8 +6031,42 @@ fn block_returns_all(block: &Block) -> bool {
     }
 
     fn emit_call(&mut self, name: &str, args: &[Arg], pos: &Pos, expr: &Expr) -> Result<Type, String> {
-        // generic calls are routed to their monomorphized instance
         let node = expr as *const Expr as usize;
+        // typed hole: emit a runtime trap that names the source line, then a
+        // zero value of the expected type so the surrounding C stays typed.
+        // The trap never returns; exit status 70 marks "unimplemented".
+        if name == "todo" {
+            let msg = match args.first().map(|a| &a.value) {
+                Some(Expr::Str(s, _)) => s.clone(),
+                _ => return Err("internal error: todo() argument was not checked".into()),
+            };
+            let ty = self
+                .hole_types
+                .get(&node)
+                .cloned()
+                .ok_or_else(|| "internal error: typed hole has no recorded type".to_string())?;
+            self.used_todo = true;
+            self.used_exit = true;
+            if ty == Type::Void {
+                // a statement-position hole in a void function: the trap call
+                // itself is the expression (there is no `(void){0}` literal).
+                self.out.push_str(&format!(
+                    "(ax_todo_trap({}, {}))",
+                    pos.line,
+                    Self::c_string_lit(&msg)
+                ));
+            } else {
+                let ct = self.c_type(&ty);
+                self.out.push_str(&format!(
+                    "(ax_todo_trap({}, {}), ({}){{0}})",
+                    pos.line,
+                    Self::c_string_lit(&msg),
+                    ct
+                ));
+            }
+            return Ok(ty);
+        }
+        // generic calls are routed to their monomorphized instance
         let routed = self.call_map.get(&node).map(|s| s.as_str());
         let name: &str = routed.unwrap_or(name);
         let _ = pos;
@@ -7089,6 +7143,11 @@ if matches!(op, Is | IsNot) {
 
     fn hint(&mut self, expr: &Expr) -> Result<Type, String> {
         match expr {
+            Expr::Call { name, .. } if name == "todo" => self
+                .hole_types
+                .get(&(expr as *const Expr as usize))
+                .cloned()
+                .ok_or_else(|| "internal error: typed hole has no recorded type".to_string()),
             Expr::Cast { to, .. } => Ok(to.clone()),
             Expr::SizeOf { .. } => Ok(Type::Int),
             Expr::Lambda { .. } => self
