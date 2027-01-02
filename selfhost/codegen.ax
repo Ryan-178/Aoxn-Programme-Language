@@ -334,6 +334,7 @@ struct Gen:
     used_reflect: int
     rf_id: int           # last registered descriptor id
     used_bit_pun: int
+    used_todo: int
     used_str_seq: int
     in_name: Vec
     in_body: Vec
@@ -464,6 +465,7 @@ def gen_new(c: CState) -> Gen:
         used_reflect=0,
         rf_id=-1,
         used_bit_pun=0,
+        used_todo=0,
         used_str_seq=0,
         in_name=vec_new(),
         in_body=vec_new(),
@@ -1787,6 +1789,14 @@ def hint_expr(g: Gen, e: int) -> Gen:
         return g
     if t == N_CALL():
         name = node_sval(g.c.p, e)
+        if name == "todo":
+            i = 0
+            while i < g.c.hole_node.len:
+                if vec_get(g.c.hole_node, i) == e:
+                    g.rt = vec_get(g.c.hole_ty, i)
+                    return g
+                i = i + 1
+            return g
         if is_reflection_name(name) == 1:
             g.rt = reflect_hint_type(g, name)
             return g
@@ -4457,6 +4467,33 @@ def emit_reflect_call(g: Gen, e: int, name: string) -> Gen:
 
 def emit_call(g: Gen, e: int) -> Gen:
     name = node_sval(g.c.p, e)
+    if name == "todo":
+        arg = node_child(g.c.p, e)
+        if arg == -1 or node_child(g.c.p, arg) == -1:
+            return gerr(g, "codegen: typed hole lost its message")
+        msg = node_sval(g.c.p, node_child(g.c.p, arg))
+        ty = -1
+        i = 0
+        while i < g.c.hole_node.len:
+            if vec_get(g.c.hole_node, i) == e:
+                ty = vec_get(g.c.hole_ty, i)
+            i = i + 1
+        if ty == -1:
+            return gerr(g, "codegen: typed hole has no recorded type")
+        g.used_todo = 1
+        g.used_exit = 1
+        line = vec_get(g.c.p.n_line, e)
+        if ty_tag(g.c, ty) == TY_VOID():
+            g.text = "(ax_todo_trap(" + str(line) + ", " + c_string_lit(msg) + "))"
+            g.rk = RK_VOID()
+        else:
+            ct = c_type_name(g, ty)
+            g.text = "(ax_todo_trap(" + str(line) + ", " + c_string_lit(msg) + "), (" + ct + "){0})"
+            g.rk = tag_kind(ty_tag(g.c, ty))
+            if g.rk == -1:
+                g.rk = RK_STRUCT()
+        g.rt = ty
+        return g
     if is_reflection_name(name) == 1:
         return emit_reflect_call(g, e, name)
     # ---- C3: generator builtin `next(g)` -> T | None ----
@@ -7006,6 +7043,8 @@ def assemble(g: Gen, main_fni: int) -> Gen:
         s = s + reflect_shims_text(g) + "\n"
     if g.used_exit == 1:
         s = s + "void exit(int);\nstatic void ax_exit(long long code) { exit((int)code); }\n\n"
+    if g.used_todo == 1:
+        s = s + "static long long ax_todo_trap(long long line, const char* msg) {\n    __builtin_printf(\"TODO: line %lld: %s\\n\", line, msg);\n    ax_exit(70);\n    return 0;\n}\n\n"
     if g.used_argv == 1:
         s = s + "static long long ax_argc = 0;\nstatic char** ax_argv = 0;\nstatic const char* ax_arg(long long i) { return (i >= 0 && i < ax_argc) ? ax_argv[i + 1] : \"\"; }\n\n"
     i = 0

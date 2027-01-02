@@ -199,6 +199,9 @@ struct CState:
     wn_name: Vec
     wn_line: Vec
     wn_col: Vec
+    # typed holes: `todo("msg")` call node id -> expected type index
+    hole_node: Vec
+    hole_ty: Vec
     # A1: names of reference locals definitely bound at this point
     ref_bound: Vec
     # closure (C2) info, one row per lambda expression node, keyed by node id
@@ -384,6 +387,8 @@ def checker_state() -> CState:
         wn_name=vec_new(),
         wn_line=vec_new(),
         wn_col=vec_new(),
+        hole_node=vec_new(),
+        hole_ty=vec_new(),
         ref_bound=vec_new(),
         t_typeinfo=0,
         t_reflvalue=0,
@@ -1930,6 +1935,9 @@ def stmt_guarantees_return(c: CState, stmt: int, try_depth: int) -> int:
     t = node_tag(c.p, stmt)
     if t == N_RETURN():
         return 1
+    if t == N_EXPRSTMT():
+        if is_todo_expr(c, node_child(c.p, stmt)) == 1:
+            return 1
     if t == N_RAISE():
         # inside a try body a raise lands in that try's handler
         if try_depth == 0:
@@ -2021,11 +2029,19 @@ def match_arm_body(c: CState, arm: int) -> int:
 def check_block(c: CState, block: int) -> CState:
     st = node_child(c.p, block)
     terminated = 0
+    prev_todo = 0
     while st != -1 and c.err == 0:
-        if terminated == 1:
+        if terminated == 1 and prev_todo == 0:
             return cerr(c, "unreachable statement after 'return'")
         c = check_stmt(c, st)
-        if stmt_guarantees_return(c, st, c.try_depth) == 1:
+        prev_todo = 0
+        if node_tag(c.p, st) == N_EXPRSTMT() and is_todo_expr(c, node_child(c.p, st)) == 1:
+            prev_todo = 1
+        if prev_todo == 1:
+            # a placeholder hole traps at runtime, but later source is still
+            # allowed while the program is unfinished (mirrors Rust)
+            terminated = 0
+        elif stmt_guarantees_return(c, st, c.try_depth) == 1:
             terminated = 1
         st = node_next(c.p, st)
     return c
@@ -2087,7 +2103,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
             elif node_tag(c.p, value) == N_ARRAYLIT() and ann_ty != -1 and ty_tag(c, ann_ty) == TY_ARRAY():
                 c = check_arraylit(c, value, ty_elem(c, ann_ty))
             else:
-                c = check_expr(c, value)
+                c = check_expr_h(c, value, ann_ty)
             if c.err == 1:
                 return c
             vty = c.r_ty
@@ -2195,7 +2211,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
                 if rb_contains(c, tnm) == 0:
                     return cerr(c, "reference '" + tnm + "' may be unbound here: it is bound inside a branch or loop that can be skipped")
             inner = ty_elem(c, dty)
-            c = check_expr(c, value)
+            c = check_expr_h(c, value, inner)
             if c.err == 1:
                 return c
             if assignable(c, inner, c.r_ty) == 0:
@@ -2203,7 +2219,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
             if tnm != "":
                 c = warn_read(c, tnm)
             return c
-        c = check_expr(c, value)
+        c = check_expr_h(c, value, dty)
         if c.err == 1:
             return c
         if assignable(c, dty, c.r_ty) == 0:
@@ -2220,7 +2236,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
     if t == N_IF():
         cond = node_child(c.p, stmt)
         then_b = node_next(c.p, cond)
-        c = check_expr(c, cond)
+        c = check_expr_h(c, cond, c.t_bool)
         if c.err == 1:
             return c
         if ty_tag(c, c.r_ty) != TY_BOOL():
@@ -2276,7 +2292,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
     if t == N_WHILE():
         cond = node_child(c.p, stmt)
         body = node_next(c.p, cond)
-        c = check_expr(c, cond)
+        c = check_expr_h(c, cond, c.t_bool)
         if c.err == 1:
             return c
         if ty_tag(c, c.r_ty) != TY_BOOL():
@@ -2305,7 +2321,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
             return cerr(c, "'yield' outside a generator: function '" + c.cur_name + "' has return type " + ty_display(c, gty) + ", and a function that yields must declare `-> generator[T]`")
         elem = ty_elem(c, gty)
         ve = node_child(c.p, stmt)
-        c = check_expr(c, ve)
+        c = check_expr_h(c, ve, elem)
         if c.err == 1:
             return c
         if ty_tag(c, c.r_ty) == TY_VOID():
@@ -2329,14 +2345,14 @@ def check_stmt(c: CState, stmt: int) -> CState:
         if node_tag(c.p, e) == N_LAMBDA():
             c = check_lambda(c, e, rty)
         else:
-            c = check_expr(c, e)
+            c = check_expr_h(c, e, rty)
         if c.err == 1:
             return c
         if assignable(c, rty, c.r_ty) == 0:
             return cerr(c, "'return' type mismatch: expected " + ty_display(c, rty) + ", found " + ty_display(c, c.r_ty))
         return c
     if t == N_RAISE():
-        c = check_expr(c, node_child(c.p, stmt))
+        c = check_expr_h(c, node_child(c.p, stmt), c.t_str)
         if c.err == 1:
             return c
         if ty_tag(c, c.r_ty) != TY_STR():
@@ -2476,7 +2492,14 @@ def check_stmt(c: CState, stmt: int) -> CState:
         c = check_block(c, wbody)
         return c
     if t == N_EXPRSTMT():
-        c = check_expr(c, node_child(c.p, stmt))
+        ex = node_child(c.p, stmt)
+        if is_todo_expr(c, ex) == 1:
+            want = c.t_void
+            if ty_tag(c, c.cur_ret) != TY_VOID():
+                want = c.cur_ret
+            c = check_todo(c, ex, want)
+            return c
+        c = check_expr_h(c, ex, c.t_void)
         return c
     return cerr(c, "unknown statement in the arena (tag " + str(t) + ")")
 
@@ -2789,7 +2812,7 @@ def check_arg(c: CState, pty: int, arg: int, fname: string, k: int) -> CState:
         return c
     if node_tag(c.p, child) == N_REF():
         return cerr(c, "argument " + str(k + 1) + " of '" + fname + "' takes a value, not a reference: the parameter names its own object")
-    c = check_expr(c, child)
+    c = check_expr_h(c, child, pty)
     if c.err == 1:
         return c
     if assignable(c, pty, c.r_ty) == 0:
@@ -2988,6 +3011,47 @@ def check_lambda(c: CState, node: int, expected: int) -> CState:
 
 # ---- expressions ----
 
+def is_todo_expr(c: CState, e: int) -> int:
+    if e == -1:
+        return 0
+    if node_tag(c.p, e) == N_CALL() and node_sval(c.p, e) == "todo":
+        return 1
+    return 0
+
+# typed hole: `todo("message")` is a bottom-typed placeholder. It takes the
+# surrounding expected type when one is known (else int), records a W002
+# warning whose encoded message is `W002|typed hole (expected T): msg`, and
+# stores the node -> type row codegen uses to emit the trap expression.
+def check_todo(c: CState, e: int, want: int) -> CState:
+    if vec_get(c.p.n_line, e) > 0:
+        c.cur_line = vec_get(c.p.n_line, e)
+        c.cur_col = vec_get(c.p.n_col, e)
+    arg = node_child(c.p, e)
+    if arg == -1 or node_next(c.p, arg) != -1:
+        return cerr(c, "todo() takes exactly one string message: todo(\"what is missing\")")
+    if node_sval(c.p, arg) != "":
+        return cerr(c, "todo() takes exactly one string message: todo(\"what is missing\")")
+    val = node_child(c.p, arg)
+    if val == -1 or node_tag(c.p, val) != N_STR():
+        return cerr(c, "todo() takes exactly one string message: todo(\"what is missing\")")
+    ty = want
+    if ty == -1:
+        ty = c.t_int
+    msg = node_sval(c.p, val)
+    c.wn_name = vec_push(c.wn_name, as_ptr("W002|typed hole (expected " + ty_display(c, ty) + "): " + msg))
+    c.wn_line = vec_push(c.wn_line, c.cur_line)
+    c.wn_col = vec_push(c.wn_col, c.cur_col)
+    c.hole_node = vec_push(c.hole_node, e)
+    c.hole_ty = vec_push(c.hole_ty, ty)
+    c.r_ty = ty
+    return c
+
+# expected-type-aware wrapper for the contexts where a typed hole matters
+def check_expr_h(c: CState, e: int, want: int) -> CState:
+    if want != -1 and is_todo_expr(c, e) == 1:
+        return check_todo(c, e, want)
+    return check_expr(c, e)
+
 def check_expr(c: CState, e: int) -> CState:
     if e == -1:
         return cerr(c, "missing expression")
@@ -3105,6 +3169,8 @@ def check_expr(c: CState, e: int) -> CState:
     if t == N_SETLIT():
         return check_setlit(c, e)
     if t == N_CALL():
+        if node_sval(c.p, e) == "todo":
+            return check_todo(c, e, -1)
         return check_call(c, e)
     if t == N_METHODCALL():
         return check_methodcall(c, e)

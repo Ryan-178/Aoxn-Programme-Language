@@ -723,6 +723,19 @@ compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`).
 - **Warnings are part of the contract (v0.42.0)**: the compiler can report
   diagnostics that do not fail a build (`W001` unused variable). They go to
   stderr as text, or into the `warnings` array of the `--json` report.
+- `todo(message: string)` (v0.56.0) — a typed hole: a placeholder expression
+  whose type is the **expected type** of its position (the annotated binding,
+  parameter, return type, or `int` when no expectation exists; a statement in
+  a non-void function takes the function's return type, in a void function
+  `void`). `check` succeeds and emits one warning per hole with code `W002` and
+  the message `typed hole (expected <T>): <message>`, so `ok` stays `true`.
+  A `todo` call with a non-string argument, wrong arity or wrong expected
+  context is a `type` error. In code generation a `todo` compiles to a trap
+  that prints `TODO: line <N>: <message>` and exits with status `70`; the hole
+  is a bottom value, so it satisfies the all-paths-return analysis and code
+  after a `todo` statement remains reachable. Both the Rust and selfhost
+  drivers implement the same warning and C output. Evidence:
+  `src/typecheck.rs`, `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
 
 ## Raw memory (unsafe, for the standard library and systems code)
 
@@ -2067,7 +2080,7 @@ Each `<Diag>` object has exactly these fields:
 |---|---|---|
 | `stage` | string | One of the stable tokens: `lex`, `parse`, `type`, `resolve`, `codegen`, `internal`, `link`, `io`, `asset`, `cc`. |
 | `severity` | string | `"error"` or `"warning"`. |
-| `code` | string | Stable machine-readable tag for the diagnostic. Errors always carry a non-null code from the [error-code table](#error-codes); warnings use `W001` (unused binding) or the reserved `W002` (typed hole). |
+| `code` | string | Stable machine-readable tag for the diagnostic. Errors always carry a non-null code from the [error-code table](#error-codes); warnings use `W001` (unused binding) or `W002` (typed hole). |
 | `file` | string | Source file path as registered in the compilation; `""` for positionless compiler/link/cc-stage diagnostics. |
 | `line` | int | 1-based source line; `0` when the diagnostic carries no source position. |
 | `col` | int | 1-based source column; `0` when positionless. |
@@ -2121,14 +2134,15 @@ Warning codes:
 | Code | Severity | Meaning |
 |---|---|---|
 | `W001` | warning | Unused binding (assigned/declared but never read). |
-| `W002` | warning | Reserved for the future typed-hole feature; not emitted this round. |
+| `W002` | warning | Typed hole (`todo("...")`); the message names the expected type (see Builtins). |
 
 ### Stable identifiers vs prose
 
 - Stable across releases and across compiler stages: the `stage` tokens,
   the two `severity` values, the error `code` table above, and warning `code`
-  tags (`W001`; reserved `W002`; new tags are added, not renamed). A tool
-  should match on `stage`, `severity` and `code`, not on message text.
+  tags (`W001` unused binding; `W002` typed hole; new tags are added, not
+  renamed). A tool should match on `stage`, `severity` and `code`, not on
+  message text.
 - Not a stable contract: diagnostic wording, file prefixes, and some column
   offsets. The self-hosted stage may phrase a few diagnostics differently or
   report a column off by one for the documented edges (see

@@ -163,6 +163,9 @@ pub struct Tc<'a> {
     gen_sites: HashSet<usize>,
     /// lambda expression -> its checked signature and capture list
     closure_info: HashMap<usize, ClosureInfo>,
+    /// `todo("message")` typed-hole call nodes -> the expected type the hole
+    /// checks against (keyed by AST address like call_map; consumed by codegen)
+    hole_types: HashMap<usize, Type>,
     /// > 0 while checking a lambda body (unreleased, C2): `ref` is refused
     /// there because captures are copies, so a reference would name the
     /// thunk's private copy rather than the caller's object.
@@ -182,6 +185,8 @@ pub struct CheckOutput {
     /// and capture types, plus whether the site emits a raw `fn` or a closure.
     /// Keyed by the checked AST node's address, the same way `call_map` is.
     pub closure_info: HashMap<usize, ClosureInfo>,
+    /// typed-hole calls -> their expected type (W002 sites)
+    pub hole_types: HashMap<usize, Type>,
 }
 
 pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
@@ -459,6 +464,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         cur_is_generator: false,
         gen_sites: HashSet::new(),
         closure_info: HashMap::new(),
+        hole_types: HashMap::new(),
         lambda_depth: 0,
     };
 
@@ -480,7 +486,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         tc.check_fn_body(&inst)?;
         tc.instances.push(inst);
     }
-    let Tc { sigs, call_map, instances, gen_sites, closure_info, .. } = tc;
+    let Tc { sigs, call_map, instances, gen_sites, closure_info, hole_types, .. } = tc;
 
     Ok(CheckOutput {
         structs,
@@ -490,6 +496,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
         call_map,
         gen_sites,
         closure_info,
+        hole_types,
     })
 }
 
@@ -705,12 +712,14 @@ impl<'a> Tc<'a> {
         try_depth: usize,
     ) -> Result<bool, Diag> {
         let mut guarantees_return = false;
+        let mut prev_was_todo = false;
         for stmt in &block.stmts {
-            if guarantees_return {
+            if guarantees_return && !prev_was_todo {
                 let pos = stmt_pos(stmt);
                 return Err(self.err(pos.line, pos.col, "unreachable statement after 'return'"));
             }
             self.check_stmt(stmt, f, scopes, loop_depth, try_depth)?;
+            prev_was_todo = matches!(stmt, Stmt::ExprStmt { expr: Expr::Call { name, .. } } if name == "todo");
             guarantees_return = stmt_guarantees_return(stmt, try_depth);
         }
         Ok(guarantees_return)
@@ -993,7 +1002,7 @@ impl<'a> Tc<'a> {
                 Ok(())
             }
             Stmt::If { cond, then_block, else_block, pos } => {
-                let t = self.check_expr(cond, scopes)?;
+                let t = self.check_expr_expected(cond, scopes, Some(&Type::Bool))?;
                 if t != Type::Bool {
                     return Err(self.err(pos.line, pos.col, format!("'if' condition must be bool, found {t}")));
                 }
@@ -1061,7 +1070,7 @@ impl<'a> Tc<'a> {
                 Ok(())
             }
             Stmt::While { cond, body, pos } => {
-                let t = self.check_expr(cond, scopes)?;
+                let t = self.check_expr_expected(cond, scopes, Some(&Type::Bool))?;
                 if t != Type::Bool {
                     return Err(self.err(pos.line, pos.col, format!("'while' condition must be bool, found {t}")));
                 }
@@ -1173,7 +1182,7 @@ impl<'a> Tc<'a> {
                 }
             }
             Stmt::Raise { expr, pos } => {
-                let t = self.check_expr(expr, scopes)?;
+                let t = self.check_expr_expected(expr, scopes, Some(&Type::Str))?;
                 if t != Type::Str {
                     return Err(self.err(pos.line, pos.col, format!("raise requires a string message, found {t}")));
                 }
@@ -1196,7 +1205,7 @@ impl<'a> Tc<'a> {
                         f.name, f.ret
                     )));
                 };
-                let t = self.check_expr(expr, scopes)?;
+                let t = self.check_expr_expected(expr, scopes, Some(&elem))?;
                 if t == Type::Void {
                     return Err(self.err(pos.line, pos.col, "'yield' needs a value: a void expression cannot be yielded"));
                 }
@@ -1378,7 +1387,15 @@ impl<'a> Tc<'a> {
             }
             Stmt::Pass => Ok(()),
             Stmt::ExprStmt { expr } => {
-                self.check_expr(expr, scopes)?;
+                // a bare `todo(...)` in a non-void function is the function's
+                // placeholder body: it takes the return type as its expected
+                // type and satisfies the all-paths-return analysis (it traps).
+                let want = if f.ret != Type::Void && matches!(expr, Expr::Call { name, .. } if name == "todo") {
+                    f.ret.clone()
+                } else {
+                    Type::Void
+                };
+                self.check_expr_expected(expr, scopes, Some(&want))?;
                 Ok(())
             }
         }
@@ -1525,6 +1542,28 @@ impl<'a> Tc<'a> {
     /// `fs: [closure(int) -> int; 2] = [lambda x: x + 1, lambda x: x * 2]`
     /// both work without spelling the types twice.
     fn check_expr_expected(&mut self, expr: &Expr, scopes: &mut Scopes, expected: Option<&Type>) -> Result<Type, Diag> {
+        // typed hole: `todo("message")` is a bottom-typed placeholder — it
+        // checks against any expected type, records a W002 warning naming the
+        // expected type, and keeps the rest of the program type-checking.
+        if let Expr::Call { name, args, pos, .. } = expr {
+            if name == "todo" {
+                if args.len() != 1 || !matches!(args[0].value, Expr::Str(..)) {
+                    return Err(self.err(pos.line, pos.col, "todo() takes exactly one string message: todo(\"what is missing\")"));
+                }
+                let Expr::Str(msg, _) = &args[0].value else { unreachable!() };
+                let ty = expected.cloned().unwrap_or(Type::Int);
+                crate::push_warning(Diag::warn(
+                    "type",
+                    self.cur_file,
+                    pos.line,
+                    pos.col,
+                    "W002",
+                    format!("typed hole (expected {ty}): {msg}"),
+                ));
+                self.hole_types.insert(expr as *const Expr as usize, ty.clone());
+                return Ok(ty);
+            }
+        }
         // `T` widens into `T | None`: a lambda is a plain T value, so an
         // expected nullable closure still gives it the inner closure context.
         if let Some(Type::Opt(inner)) = expected {
@@ -5373,6 +5412,9 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
 fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
     match stmt {
         Stmt::Return { .. } => true,
+        // `todo("...")` traps at runtime: no path continues past it, so a
+        // hole used as a function body satisfies all-paths-return.
+        Stmt::ExprStmt { expr: Expr::Call { name, .. } } if name == "todo" => true,
         // a raise leaves the block, but inside a `try` BODY it lands in that
         // try's own handler, so control continues (v0.40.0)
         Stmt::Raise { .. } => try_depth == 0,
