@@ -376,6 +376,7 @@ pub fn scan(src: &str, file: u32) -> Result<Vec<FnDecl>, Vec<Diag>> {
                 file,
                 w[0].line,
                 w[0].col,
+                "E_PARSE_001",
                 format!(
                     "{}! pulls another file into the crate; the Rust bridge compiles ONE self-contained .rs file — inline the contents",
                     w[0].text
@@ -512,6 +513,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
                     file,
                     pos.line,
                     pos.col,
+                    "E_PARSE_001",
                     "multi-file Rust is not supported: `mod name;` reads another file the bridge's cache key cannot see — inline the module",
                 ));
             }
@@ -537,6 +539,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
                 file,
                 pos.line,
                 pos.col,
+                "E_PARSE_001",
                 format!("unsupported ABI {} for the Rust bridge: only extern \"C\" is bound (\"C-unwind\" unwinds into frames that cannot catch it)", w[1]),
             ));
         }
@@ -550,6 +553,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
             file,
             pos.line,
             pos.col,
+            "E_PARSE_001",
             "#[export_name] is not supported by the Rust bridge; rename the function and use #[no_mangle]",
         ));
         return;
@@ -561,6 +565,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
             file,
             pos.line,
             pos.col,
+            "E_PARSE_001",
             format!(
                 "extern \"C\" function '{}' is not exported: its symbol is mangled without #[no_mangle]; add the attribute",
                 texts.get(fn_at + 1).copied().unwrap_or("?")
@@ -570,7 +575,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
     }
     if texts[..fn_at].contains(&"async") {
         let pos = &toks[item[fn_at]];
-        errs.push(Diag::at("parse", file, pos.line, pos.col, "an async fn returns a Future, not a C ABI value; make the export synchronous"));
+        errs.push(Diag::at("parse", file,  pos.line,  pos.col, "E_PARSE_001",  "an async fn returns a Future, not a C ABI value; make the export synchronous"));
         return;
     }
 
@@ -582,7 +587,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
     let name = &toks[name_idx].text;
     if name == "r" && texts.get(fn_at + 1) == Some(&"r") && texts.get(fn_at + 2) == Some(&"#") {
         let pos = &toks[name_idx];
-        errs.push(Diag::at("parse", file, pos.line, pos.col, "raw identifiers (r#name) are not supported by the Rust bridge"));
+        errs.push(Diag::at("parse", file,  pos.line,  pos.col, "E_PARSE_001",  "raw identifiers (r#name) are not supported by the Rust bridge"));
         return;
     }
     if !is_ident(name) || is_bad_c_symbol(name) {
@@ -592,6 +597,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
             file,
             pos.line,
             pos.col,
+            "E_PARSE_001",
             format!("'{name}' cannot be a C symbol: the bridge emits the name verbatim, so C keywords and 'main' are rejected"),
         ));
         return;
@@ -600,7 +606,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
     let mut at = fn_at + 2;
     if texts.get(at) == Some(&"<") {
         let pos = &toks[name_idx];
-        errs.push(Diag::at("parse", file, pos.line, pos.col, format!("generic extern \"C\" function '{name}' is not supported")));
+        errs.push(Diag::at("parse", file,  pos.line,  pos.col, "E_PARSE_001",  format!("generic extern \"C\" function '{name}' is not supported")));
         return;
     }
     if texts.get(at) != Some(&"(") {
@@ -659,6 +665,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
                     file,
                     pos.line,
                     pos.col,
+                    "E_PARSE_001",
                     format!("unsupported parameter in extern \"C\" function '{name}': expected `name: type` (no patterns, no variadics)"),
                 ));
                 return;
@@ -672,6 +679,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
                 file,
                 pos.line,
                 pos.col,
+                "E_PARSE_001",
                 format!("unsupported parameter pattern in extern \"C\" function '{name}': only a plain `name: type` is bound"),
             ));
             return;
@@ -687,6 +695,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
                 file,
                 pos.line,
                 pos.col,
+                "E_PARSE_001",
                 format!("unsupported parameter in extern \"C\" function '{name}': variadics (`...`) are not bound (the bridge emits a fixed-arity C prototype)"),
             ));
             return;
@@ -696,7 +705,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
             Some(t) if t != Type::Void => t,
             _ => {
                 let pos = ty_toks.first().map(|t| Pos { line: t.line, col: t.col, file }).unwrap_or(fn_pos);
-                errs.push(Diag::at("parse", file, pos.line, pos.col, unsupported_type_msg(name, &ty_text)));
+                errs.push(Diag::at("parse", file,  pos.line,  pos.col, "E_PARSE_001",  unsupported_type_msg(name, &ty_text)));
                 return;
             }
         };
@@ -710,7 +719,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
     // second shape is rejected as a generic, not mis-read as a type
     if let Some(w) = (at..texts.len()).find(|&j| texts[j] == "where") {
         let pos = &toks[item[w]];
-        errs.push(Diag::at("parse", file, pos.line, pos.col, format!("generic extern \"C\" function '{name}' is not supported (where clause)")));
+        errs.push(Diag::at("parse", file,  pos.line,  pos.col, "E_PARSE_001",  format!("generic extern \"C\" function '{name}' is not supported (where clause)")));
         return;
     }
     let mut ret = Type::Void;
@@ -721,7 +730,7 @@ fn scan_item(toks: &[Tok], item: &[usize], semicolon: bool, file: u32, funcs: &m
             Some(t) => t,
             None => {
                 let pos = ty_toks.first().map(|t| Pos { line: t.line, col: t.col, file }).unwrap_or(fn_pos);
-                errs.push(Diag::at("parse", file, pos.line, pos.col, unsupported_type_msg(name, &ty_text)));
+                errs.push(Diag::at("parse", file,  pos.line,  pos.col, "E_PARSE_001",  unsupported_type_msg(name, &ty_text)));
                 return;
             }
         };
@@ -873,14 +882,15 @@ pub fn compile_staticlib(rs: &Path, opt_level: u8) -> Result<RustLib, Vec<Diag>>
             u32::MAX,
             0,
             0,
+            "E_CC_001",
             "cannot find rustc for a .rs import. Install Rust (https://rustup.rs) \
              or set AOXN_RUSTC to the rustc executable. `check`/`c`/`symbols` work without it.",
         )]
     })?;
     let canonical = std::fs::canonicalize(rs)
-        .map_err(|e| vec![Diag::at("io", u32::MAX, 0, 0, format!("cannot open '{}': {}", rs.display(), crate::io_reason_for(&e, rs, crate::IoTarget::File)))])?;
+        .map_err(|e| vec![Diag::at("io", u32::MAX,  0,  0, "E_IO_001",  format!("cannot open '{}': {}", rs.display(), crate::io_reason_for(&e, rs, crate::IoTarget::File)))])?;
     let src = std::fs::read(&canonical)
-        .map_err(|e| vec![Diag::at("io", u32::MAX, 0, 0, format!("cannot read '{}': {}", rs.display(), crate::io_reason_for(&e, rs, crate::IoTarget::File)))])?;
+        .map_err(|e| vec![Diag::at("io", u32::MAX,  0,  0, "E_IO_001",  format!("cannot read '{}': {}", rs.display(), crate::io_reason_for(&e, rs, crate::IoTarget::File)))])?;
     let cache_on = std::env::var("AOXN_NO_CACHE").is_err();
     let key = artifact_key(&canonical, &src, &rustc, opt_level);
     let root = rust_cache_root();
@@ -906,7 +916,7 @@ pub fn compile_staticlib(rs: &Path, opt_level: u8) -> Result<RustLib, Vec<Diag>>
         match std::fs::create_dir(&candidate) {
             Ok(()) => break candidate,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(vec![Diag::at("io", u32::MAX, 0, 0, format!("cannot create '{}': {}", candidate.display(), crate::io_reason_for(&e, &candidate, crate::IoTarget::Dir)))]),
+            Err(e) => return Err(vec![Diag::at("io", u32::MAX,  0,  0, "E_IO_001",  format!("cannot create '{}': {}", candidate.display(), crate::io_reason_for(&e, &candidate, crate::IoTarget::Dir)))]),
         }
     };
     let staged_lib = staging.join(&lib_name);
@@ -931,7 +941,7 @@ pub fn compile_staticlib(rs: &Path, opt_level: u8) -> Result<RustLib, Vec<Diag>>
         .arg(&staged_lib)
         .output()
         .map_err(|e| {
-            vec![Diag::at("cc", u32::MAX, 0, 0, format!("failed to spawn {}: {}", rustc.display(), crate::io_reason_for(&e, &rustc, crate::IoTarget::File)))]
+            vec![Diag::at("cc", u32::MAX,  0,  0, "E_CC_001",  format!("failed to spawn {}: {}", rustc.display(), crate::io_reason_for(&e, &rustc, crate::IoTarget::File)))]
         })?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
@@ -941,6 +951,7 @@ pub fn compile_staticlib(rs: &Path, opt_level: u8) -> Result<RustLib, Vec<Diag>>
             u32::MAX,
             0,
             0,
+            "E_CC_001",
             format!("rustc rejected '{}':\n{}", rs.display(), stderr.trim_end()),
         )]);
     }
@@ -959,7 +970,7 @@ pub fn compile_staticlib(rs: &Path, opt_level: u8) -> Result<RustLib, Vec<Diag>>
     let staged_note = staging.join("native-libs.txt");
     if let Err(e) = std::fs::write(&staged_note, &note) {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(vec![Diag::at("io", u32::MAX, 0, 0, format!("cannot write '{}': {}", staged_note.display(), crate::io_reason_for(&e, &staged_note, crate::IoTarget::File)))]);
+        return Err(vec![Diag::at("io", u32::MAX,  0,  0, "E_IO_001",  format!("cannot write '{}': {}", staged_note.display(), crate::io_reason_for(&e, &staged_note, crate::IoTarget::File)))]);
     }
     let (native_libs, raw_link_args) = classify_native_tokens(&tokens);
     if cache_on {

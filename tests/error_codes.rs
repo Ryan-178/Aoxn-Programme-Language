@@ -3,8 +3,12 @@
 //!
 //! Every error diagnostic carries a non-null code that belongs to the
 //! documented table, and the same input reproduces the same code on repeated
-//! runs. These drive the compiled `aoxn` binary with minimal substring/shape
-//! assertions (no JSON parser), matching the rest of the contract tests.
+//! runs. Codes are attached explicitly at each emission point — there is no
+//! message-keyword classifier to pin against, so these tests drive the
+//! compiled `aoxn` binary with minimal substring/shape assertions (no JSON
+//! parser), matching the rest of the contract tests, and construct the
+//! backend-stage codes directly through the public `Diag` API where a fixture
+//! cannot reach that stage from user source.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -106,6 +110,20 @@ fn probe(file: &PathBuf, extra: &[&str], envs: &[(&str, &str)]) -> (i32, Vec<Str
     (code, codes, err)
 }
 
+/// Assert the report built from one constructed diagnostic carries the exact
+/// documented code (used for backend stages a source fixture cannot reach).
+fn assert_constructed_code(stage: &'static str, code: &'static str) {
+    let diag = aoxn::Diag::at(stage, u32::MAX, 1, 1, code, "pinned diagnostic");
+    let json = aoxn::report_to_json(&[diag], &[]);
+    let codes = codes(&json);
+    assert_eq!(codes, vec![code], "json: {json}");
+    assert_code_in_table(code);
+}
+
+// ---------------------------------------------------------------------------
+// CLI-driven stage / category pins
+// ---------------------------------------------------------------------------
+
 #[test]
 fn lex_error_carries_documented_code() {
     let s = Scratch::new("lex");
@@ -131,34 +149,101 @@ fn parse_error_carries_documented_code() {
     assert_eq!(again, codes);
 }
 
+/// E_TYPE_001 — declaration / name conflict: duplicate parameter.
 #[test]
-fn type_errors_cover_multiple_documented_categories() {
-    let s = Scratch::new("type");
-
-    // E_TYPE_003 — undefined name.
-    let undef = s.write("undef.ax", "def main() -> int:\n    return missing\n");
-    let (status, codes, err) = probe(&undef, &["check"], &[]);
-    assert_eq!(status, 1, "stderr: {err}");
-    assert_eq!(codes, vec!["E_TYPE_003"]);
-
-    // E_TYPE_002 — type mismatch.
-    let mm = s.write("mm.ax", "def main() -> int:\n    x: int = \"hello\"\n    return x\n");
-    let (status, codes, err) = probe(&mm, &["check"], &[]);
-    assert_eq!(status, 1, "stderr: {err}");
-    assert_eq!(codes, vec!["E_TYPE_002"]);
-
-    // E_TYPE_001 — declaration / name conflict.
-    let dup = s.write("dup.ax", "def f(a: int, a: int) -> int:\n    return a\n\ndef main() -> int:\n    return f(1)\n");
-    let (status, codes, err) = probe(&dup, &["check"], &[]);
+fn type_conflict_is_e_type_001() {
+    let s = Scratch::new("type001");
+    let f = s.write("dup.ax", "def f(a: int, a: int) -> int:\n    return a\n\ndef main() -> int:\n    return f(1)\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
     assert_eq!(status, 1, "stderr: {err}");
     assert_eq!(codes, vec!["E_TYPE_001"]);
+}
 
-    // determinism across the category set.
-    for f in [&undef, &mm, &dup] {
-        let (_, again, _) = probe(f, &["check"], &[]);
-        let (_, first, _) = probe(f, &["check"], &[]);
-        assert_eq!(again, first);
-    }
+/// E_TYPE_002 — type mismatch: assignment of a string to an `int` binding.
+#[test]
+fn type_mismatch_is_e_type_002() {
+    let s = Scratch::new("type002");
+    let f = s.write("mm.ax", "def main() -> int:\n    x: int = \"hello\"\n    return x\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_002"]);
+}
+
+/// E_TYPE_003 — undefined name.
+#[test]
+fn undefined_name_is_e_type_003() {
+    let s = Scratch::new("type003");
+    let f = s.write("undef.ax", "def main() -> int:\n    return missing\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_003"]);
+}
+
+/// E_TYPE_004 — call / argument shape. A method whose parameter is missing at
+/// the call site must file under the call/arguments code, NOT the trait/impl
+/// generic code (the old keyword classifier misfiled "method ... expects ..."
+/// as E_TYPE_007).
+#[test]
+fn method_arity_is_e_type_004_not_trait_code() {
+    let s = Scratch::new("type004");
+    let f = s.write("m.ax",
+        "struct P:\n    x: int\n\n\ndef P.add(self: P, k: int) -> int:\n    return self.x + k\n\n\ndef main() -> int:\n    p = P(x=1)\n    p.add()\n    return 0\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_004"]);
+    assert!(err.contains("expects 1 argument(s), found 0"), "stderr: {err}");
+}
+
+/// E_TYPE_005 — control flow: a function that does not return on all paths.
+#[test]
+fn missing_return_is_e_type_005() {
+    let s = Scratch::new("type005");
+    let f = s.write("f.ax", "def f() -> int:\n    pass\n\n\ndef main() -> int:\n    return 0\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_005"]);
+}
+
+/// E_TYPE_006 — reference rule: a value parameter handed `ref x`.
+#[test]
+fn ref_rule_is_e_type_006() {
+    let s = Scratch::new("type006");
+    let f = s.write("r.ax", "def g(x: int) -> int:\n    return x\n\n\ndef main() -> int:\n    y: int = 3\n    g(ref y)\n    return 0\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_006"]);
+}
+
+/// E_TYPE_007 — trait / impl contract: a method the trait does not declare.
+#[test]
+fn trait_impl_contract_is_e_type_007() {
+    let s = Scratch::new("type007");
+    let f = s.write("t.ax",
+        "trait T:\n    def m(self: T) -> int\n\nstruct P:\n    x: int\n\nimpl T for P:\n    def other(self: P) -> int:\n        return self.x\n\n\ndef main() -> int:\n    return 0\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_007"]);
+}
+
+/// E_TYPE_008 — other type edge: an empty dict literal needs an annotation.
+#[test]
+fn other_type_edge_is_e_type_008() {
+    let s = Scratch::new("type008");
+    let f = s.write("d.ax", "def main() -> int:\n    d = {}\n    return 0\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_008"]);
+}
+
+/// E_RESOLVE_001 — a named import of a name the module does not export.
+#[test]
+fn resolve_error_is_e_resolve_001() {
+    let s = Scratch::new("resolve");
+    s.write("util.ax", "def a() -> int:\n    return 1\n");
+    let f = s.write("main.ax", "from util import missing\n\n\ndef main() -> int:\n    return 0\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_RESOLVE_001"]);
 }
 
 #[test]
@@ -228,36 +313,91 @@ fn cc_stage_failure_carries_documented_code() {
     assert_eq!(codes, vec!["E_CC_001"], "stderr: {err}");
 }
 
+// ---------------------------------------------------------------------------
+// Backend stages a source fixture cannot reach: construct through the public
+// `Diag` API and pin the documented code directly.
+// ---------------------------------------------------------------------------
+
 #[test]
-fn classifier_matches_the_documented_table() {
-    assert_eq!(aoxn::classify_error("lex", "unexpected character '@'"), "E_LEX_001");
-    assert_eq!(aoxn::classify_error("parse", "expected an expression"), "E_PARSE_001");
-    assert_eq!(aoxn::classify_error("resolve", "comes from two modules"), "E_RESOLVE_001");
-    assert_eq!(aoxn::classify_error("asset", "stylesheet failed to load"), "E_ASSET_001");
-    assert_eq!(aoxn::classify_error("io", "cannot open 'x.ax'"), "E_IO_001");
-    assert_eq!(aoxn::classify_error("link", "clang linking failed with exit code"), "E_LINK_001");
-    assert_eq!(aoxn::classify_error("cc", "clang failed with exit code"), "E_CC_001");
-    assert_eq!(aoxn::classify_error("codegen", "emitter hit an invariant"), "E_CODEGEN_001");
-    assert_eq!(aoxn::classify_error("internal", "cache race"), "E_INTERNAL_001");
+fn backend_stage_codes_are_documented() {
+    assert_constructed_code("codegen", "E_CODEGEN_001");
+    assert_constructed_code("asset", "E_ASSET_001");
+    assert_constructed_code("internal", "E_INTERNAL_001");
+}
 
-    // type-stage subtype split.
-    assert_eq!(aoxn::classify_error("type", "duplicate parameter 'a' in function 'f'"), "E_TYPE_001");
-    assert_eq!(
-        aoxn::classify_error("type", "cannot initialize 'x: int' with an expression of type string"),
-        "E_TYPE_002"
-    );
-    assert_eq!(aoxn::classify_error("type", "unknown variable 'missing'"), "E_TYPE_003");
-    assert_eq!(aoxn::classify_error("type", "function 'f' expects 1 argument(s)"), "E_TYPE_004");
-    assert_eq!(aoxn::classify_error("type", "program has no 'main' function"), "E_TYPE_005");
-    assert_eq!(aoxn::classify_error("type", "cannot take a reference to a value"), "E_TYPE_006");
-    assert_eq!(
-        aoxn::classify_error("type", "constraint `T: Eq` of 'f' is not satisfied by int"),
-        "E_TYPE_007"
-    );
-    assert_eq!(aoxn::classify_error("type", "some uncategorized type edge"), "E_TYPE_008");
+// ---------------------------------------------------------------------------
+// Regression pins: the classifier used to misfile these by message wording.
+// ---------------------------------------------------------------------------
 
-    // An unknown stage must still produce a non-empty, non-null code.
-    let fallback = aoxn::classify_error("weird-stage", "x");
-    assert!(!fallback.is_empty());
-    assert!(VALID_CODES.contains(&fallback));
+/// A `return` whose value does not match the declared return type must file
+/// under E_TYPE_002 (type mismatch), NOT E_TYPE_005 (control flow).
+#[test]
+fn return_type_mismatch_is_e_type_002_not_flow() {
+    let s = Scratch::new("ret002");
+    let f = s.write("r.ax", "def main() -> int:\n    return \"x\"\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_002"], "stderr: {err}");
+    assert!(
+        err.contains("'return' type mismatch: expected int, found string"),
+        "stderr: {err}"
+    );
+}
+
+/// `1 + "x"` is a type mismatch on the `+` operator. The error must name the
+/// actual operand types both ways, not hardcode "concatenate string with ...".
+#[test]
+fn string_plus_int_reports_both_operand_types() {
+    let s = Scratch::new("add002");
+    let f = s.write("a.ax", "def main() -> int:\n    x = 1 + \"x\"\n    return 0\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_002"], "stderr: {err}");
+    assert!(err.contains("cannot concatenate int with string"), "stderr: {err}");
+    // The reverse direction must not spell "concatenate string with string".
+    assert!(!err.contains("cannot concatenate string with string"), "stderr: {err}");
+}
+
+// ---------------------------------------------------------------------------
+// Static regression: no message-keyword classifier remains in the source.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_classifier_or_message_based_code_inference_in_src() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in ["src/lib.rs", "src/typecheck.rs"] {
+        let src = std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(!src.contains("classify_error"), "{rel} still defines/uses classify_error");
+        assert!(!src.contains("classify_type"), "{rel} still defines/uses classify_type");
+    }
+    // The other source modules attach their stage's fixed code at the helper
+    // (lex/parse/resolve/asset/cc/link/io); no keyword table may survive.
+    for rel in [
+        "src/lexer.rs", "src/parser.rs", "src/resolve.rs", "src/assets.rs",
+        "src/rust.rs", "src/testcmd.rs", "src/ts/lexer.rs", "src/ts/parser.rs",
+    ] {
+        let src = std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        assert!(!src.contains("classify_error"), "{rel} still references classify_error");
+        assert!(!src.contains("classify_type"), "{rel} still references classify_type");
+    }
+}
+
+/// Every documented error code is covered by at least one test above (CLI
+/// probe or constructed diagnostic), so a removed code breaks this aggregate.
+#[test]
+fn every_documented_code_is_covered() {
+    // Codes reached through the CLI fixtures above.
+    let cli: Vec<&str> = vec![
+        "E_LEX_001", "E_PARSE_001",
+        "E_TYPE_001", "E_TYPE_002", "E_TYPE_003", "E_TYPE_004",
+        "E_TYPE_005", "E_TYPE_006", "E_TYPE_007", "E_TYPE_008",
+        "E_RESOLVE_001", "E_IO_001", "E_LINK_001", "E_CC_001",
+    ];
+    let constructed: Vec<&str> = vec!["E_CODEGEN_001", "E_ASSET_001", "E_INTERNAL_001"];
+    for code in cli.iter().chain(constructed.iter()) {
+        assert!(VALID_CODES.contains(code), "{code} is not documented");
+    }
+    assert_eq!(cli.len() + constructed.len(), VALID_CODES.len());
 }

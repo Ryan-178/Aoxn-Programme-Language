@@ -43,28 +43,35 @@ pub fn collect(funcs: &[FnDecl], entry_files: &[String]) -> Result<Vec<TestFn>, 
         if !entry_files.iter().any(|e| e == &file) {
             continue;
         }
-        let err = if !f.params.is_empty() {
-            Some(format!(
-                "test function '{}' must take no parameters (found {})",
-                f.name,
-                f.params.len()
+        let err: Option<(&'static str, String)> = if !f.params.is_empty() {
+            Some((
+                "E_TYPE_004",
+                format!(
+                    "test function '{}' must take no parameters (found {})",
+                    f.name,
+                    f.params.len()
+                ),
             ))
         } else if !f.type_params.is_empty() || !f.len_params.is_empty() {
-            Some(format!("test function '{}' must not be generic", f.name))
+            Some(("E_TYPE_007", format!("test function '{}' must not be generic", f.name)))
         } else if f.ret != Type::Void {
-            Some(format!(
-                "test function '{}' must return void, not '{}'",
-                f.name, f.ret
+            Some((
+                "E_TYPE_004",
+                format!(
+                    "test function '{}' must return void, not '{}'",
+                    f.name, f.ret
+                ),
             ))
         } else {
             None
         };
         match err {
-            Some(message) => errs.push(crate::Diag::at(
+            Some((code, message)) => errs.push(crate::Diag::at(
                 "type",
                 f.pos.file,
                 f.pos.line,
                 f.pos.col,
+                code,
                 message,
             )),
             None => out.push(TestFn { name: f.name.clone(), line: f.pos.line }),

@@ -212,12 +212,12 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     for f in &program.funcs {
         if !f.type_params.is_empty() {
             if f.name == "main" {
-                return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, "'main' cannot be generic"));
+                return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_004",  "'main' cannot be generic"));
             }
             continue;
         }
         if f.is_extern && f.name == "main" {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, "'main' cannot be declared extern"));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_004",  "'main' cannot be declared extern"));
         }
         // `main` is the one function whose signature the runtime fixes. Before
         // v0.42.0 a parameterized `main` passed this pass and then died inside
@@ -230,6 +230,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     f.pos.file,
                     f.pos.line,
                     f.pos.col,
+                    "E_TYPE_004",
                     "'main' cannot take parameters; read the command line with argc() / arg(i)",
                 ));
             }
@@ -247,26 +248,27 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     f.pos.file,
                     f.pos.line,
                     f.pos.col,
+                    "E_TYPE_004",
                     format!("'main' must return int (the exit code) or void, found {}", f.ret),
                 ));
             }
         }
         if sigs.contains_key(&f.name) {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("function '{}' is defined more than once", f.name)));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_001",  format!("function '{}' is defined more than once", f.name)));
         }
         if traits.contains_key(&f.name) {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a trait", f.name)));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_001",  format!("'{}' is already defined as a trait", f.name)));
         }
         if structs.contains_key(&f.name) {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a struct", f.name)));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_001",  format!("'{}' is already defined as a struct", f.name)));
         }
         for (i, p) in f.params.iter().enumerate() {
             if f.params[..i].iter().any(|q| q.name == p.name) {
-                return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("duplicate parameter '{}' in function '{}'", p.name, f.name)));
+                return Err(Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_001",  format!("duplicate parameter '{}' in function '{}'", p.name, f.name)));
             }
-            resolve_ty(&p.ty, &structs).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
+            resolve_ty(&p.ty, &structs).map_err(|m| Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_003",  m))?;
             if p.ty == Type::Void {
-                return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("parameter '{}' cannot have type void", p.name)));
+                return Err(Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_002",  format!("parameter '{}' cannot have type void", p.name)));
             }
             // A `ref` parameter is bound to the CALLER's object (unreleased,
             // language-gaps A1). A default would have to be the address of
@@ -278,6 +280,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     p.pos.file,
                     p.pos.line,
                     p.pos.col,
+                    "E_TYPE_006",
                     format!("parameter '{}' is a reference and cannot have a default value: every call must name the object it refers to", p.name),
                 ));
             }
@@ -302,6 +305,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                         p.pos.file,
                         p.pos.line,
                         p.pos.col,
+                        "E_TYPE_004",
                         format!(
                             "extern function '{}' cannot take a reference parameter: a C out-parameter has the width of its own declaration (Aoxn int is 64 bits) — pass a raw address as an int (addr_of(x)) and read it with load_i64",
                             f.name
@@ -317,6 +321,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                         p.pos.file,
                         p.pos.line,
                         p.pos.col,
+                        "E_TYPE_004",
                         format!("extern function '{}' cannot have a default parameter value", f.name),
                     ));
                 }
@@ -328,10 +333,11 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                 f.pos.file,
                 f.pos.line,
                 f.pos.col,
+                "E_TYPE_006",
                 format!("function '{}' cannot return a reference: a reference never outlives the object it names, so it cannot leave through a return value", f.name),
             ));
         }
-        resolve_ty(&f.ret, &structs).map_err(|m| Diag::at("type", f.pos.file, f.pos.line, f.pos.col, m))?;
+        resolve_ty(&f.ret, &structs).map_err(|m| Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_003",  m))?;
         // Python's rule, enforced because the alternative is a hole: a
         // defaulted parameter must be followed only by defaulted ones, so
         // "which argument am I?" has exactly one answer.
@@ -345,16 +351,17 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     p.pos.file,
                     p.pos.line,
                     p.pos.col,
+                    "E_TYPE_004",
                     format!("parameter '{}' has no default value but follows '{}', which does", p.name, d.name),
                 ));
             }
         }
         if has_generic_len(&f.ret) {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, "array length parameters are only valid inside generic functions"));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_007",  "array length parameters are only valid inside generic functions"));
         }
         for p in &f.params {
             if has_generic_len(&p.ty) {
-                return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, "array length parameters are only valid inside generic functions"));
+                return Err(Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_007",  "array length parameters are only valid inside generic functions"));
             }
         }
         sigs.insert(
@@ -373,10 +380,10 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
             continue;
         }
         if f.is_extern {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, "extern functions cannot be generic"));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_007",  "extern functions cannot be generic"));
         }
         if f.name == "main" {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, "'main' cannot be generic"));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_004",  "'main' cannot be generic"));
         }
         // A default would have to be re-checked per monomorphized instance
         // (its type can mention the type parameters), and the caller fills
@@ -389,6 +396,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                 p.pos.file,
                 p.pos.line,
                 p.pos.col,
+                "E_TYPE_007",
                 format!("a generic function cannot have a default parameter value (found '{}')", p.name),
             ));
         }
@@ -398,17 +406,18 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                 f.pos.file,
                 f.pos.line,
                 f.pos.col,
+                "E_TYPE_006",
                 format!("function '{}' cannot return a reference: a reference never outlives the object it names, so it cannot leave through a return value", f.name),
             ));
         }
         if sigs.contains_key(&f.name) || generics.contains_key(&f.name) {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("function '{}' is defined more than once", f.name)));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_001",  format!("function '{}' is defined more than once", f.name)));
         }
         if traits.contains_key(&f.name) {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a trait", f.name)));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_001",  format!("'{}' is already defined as a trait", f.name)));
         }
         if structs.contains_key(&f.name) {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("'{}' is already defined as a struct", f.name)));
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_001",  format!("'{}' is already defined as a struct", f.name)));
         }
         // `where T: X` (unreleased; C4 residual extended it): X is either one
         // of the builtin operator capabilities or a declared `trait`. The
@@ -422,6 +431,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     f.pos.file,
                     f.pos.line,
                     f.pos.col,
+                    "E_TYPE_008",
                     format!(
                         "unknown constraint '{cap}' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print, or a declared trait), for type parameter '{tp}'"
                     ),
@@ -441,7 +451,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
     // of use — validated by `assignable` / `instantiate_call` below.
 
     if !sigs.contains_key("main") {
-        return Err(Diag::at("type", 0, 1, 1, "program has no 'main' function"));
+        return Err(Diag::at("type", 0,  1,  1, "E_TYPE_005",  "program has no 'main' function"));
     }
 
     let mut tc = Tc {
@@ -502,8 +512,8 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
 
 impl<'a> Tc<'a> {
     /// type-stage diagnostic in the file currently being checked (B1 helper)
-    fn err(&self, line: usize, col: usize, message: impl Into<String>) -> Diag {
-        Diag::at("type", self.cur_file, line, col, message)
+    fn err(&self, code: &'static str, line: usize, col: usize, message: impl Into<String>) -> Diag {
+        Diag::at("type", self.cur_file, line, col, code, message)
     }
 
     /// may a value of type `actual` be stored where `declared` is expected?
@@ -598,7 +608,7 @@ impl<'a> Tc<'a> {
         let is_gen = matches!(f.ret, Type::Generator(_)) && first_yield.is_some();
         if let Some(yp) = first_yield {
             if !matches!(f.ret, Type::Generator(_)) {
-                return Err(self.err(yp.line, yp.col, format!(
+                return Err(self.err("E_TYPE_005", yp.line, yp.col, format!(
                     "'yield' outside a generator: function '{}' has return type {}, and a function that yields must declare `-> generator[T]` (for example `-> generator[int]`)",
                     f.name, f.ret
                 )));
@@ -607,7 +617,7 @@ impl<'a> Tc<'a> {
         if is_gen {
             for p in &f.params {
                 if contains_ref(&p.ty) {
-                    return Err(self.err(p.pos.line, p.pos.col, format!(
+                    return Err(self.err("E_TYPE_006", p.pos.line, p.pos.col, format!(
                         "generator function '{}' cannot take a reference parameter: its frame outlives the call, so the reference would outlive the object it names",
                         f.name
                     )));
@@ -638,6 +648,7 @@ impl<'a> Tc<'a> {
                     d.pos().file,
                     d.pos().line,
                     d.pos().col,
+                    "E_TYPE_002",
                     format!(
                         "the default value for parameter '{}' refers to parameter '{name}': a default is written into the call, \
                          so only module-level names are in scope",
@@ -653,6 +664,7 @@ impl<'a> Tc<'a> {
                     d.pos().file,
                     d.pos().line,
                     d.pos().col,
+                    "E_TYPE_002",
                     format!("default value for parameter '{}' must be {}, found {}", p.name, p.ty, t),
                 ));
             }
@@ -677,7 +689,7 @@ impl<'a> Tc<'a> {
         // strict rule: non-void functions must return a value on every path
         // (a GENERATOR may reach the end of its body: that is `StopIteration`)
         if f.ret != Type::Void && !returns_all && !is_gen {
-            return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!(
+            return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_005",  format!(
                     "function '{}' returns {} but does not return a value on all paths",
                     f.name, f.ret
                 )));
@@ -716,7 +728,7 @@ impl<'a> Tc<'a> {
         for stmt in &block.stmts {
             if guarantees_return && !prev_was_todo {
                 let pos = stmt_pos(stmt);
-                return Err(self.err(pos.line, pos.col, "unreachable statement after 'return'"));
+                return Err(self.err("E_TYPE_005", pos.line, pos.col, "unreachable statement after 'return'"));
             }
             self.check_stmt(stmt, f, scopes, loop_depth, try_depth)?;
             prev_was_todo = matches!(stmt, Stmt::ExprStmt { expr: Expr::Call { name, .. } } if name == "todo");
@@ -745,12 +757,12 @@ impl<'a> Tc<'a> {
                     let rt = self.check_ref_of(expr, scopes)?;
                     if let Some(prev) = scopes.get(name) {
                         if *prev != rt {
-                            return Err(self.err(pos.line, pos.col, format!("cannot re-bind '{name}' as {rt}: it is already {prev}")));
+                            return Err(self.err("E_TYPE_006", pos.line, pos.col, format!("cannot re-bind '{name}' as {rt}: it is already {prev}")));
                         }
                     } else {
                         if let Some(ann) = ty {
                             if *ann != rt {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                                     "cannot initialize '{name}: {ann}' with a reference of type {rt}"
                                 )));
                             }
@@ -771,7 +783,7 @@ impl<'a> Tc<'a> {
                 // dedicated cannot-store-a-reference diagnostic.
                 if let Some(ann) = ty {
                     if contains_ref(ann) && !matches!(ann, Type::Ref(_)) {
-                        return Err(self.err(pos.line, pos.col, REF_NOT_STORED));
+                        return Err(self.err("E_TYPE_006", pos.line, pos.col, REF_NOT_STORED));
                     }
                 }
                 // An empty dict literal has no entry to infer a value type
@@ -799,7 +811,7 @@ impl<'a> Tc<'a> {
                     // too: an annotation is the one place `set[T]` can be
                     // spelled without an initializer to disagree with it.
                     (Expr::DictLit { entries, .. }, Some(Type::Set(v))) if entries.is_empty() => {
-                        resolve_set_elem(v).map_err(|m| self.err(pos.line, pos.col, m))?;
+                        resolve_set_elem(v).map_err(|m| self.err("E_TYPE_002", pos.line, pos.col, m))?;
                         Type::Set(v.clone())
                     }
                     // an array literal under an array annotation is checked
@@ -818,7 +830,7 @@ impl<'a> Tc<'a> {
                             let et = self.check_expr(e, scopes)?;
                             if !self.assignable(elem, &et) {
                                 let note = self.trait_mismatch_note(elem, &et).unwrap_or_default();
-                                return Err(self.err(e.pos().line, e.pos().col, format!(
+                                return Err(self.err("E_TYPE_002", e.pos().line, e.pos().col, format!(
                                     "array literal element {} of `{}` must be {elem}, found {et}{note}",
                                     i + 1,
                                     ty.as_ref().unwrap()
@@ -830,7 +842,7 @@ impl<'a> Tc<'a> {
                     _ => self.check_expr_expected(expr, scopes, expected.as_ref())?,
                 };
                 if t == Type::Void {
-                    return Err(self.err(pos.line, pos.col, format!("cannot bind a void expression to '{name}'")));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot bind a void expression to '{name}'")));
                 }
                 // an annotation that names a `set[T]` is checked here too:
                 // a non-empty literal or a handle assignment would be caught
@@ -838,7 +850,7 @@ impl<'a> Tc<'a> {
                 // of the same shape could slip through otherwise
                 if let Some(ann) = ty {
                     if let Type::Set(elem) = ann {
-                        resolve_set_elem(elem).map_err(|m| self.err(pos.line, pos.col, m))?;
+                        resolve_set_elem(elem).map_err(|m| self.err("E_TYPE_002", pos.line, pos.col, m))?;
                     }
                 }
                 // `p = e` on a reference variable writes THROUGH it
@@ -850,13 +862,13 @@ impl<'a> Tc<'a> {
                     let inner = inner.clone();
                     if let Some(ann) = ty {
                         if *ann != Type::Ref(inner.clone()) {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                                 "cannot re-declare '{name}' as {ann}: it is already ref {inner}"
                             )));
                         }
                     }
                     if !self.assignable(&inner, &t) {
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                             "cannot assign a value of type {t} through '{name}: ref {inner}'"
                         )));
                     }
@@ -876,14 +888,14 @@ impl<'a> Tc<'a> {
                         let real = declared.as_ref().unwrap_or(dt);
                         if let Some(ann) = ty {
                             if *ann != *real {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_001", pos.line, pos.col, format!(
                                         "cannot re-declare '{name}' as {ann}: it is already {real}"
                                     )));
                             }
                         }
                         if !self.assignable(real, &t) {
                             let note = self.trait_mismatch_note(real, &t).unwrap_or_default();
-                            return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to '{name}: {real}'{note}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot assign a value of type {t} to '{name}: {real}'{note}")));
                         }
                         // re-narrow the view (v0.40.0): `x = e` on a narrowed
                         // variable is a Let, and the branch now sees `t`
@@ -904,7 +916,7 @@ impl<'a> Tc<'a> {
                             // `d: dict[ref int] = {}` without an initializer
                             // to disagree with it.
                             if contains_ref(ann) && !matches!(ann, Type::Ref(_)) {
-                                return Err(self.err(pos.line, pos.col, REF_NOT_STORED));
+                                return Err(self.err("E_TYPE_006", pos.line, pos.col, REF_NOT_STORED));
                             }
                             // `r: ref T = <value>` would declare a pointer and
                             // store a VALUE into the slot it does not yet
@@ -912,13 +924,13 @@ impl<'a> Tc<'a> {
                             // uninitialised pointer. A reference starts its
                             // life by being bound to an object (`r = ref p`).
                             if matches!(ann, Type::Ref(_)) {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                                     "a reference binding is initialized with an object to name, not with a value: write '{name} = ref <variable>'"
                                 )));
                             }
                             if !self.assignable(ann, &t) {
                                 let note = self.trait_mismatch_note(ann, &t).unwrap_or_default();
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                         "cannot initialize '{name}: {ann}' with an expression of type {t}{note}"
                                     )));
                             }
@@ -940,14 +952,14 @@ impl<'a> Tc<'a> {
                 // spells a plain re-assignment without tuple sugar.
                 let t = self.check_expr(expr, scopes)?;
                 let Type::Tuple(elems) = &t else {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_002", 
                         pos.line,
                         pos.col,
                         format!("multiple assignment needs a tuple on the right, found {t}"),
                     ));
                 };
                 if elems.len() != names.len() {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_002", 
                         pos.line,
                         pos.col,
                         format!(
@@ -960,10 +972,10 @@ impl<'a> Tc<'a> {
                 let elem_tys = elems.clone();
                 for (i, name) in names.iter().enumerate() {
                     if names[..i].contains(name) {
-                        return Err(self.err(pos.line, pos.col, format!("duplicate name '{name}' in a multiple assignment")));
+                        return Err(self.err("E_TYPE_001", pos.line, pos.col, format!("duplicate name '{name}' in a multiple assignment")));
                     }
                     if scopes.get(name).is_some() {
-                        return Err(self.err(
+                        return Err(self.err("E_TYPE_001", 
                             pos.line,
                             pos.col,
                             format!("cannot rebind '{name}' in a multiple assignment: it is already declared"),
@@ -976,7 +988,7 @@ impl<'a> Tc<'a> {
             }
             Stmt::Assign { target, expr, pos } => {
                 if !target.is_lvalue() {
-                    return Err(self.err(pos.line, pos.col, "invalid assignment target"));
+                    return Err(self.err("E_TYPE_008", pos.line, pos.col, "invalid assignment target"));
                 }
                 // a write goes to the DECLARED slot: a narrowed view must not
                 // turn `x = None` inside `if x is not None:` into an error
@@ -987,7 +999,7 @@ impl<'a> Tc<'a> {
                 let t = self.check_expr_expected(expr, scopes, Some(&dt))?;
                 if !self.assignable(&dt, &t) {
                     let note = self.trait_mismatch_note(&dt, &t).unwrap_or_default();
-                    return Err(self.err(pos.line, pos.col, format!("cannot assign a value of type {t} to a target of type {dt}{note}")));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot assign a value of type {t} to a target of type {dt}{note}")));
                 }
                 // re-narrow the view (v0.40.0): the variable now provably
                 // holds a value of type t, so the branch sees exactly that
@@ -1004,7 +1016,7 @@ impl<'a> Tc<'a> {
             Stmt::If { cond, then_block, else_block, pos } => {
                 let t = self.check_expr_expected(cond, scopes, Some(&Type::Bool))?;
                 if t != Type::Bool {
-                    return Err(self.err(pos.line, pos.col, format!("'if' condition must be bool, found {t}")));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("'if' condition must be bool, found {t}")));
                 }
                 // reference bindings (unreleased, A1): a branch binds on its
                 // own path only. Each block is checked on the set as it stood
@@ -1072,7 +1084,7 @@ impl<'a> Tc<'a> {
             Stmt::While { cond, body, pos } => {
                 let t = self.check_expr_expected(cond, scopes, Some(&Type::Bool))?;
                 if t != Type::Bool {
-                    return Err(self.err(pos.line, pos.col, format!("'while' condition must be bool, found {t}")));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("'while' condition must be bool, found {t}")));
                 }
                 // the body may run zero times: a reference bound inside stays
                 // inside (unreleased, A1)
@@ -1086,12 +1098,12 @@ impl<'a> Tc<'a> {
                 let var_ty = match iter {
                     ForIter::Range(args) => {
                         if args.is_empty() || args.len() > 3 {
-                            return Err(self.err(pos.line, pos.col, format!("range expects 1 to 3 arguments, found {}", args.len())));
+                            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("range expects 1 to 3 arguments, found {}", args.len())));
                         }
                         for a in args {
                             let t = self.check_expr(a, scopes)?;
                             if t != Type::Int {
-                                return Err(self.err(a.pos().line, a.pos().col, format!("range arguments must be int, found {t}")));
+                                return Err(self.err("E_TYPE_004", a.pos().line, a.pos().col, format!("range arguments must be int, found {t}")));
                             }
                         }
                         Type::Int
@@ -1120,7 +1132,7 @@ impl<'a> Tc<'a> {
                             // contract `len(s)` and `s[i]` already have.
                             Type::Str => Type::Str,
                             other => {
-                                return Err(self.err(pos.line, pos.col, format!("'for' can only iterate over arrays, dicts or strings, found {other}")))
+                                return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("'for' can only iterate over arrays, dicts or strings, found {other}")))
                             }
                         }
                     }
@@ -1128,7 +1140,7 @@ impl<'a> Tc<'a> {
                 match scopes.get(var) {
                     Some(dt) => {
                         if *dt != var_ty {
-                            return Err(self.err(pos.line, pos.col, format!("loop variable '{var}' is already {dt}, cannot reuse as {var_ty}")));
+                            return Err(self.err("E_TYPE_001", pos.line, pos.col, format!("loop variable '{var}' is already {dt}, cannot reuse as {var_ty}")));
                         }
                     }
                     None => {
@@ -1145,13 +1157,13 @@ impl<'a> Tc<'a> {
             }
             Stmt::Break { pos } => {
                 if loop_depth == 0 {
-                    return Err(self.err(pos.line, pos.col, "'break' outside of a loop"));
+                    return Err(self.err("E_TYPE_005", pos.line, pos.col, "'break' outside of a loop"));
                 }
                 Ok(())
             }
             Stmt::Continue { pos } => {
                 if loop_depth == 0 {
-                    return Err(self.err(pos.line, pos.col, "'continue' outside of a loop"));
+                    return Err(self.err("E_TYPE_005", pos.line, pos.col, "'continue' outside of a loop"));
                 }
                 Ok(())
             }
@@ -1161,7 +1173,7 @@ impl<'a> Tc<'a> {
                 if self.cur_is_generator {
                     return match expr {
                         None => Ok(()),
-                        Some(_) => Err(self.err(pos.line, pos.col, format!(
+                        Some(_) => Err(self.err("E_TYPE_005", pos.line, pos.col, format!(
                             "generator '{}' cannot return a value: use `yield` to emit a value, or a bare `return` to stop the iteration early",
                             f.name
                         ))),
@@ -1169,13 +1181,13 @@ impl<'a> Tc<'a> {
                 }
                 match (expr, &f.ret) {
                     (None, Type::Void) => Ok(()),
-                    (None, ret) => Err(self.err(pos.line, pos.col, format!("'return' must return a value of type {ret}"))),
-                    (Some(_), Type::Void) => Err(self.err(pos.line, pos.col, "void function cannot return a value")),
+                    (None, ret) => Err(self.err("E_TYPE_005", pos.line, pos.col, format!("'return' must return a value of type {ret}"))),
+                    (Some(_), Type::Void) => Err(self.err("E_TYPE_005", pos.line, pos.col, "void function cannot return a value")),
                     (Some(e), ret) => {
                         let t = self.check_expr_expected(e, scopes, Some(ret))?;
                         if !self.assignable(ret, &t) {
                             let note = self.trait_mismatch_note(ret, &t).unwrap_or_default();
-                            return Err(self.err(pos.line, pos.col, format!("'return' type mismatch: expected {ret}, found {t}{note}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("'return' type mismatch: expected {ret}, found {t}{note}")));
                         }
                         Ok(())
                     }
@@ -1184,7 +1196,7 @@ impl<'a> Tc<'a> {
             Stmt::Raise { expr, pos } => {
                 let t = self.check_expr_expected(expr, scopes, Some(&Type::Str))?;
                 if t != Type::Str {
-                    return Err(self.err(pos.line, pos.col, format!("raise requires a string message, found {t}")));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("raise requires a string message, found {t}")));
                 }
                 Ok(())
             }
@@ -1194,23 +1206,23 @@ impl<'a> Tc<'a> {
                 // the enclosing function must be a generator and the value
                 // must fit the declared `generator[T]` element type.
                 if !self.cur_is_generator {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_005", pos.line, pos.col, format!(
                         "'yield' outside a generator: function '{}' must declare `-> generator[T]` to yield (for example `-> generator[int]`)",
                         f.name
                     )));
                 }
                 let Type::Generator(elem) = f.ret.clone() else {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_005", pos.line, pos.col, format!(
                         "'yield' outside a generator: function '{}' returns {}, not generator[T]",
                         f.name, f.ret
                     )));
                 };
                 let t = self.check_expr_expected(expr, scopes, Some(&elem))?;
                 if t == Type::Void {
-                    return Err(self.err(pos.line, pos.col, "'yield' needs a value: a void expression cannot be yielded"));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, "'yield' needs a value: a void expression cannot be yielded"));
                 }
                 if !assignable(&elem, &t) {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                         "generator '{}' yields {elem}, but this `yield` has type {t}: every yield in one generator must match its `generator[T]` return type",
                         f.name
                     )));
@@ -1245,12 +1257,12 @@ impl<'a> Tc<'a> {
                 // method exists and to bind the fresh local `name`.
                 let t = self.check_expr(expr, scopes)?;
                 let Type::Struct(s) = &t else {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                         "a `with` resource must be a struct type with a `close` method, found {t}"
                     )));
                 };
                 if is_trait_type(&t, self.traits).is_some() {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                         "a `with` resource cannot be a trait value ({t}): the release calls a concrete `close` method, and a trait value is opaque — use a concrete resource or a function taking the trait value"
                     )));
                 }
@@ -1258,18 +1270,18 @@ impl<'a> Tc<'a> {
                 let sig = match self.sigs.get(&mname).cloned() {
                     Some(sig) => sig,
                     None => {
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_003", pos.line, pos.col, format!(
                             "type {t} has no `close` method: declare `def {s}.close(self: {s})` to use it with `with`"
                         )))
                     }
                 };
                 if sig.params.len() != 1 || sig.params[0] != t {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                         "`with` calls `{mname}` as the release: it must take exactly one parameter of type {t} (a `ref` receiver cannot be spelled at this call)"
                     )));
                 }
                 if scopes.contains_key(name) {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_001", pos.line, pos.col, format!(
                         "the `with` binding '{name}' is already declared: a `with` target must be a fresh name"
                     )));
                 }
@@ -1293,14 +1305,14 @@ impl<'a> Tc<'a> {
                 // model has no fallthrough or default arm.
                 let st = self.check_expr(scrutinee, scopes)?;
                 let Type::Struct(ename) = st.clone() else {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                         "a `match` scrutinee must be an enum value, found {st}"
                     )));
                 };
                 let einfo = match self.enums.get(&ename) {
                     Some(e) => e.clone(),
                     None => {
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                             "a `match` scrutinee must be an enum value, found struct {ename}"
                         )))
                     }
@@ -1314,24 +1326,24 @@ impl<'a> Tc<'a> {
                     let vname = arm.variant.rsplit('.').next().unwrap_or(&arm.variant).to_string();
                     if let Some(prefix) = arm.variant.rsplit_once('.').map(|(p, _)| p) {
                         if prefix != ename {
-                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            return Err(self.err("E_TYPE_003", arm.pos.line, arm.pos.col, format!(
                                 "case '{}' names type '{prefix}', but the scrutinee is enum '{ename}'",
                                 arm.variant
                             )));
                         }
                     }
                     let Some((_, fields)) = einfo.variant(&vname).cloned() else {
-                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                        return Err(self.err("E_TYPE_003", arm.pos.line, arm.pos.col, format!(
                             "enum '{ename}' has no variant '{vname}'"
                         )));
                     };
                     if seen.contains(&vname) {
-                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                        return Err(self.err("E_TYPE_001", arm.pos.line, arm.pos.col, format!(
                             "variant '{vname}' is already matched by an earlier case"
                         )));
                     }
                     if arm.bindings.len() != fields.len() {
-                        return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                        return Err(self.err("E_TYPE_008", arm.pos.line, arm.pos.col, format!(
                             "variant '{vname}' has {} field(s), but this case binds {} name(s)",
                             fields.len(),
                             arm.bindings.len()
@@ -1343,12 +1355,12 @@ impl<'a> Tc<'a> {
                     let mut arm_scope = scopes.clone();
                     for (i, b) in arm.bindings.iter().enumerate() {
                         if arm_scope.contains_key(b) && !scopes.contains_key(b) {
-                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            return Err(self.err("E_TYPE_001", arm.pos.line, arm.pos.col, format!(
                                 "duplicate binding '{b}' in this case"
                             )));
                         }
                         if scopes.contains_key(b) {
-                            return Err(self.err(arm.pos.line, arm.pos.col, format!(
+                            return Err(self.err("E_TYPE_001", arm.pos.line, arm.pos.col, format!(
                                 "the `match` binding '{b}' is already declared: a case binding must be a fresh name"
                             )));
                         }
@@ -1375,7 +1387,7 @@ impl<'a> Tc<'a> {
                     .filter(|n| !seen.contains(n))
                     .collect();
                 if !missing.is_empty() {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_008", pos.line, pos.col, format!(
                         "match on enum '{ename}' is not exhaustive: missing case(s) for {}",
                         missing.join(", ")
                     )));
@@ -1425,7 +1437,7 @@ impl<'a> Tc<'a> {
         if self.ref_bound.contains(name) {
             return Ok(());
         }
-        Err(self.err(
+        Err(self.err("E_TYPE_006", 
             pos.line,
             pos.col,
             format!(
@@ -1466,20 +1478,20 @@ impl<'a> Tc<'a> {
 
     fn lvalue_type(&mut self, target: &Expr, scopes: &mut Scopes) -> Result<Type, Diag> {
         match target {
-            Expr::Var { name, pos } => scopes.get(name).cloned().ok_or_else(|| self.err(pos.line, pos.col, format!("assignment to undeclared variable '{name}'"))),
+            Expr::Var { name, pos } => scopes.get(name).cloned().ok_or_else(|| self.err("E_TYPE_003", pos.line, pos.col, format!("assignment to undeclared variable '{name}'"))),
             Expr::Index { arr, idx, pos } => {
                 let at = self.check_expr(arr, scopes)?;
                 let it = self.check_expr(idx, scopes)?;
                 match at {
                     Type::Array { elem, .. } => {
                         if it != Type::Int {
-                            return Err(self.err(pos.line, pos.col, format!("array index must be int, found {it}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("array index must be int, found {it}")));
                         }
                         Ok(*elem)
                     }
                     Type::Dict(val) => {
                         if it != Type::Str {
-                            return Err(self.err(pos.line, pos.col, format!("dict key must be a string, found {it}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("dict key must be a string, found {it}")));
                         }
                         Ok(*val)
                     }
@@ -1488,16 +1500,16 @@ impl<'a> Tc<'a> {
                     // field to write through -- so an index is not an
                     // assignment target, and saying so here is what keeps
                     // codegen from turning it into an `internal` error.
-                    Type::Str => Err(self.err(pos.line, pos.col, "cannot assign into a string: it is immutable, so s[i] is a read")),
-                    Type::Tuple(_) => Err(self.err(pos.line, pos.col, "cannot assign into a tuple: its elements are read-only")),
-                    Type::Set(_) => Err(self.err(pos.line, pos.col, "cannot assign into a set: it has no index (use set_add(s, x) / set_del(s, x))")),
-                    other => Err(self.err(pos.line, pos.col, format!("cannot index a value of type {other}"))),
+                    Type::Str => Err(self.err("E_TYPE_006", pos.line, pos.col, "cannot assign into a string: it is immutable, so s[i] is a read")),
+                    Type::Tuple(_) => Err(self.err("E_TYPE_006", pos.line, pos.col, "cannot assign into a tuple: its elements are read-only")),
+                    Type::Set(_) => Err(self.err("E_TYPE_006", pos.line, pos.col, "cannot assign into a set: it has no index (use set_add(s, x) / set_del(s, x))")),
+                    other => Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot index a value of type {other}"))),
                 }
             }
             Expr::Slice { base, from, to, pos } => {
                 let bt = self.check_expr(base, scopes)?;
                 if bt != Type::Str {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                             "cannot slice a value of type {bt}: only a string is sliceable — an array is [T; N] and \
                              copies on assignment (`b = a`), so it needs no slice"
                         )));
@@ -1505,7 +1517,7 @@ impl<'a> Tc<'a> {
                 for bound in [from, to].into_iter().flatten() {
                     let t = self.check_expr(bound, scopes)?;
                     if t != Type::Int {
-                        return Err(self.err(bound.pos().line, bound.pos().col, format!("slice bound must be int, found {t}")));
+                        return Err(self.err("E_TYPE_002", bound.pos().line, bound.pos().col, format!("slice bound must be int, found {t}")));
                     }
                 }
                 let _ = pos;
@@ -1514,18 +1526,18 @@ impl<'a> Tc<'a> {
             Expr::Field { obj, name, pos } => {
                 let ot = self.check_expr(obj, scopes)?;
                 if let Some(tname) = is_trait_type(&ot, self.traits) {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_003", pos.line, pos.col, format!(
                         "cannot access field '{name}' on trait value {tname}: a trait value is opaque — call a method declared by trait '{tname}' instead"
                     )));
                 }
                 match field_type(&ot, name, self.structs) {
                     Some(fty) => Ok(fty.clone()),
-                    None => Err(self.err(pos.line, pos.col, format!("type {ot} has no field '{name}'"))),
+                    None => Err(self.err("E_TYPE_003", pos.line, pos.col, format!("type {ot} has no field '{name}'"))),
                 }
             }
             other => {
                 let pos = other.pos();
-                Err(self.err(pos.line, pos.col, "invalid assignment target"))
+                Err(self.err("E_TYPE_008", pos.line, pos.col, "invalid assignment target"))
             }
         }
     }
@@ -1548,7 +1560,7 @@ impl<'a> Tc<'a> {
         if let Expr::Call { name, args, pos, .. } = expr {
             if name == "todo" {
                 if args.len() != 1 || !matches!(args[0].value, Expr::Str(..)) {
-                    return Err(self.err(pos.line, pos.col, "todo() takes exactly one string message: todo(\"what is missing\")"));
+                    return Err(self.err("E_TYPE_004", pos.line, pos.col, "todo() takes exactly one string message: todo(\"what is missing\")"));
                 }
                 let Expr::Str(msg, _) = &args[0].value else { unreachable!() };
                 let ty = expected.cloned().unwrap_or(Type::Int);
@@ -1581,7 +1593,7 @@ impl<'a> Tc<'a> {
             {
                 let Type::Array { elem, len } = expected.unwrap() else { unreachable!() };
                 if elems.len() != *len {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                         "array literal has {} element(s), but the expected type has length {len}",
                         elems.len()
                     )));
@@ -1589,7 +1601,7 @@ impl<'a> Tc<'a> {
                 for e in elems {
                     let t = self.check_expr_expected(e, scopes, Some(elem))?;
                     if !assignable(elem, &t) {
-                        return Err(self.err(e.pos().line, e.pos().col, format!(
+                        return Err(self.err("E_TYPE_002", e.pos().line, e.pos().col, format!(
                             "array element must be {elem}, found {t}"
                         )));
                     }
@@ -1603,11 +1615,11 @@ impl<'a> Tc<'a> {
                 for (k, v) in entries {
                     let kt = self.check_expr(k, scopes)?;
                     if kt != Type::Str {
-                        return Err(self.err(k.pos().line, k.pos().col, format!("dict keys must be strings, found {kt}")));
+                        return Err(self.err("E_TYPE_002", k.pos().line, k.pos().col, format!("dict keys must be strings, found {kt}")));
                     }
                     let vt = self.check_expr_expected(v, scopes, Some(val))?;
                     if !assignable(val, &vt) {
-                        return Err(self.err(v.pos().line, v.pos().col, format!(
+                        return Err(self.err("E_TYPE_002", v.pos().line, v.pos().col, format!(
                             "dict value must be {val}, found {vt}"
                         )));
                     }
@@ -1619,7 +1631,7 @@ impl<'a> Tc<'a> {
             {
                 let Type::Tuple(want) = expected.unwrap() else { unreachable!() };
                 if elems.len() != want.len() {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                         "tuple has {} element(s), but the expected type has {}",
                         elems.len(),
                         want.len()
@@ -1628,7 +1640,7 @@ impl<'a> Tc<'a> {
                 for (e, w) in elems.iter().zip(want) {
                     let t = self.check_expr_expected(e, scopes, Some(w))?;
                     if !assignable(w, &t) {
-                        return Err(self.err(e.pos().line, e.pos().col, format!(
+                        return Err(self.err("E_TYPE_002", e.pos().line, e.pos().col, format!(
                             "tuple element must be {w}, found {t}"
                         )));
                     }
@@ -1648,12 +1660,13 @@ impl<'a> Tc<'a> {
             // was written somewhere else — an array, a call that takes a
             // value, a return, a condition — and every one of those would
             // let the reference outlive the object it names.
-            Expr::RefOf { pos, .. } => Err(self.err(
+            Expr::RefOf { pos, .. } => Err(self.err("E_TYPE_006", 
                 pos.line,
                 pos.col,
                 "`ref x` is only valid as the argument of a `ref` parameter or as the value bound to a `ref` variable (`r = ref x`)",
             )),
-            Expr::Lambda { pos, .. } => Err(self.err(
+            Expr::Lambda { pos, .. } => Err(Diag::internal_at(
+                self.cur_file,
                 pos.line,
                 pos.col,
                 "internal error: lambda expression reached the checker without an expected type",
@@ -1663,12 +1676,12 @@ impl<'a> Tc<'a> {
                 // void/None have no value representation; an uninferred
                 // generic length has no size until instantiation.
                 if matches!(ty, Type::Void | Type::None) {
-                    return Err(self.err(pos.line, pos.col, format!("sizeof({ty}) is not defined ({ty} has no value representation)")));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("sizeof({ty}) is not defined ({ty} has no value representation)")));
                 }
                 if has_generic_len(ty) {
-                    return Err(self.err(pos.line, pos.col, "sizeof needs a concrete array length (the generic length is only known at the call site)"));
+                    return Err(self.err("E_TYPE_007", pos.line, pos.col, "sizeof needs a concrete array length (the generic length is only known at the call site)"));
                 }
-                resolve_ty(ty, self.structs).map_err(|m| self.err(pos.line, pos.col, format!("sizeof: {m}")))?;
+                resolve_ty(ty, self.structs).map_err(|m| self.err("E_TYPE_003", pos.line, pos.col, format!("sizeof: {m}")))?;
                 Ok(Type::Int)
             }
             Expr::Cast { expr: inner, to, pos } => {
@@ -1678,7 +1691,7 @@ impl<'a> Tc<'a> {
                 // would promise a `ref` at the call site that an indirect
                 // call has no way to enforce
                 if contains_ref(to) {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                         "`ref` cannot be a cast target: a reference is bound to an object with `r = ref x`, never produced by a conversion (`{to}`)"
                     )));
                 }
@@ -1700,7 +1713,7 @@ impl<'a> Tc<'a> {
                         | (Type::FnPtr { .. }, Type::Int)
                 );
                 if !ok {
-                    return Err(self.err(pos.line, pos.col, format!("invalid cast from {from} to {to}")));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("invalid cast from {from} to {to}")));
                 }
                 Ok(to.clone())
             }
@@ -1730,7 +1743,7 @@ impl<'a> Tc<'a> {
                 }
                 // a bare TRAIT name is a type, not a value (unreleased, C4
                 // residual): say what to write instead of "unknown variable"
-                None if self.traits.contains_key(name) => Err(self.err(
+                None if self.traits.contains_key(name) => Err(self.err("E_TYPE_003", 
                     pos.line,
                     pos.col,
                     format!(
@@ -1748,7 +1761,7 @@ impl<'a> Tc<'a> {
                         // carry `ref`, and an indirect call cannot enforce
                         // the `ref x` spelling at the call site
                         if sig.params.iter().any(|p| matches!(p, Type::Ref(_))) {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                                 "function '{name}' takes a reference parameter, so it cannot be used as a value (a function-pointer type cannot carry `ref`)"
                             )));
                         }
@@ -1757,7 +1770,7 @@ impl<'a> Tc<'a> {
                             params: sig.params.clone(),
                         })
                     }
-                    None => Err(self.err(pos.line, pos.col, format!("unknown variable '{name}'"))),
+                    None => Err(self.err("E_TYPE_003", pos.line, pos.col, format!("unknown variable '{name}'"))),
                 },
             },
             Expr::Index { arr, idx, pos } => {
@@ -1766,7 +1779,7 @@ impl<'a> Tc<'a> {
                 match at {
                     Type::Array { elem, .. } => {
                         if it != Type::Int {
-                            return Err(self.err(pos.line, pos.col, format!("array index must be int, found {it}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("array index must be int, found {it}")));
                         }
                         Ok(*elem)
                     }
@@ -1774,18 +1787,18 @@ impl<'a> Tc<'a> {
                     // at runtime (v0.40.0)
                     Type::Dict(val) => {
                         if it != Type::Str {
-                            return Err(self.err(pos.line, pos.col, format!("dict key must be a string, found {it}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("dict key must be a string, found {it}")));
                         }
                         Ok(*val)
                     }
                     // a set has no index at all (unreleased, E7): membership is
                     // `x in s`, insertion is `set_add(s, x)`
-                    Type::Set(_) => Err(self.err(pos.line, pos.col, "cannot index a set: it has no positions (test membership with `x in s`, add with `set_add(s, x)`)" )),
+                    Type::Set(_) => Err(self.err("E_TYPE_002", pos.line, pos.col, "cannot index a set: it has no positions (test membership with `x in s`, add with `set_add(s, x)`)" )),
                     // `s[i]` on a string is ONE BYTE as a string (v0.51.2),
                     // the same byte-wise contract `len(s)` already has.
                     Type::Str => {
                         if it != Type::Int {
-                            return Err(self.err(pos.line, pos.col, format!("string index must be int, found {it}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("string index must be int, found {it}")));
                         }
                         Ok(Type::Str)
                     }
@@ -1794,7 +1807,7 @@ impl<'a> Tc<'a> {
                     // index and a dynamic index has no static type
                     Type::Tuple(elems) => {
                         let dynamic = || {
-                            self.err(
+                            self.err("E_TYPE_008", 
                                 pos.line,
                                 pos.col,
                                 "a tuple element needs a literal index (t[0]): a dynamic index has no static type",
@@ -1811,7 +1824,7 @@ impl<'a> Tc<'a> {
                         // `t[-1]` is the last element, mirroring `s[-1]`
                         let n = if raw < 0 { raw + elems.len() as i64 } else { raw };
                         if n < 0 || n as usize >= elems.len() {
-                            return Err(self.err(
+                            return Err(self.err("E_TYPE_008", 
                                 pos.line,
                                 pos.col,
                                 format!("tuple index {raw} is out of range (the tuple has {} elements)", elems.len()),
@@ -1819,18 +1832,18 @@ impl<'a> Tc<'a> {
                         }
                         Ok(elems[n as usize].clone())
                     }
-                    other => Err(self.err(pos.line, pos.col, format!("cannot index a value of type {other} (only [T; N] arrays, dicts, tuples and strings are indexable)"))),
+                    other => Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot index a value of type {other} (only [T; N] arrays, dicts, tuples and strings are indexable)"))),
                 }
             }
             Expr::Slice { base, from, to, pos } => {
                 let bt = self.check_expr(base, scopes)?;
                 if bt != Type::Str {
-                    return Err(self.err(pos.line, pos.col, slice_msg(&bt)));
+                    return Err(self.err("E_TYPE_002", pos.line, pos.col, slice_msg(&bt)));
                 }
                 for bound in [from, to].into_iter().flatten() {
                     let t = self.check_expr(bound, scopes)?;
                     if t != Type::Int {
-                        return Err(self.err(bound.pos().line, bound.pos().col, format!("slice bound must be int, found {t}")));
+                        return Err(self.err("E_TYPE_002", bound.pos().line, bound.pos().col, format!("slice bound must be int, found {t}")));
                     }
                 }
                 Ok(Type::Str)
@@ -1838,18 +1851,18 @@ impl<'a> Tc<'a> {
             Expr::Field { obj, name, pos } => {
                 let ot = self.check_expr(obj, scopes)?;
                 if let Some(tname) = is_trait_type(&ot, self.traits) {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_003", pos.line, pos.col, format!(
                         "cannot access field '{name}' on trait value {tname}: a trait value is opaque — call a method declared by trait '{tname}' instead"
                     )));
                 }
                 match field_type(&ot, name, self.structs) {
                     Some(fty) => Ok(fty.clone()),
-                    None => Err(self.err(pos.line, pos.col, format!("type {ot} has no field '{name}'"))),
+                    None => Err(self.err("E_TYPE_003", pos.line, pos.col, format!("type {ot} has no field '{name}'"))),
                 }
             }
             Expr::ArrayLit { elems, pos, .. } => {
                 if elems.is_empty() {
-                    return Err(self.err(pos.line, pos.col, "empty array literals are not allowed"));
+                    return Err(self.err("E_TYPE_008", pos.line, pos.col, "empty array literals are not allowed"));
                 }
                 let first = self.check_expr(&elems[0], scopes)?;
                 let mut elem = first.clone();
@@ -1872,7 +1885,7 @@ impl<'a> Tc<'a> {
                                 if let Some(w) = self.join_types(prev, &t) {
                                     inner = Some(w);
                                 } else {
-                                    return Err(self.err(e.pos().line, e.pos().col, format!("array literal elements must share one type: found {prev} and {t}")));
+                                    return Err(self.err("E_TYPE_002", e.pos().line, e.pos().col, format!("array literal elements must share one type: found {prev} and {t}")));
                                 }
                             }
                         } else {
@@ -1897,7 +1910,7 @@ impl<'a> Tc<'a> {
                 for e in elems {
                     let t = self.check_expr(e, scopes)?;
                     if t == Type::Void || t == Type::None {
-                        return Err(self.err(pos.line, pos.col, format!("{t} cannot be a tuple element")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{t} cannot be a tuple element")));
                     }
                     tys.push(t);
                 }
@@ -1911,18 +1924,18 @@ impl<'a> Tc<'a> {
                     Type::Dict(_) | Type::Str if *dict => (Type::Str, None),
                     other => {
                         let what = if *dict { "an array, a dict or a string" } else { "an array" };
-                        return Err(self.err(pos.line, pos.col, format!("a comprehension iterates {what}, found {other}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("a comprehension iterates {what}, found {other}")));
                     }
                 };
                 if cond.is_some() && !*dict {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_008", 
                         pos.line,
                         pos.col,
                         "a list comprehension cannot filter: an array's length is part of its type, so `[x for x in a if p]` has no type to return (use a dict comprehension or an explicit loop)",
                     ));
                 }
                 if scopes.contains_key(var) {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_001", 
                         pos.line,
                         pos.col,
                         format!("the comprehension variable '{var}' is already declared in this function; give it a fresh name"),
@@ -1933,14 +1946,14 @@ impl<'a> Tc<'a> {
                     match key.as_deref() {
                         Some(k) => match self.check_expr(k, scopes) {
                             Err(e) => Err(e),
-                            Ok(kt) if kt != Type::Str => Err(self.err(
+                            Ok(kt) if kt != Type::Str => Err(self.err("E_TYPE_002", 
                                 k.pos().line,
                                 k.pos().col,
                                 format!("dict comprehension keys must be strings, found {kt}"),
                             )),
                             Ok(_) => match self.check_expr(expr, scopes) {
                                 Err(e) => Err(e),
-                                Ok(vt) if vt == Type::Void || vt == Type::None => Err(self.err(
+                                Ok(vt) if vt == Type::Void || vt == Type::None => Err(self.err("E_TYPE_002", 
                                     expr.pos().line,
                                     expr.pos().col,
                                     format!("a dict cannot hold a {vt} value"),
@@ -1948,12 +1961,12 @@ impl<'a> Tc<'a> {
                                 Ok(vt) => Ok(Type::Dict(Box::new(vt))),
                             },
                         },
-                        None => Err(self.err(pos.line, pos.col, "internal: dict comprehension without a key")),
+                        None => Err(Diag::internal_at(self.cur_file, pos.line, pos.col, "internal: dict comprehension without a key")),
                     }
                 } else {
                     match self.check_expr(expr, scopes) {
                         Err(e) => Err(e),
-                        Ok(t) if t == Type::Void || t == Type::None => Err(self.err(
+                        Ok(t) if t == Type::Void || t == Type::None => Err(self.err("E_TYPE_002", 
                             expr.pos().line,
                             expr.pos().col,
                             format!("a {t} cannot be a list element"),
@@ -1964,7 +1977,7 @@ impl<'a> Tc<'a> {
                 let cond_ok = match (body_ty.is_ok(), cond.as_deref()) {
                     (true, Some(c)) => match self.check_expr(c, scopes) {
                         Err(e) => Err(e),
-                        Ok(t) if t != Type::Bool => Err(self.err(
+                        Ok(t) if t != Type::Bool => Err(self.err("E_TYPE_002", 
                             c.pos().line,
                             c.pos().col,
                             format!("a comprehension filter must be bool, found {t}"),
@@ -1980,7 +1993,7 @@ impl<'a> Tc<'a> {
             }
             Expr::ArrayRep { elem, count, pos, .. } => {
                 if *count == 0 {
-                    return Err(self.err(pos.line, pos.col, "array replication count must be positive"));
+                    return Err(self.err("E_TYPE_008", pos.line, pos.col, "array replication count must be positive"));
                 }
                 let t = self.check_expr(elem, scopes)?;
                 Ok(Type::Array { elem: Box::new(t), len: *count })
@@ -1991,15 +2004,15 @@ impl<'a> Tc<'a> {
                 for (k, v) in entries {
                     let kt = self.check_expr(k, scopes)?;
                     if kt != Type::Str {
-                        return Err(self.err(k.pos().line, k.pos().col, format!("dict keys must be strings, found {kt}")));
+                        return Err(self.err("E_TYPE_002", k.pos().line, k.pos().col, format!("dict keys must be strings, found {kt}")));
                     }
                     let vt = self.check_expr(v, scopes)?;
                     if vt == Type::Void {
-                        return Err(self.err(v.pos().line, v.pos().col, "a dict cannot hold a void value"));
+                        return Err(self.err("E_TYPE_002", v.pos().line, v.pos().col, "a dict cannot hold a void value"));
                     }
                     match &val {
                         Some(prev) if *prev != vt => {
-                            return Err(self.err(v.pos().line, v.pos().col, format!("dict values must share one type: found {prev} and {vt}")))
+                            return Err(self.err("E_TYPE_002", v.pos().line, v.pos().col, format!("dict values must share one type: found {prev} and {vt}")))
                         }
                         _ => val = Some(vt),
                     }
@@ -2009,7 +2022,7 @@ impl<'a> Tc<'a> {
                 let _ = pos;
                 match val {
                     Some(v) => Ok(Type::Dict(Box::new(v))),
-                    None => Err(self.err(pos.line, pos.col, "an empty dict literal needs an annotation: d: dict[int] = {}")),
+                    None => Err(self.err("E_TYPE_008", pos.line, pos.col, "an empty dict literal needs an annotation: d: dict[int] = {}")),
                 }
             }
             Expr::SetLit { elems, pos, .. } => {
@@ -2018,12 +2031,12 @@ impl<'a> Tc<'a> {
                 // `{a}` are sets; `{}` reaches this arm only without an
                 // annotation, where the element type is unknowable.
                 if elems.is_empty() {
-                    return Err(self.err(pos.line, pos.col, "an empty set literal needs an annotation: s: set[int] = {}"));
+                    return Err(self.err("E_TYPE_008", pos.line, pos.col, "an empty set literal needs an annotation: s: set[int] = {}"));
                 }
                 let first = self.check_expr(&elems[0], scopes)?;
                 let comparable = matches!(first, Type::Int | Type::Float | Type::Bool | Type::Str);
                 if !comparable {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_002", 
                         elems[0].pos().line,
                         elems[0].pos().col,
                         format!("a set element must be int, float, bool or string, found {first}"),
@@ -2032,7 +2045,7 @@ impl<'a> Tc<'a> {
                 for e in &elems[1..] {
                     let t = self.check_expr(e, scopes)?;
                     if t != first {
-                        return Err(self.err(
+                        return Err(self.err("E_TYPE_002", 
                             e.pos().line,
                             e.pos().col,
                             format!("set literal elements must share one type: found {first} and {t}"),
@@ -2043,20 +2056,20 @@ impl<'a> Tc<'a> {
             }
             Expr::StructLit { name, fields, pos, .. } => {
                 if self.traits.contains_key(name) {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                         "cannot construct trait '{name}': a trait value comes from a concrete struct that implements it (`impl {name} for SomeStruct:`), e.g. `s: {name} = SomeStruct(...)`"
                     )));
                 }
-                let layout = self.structs.get(name).ok_or_else(|| self.err(pos.line, pos.col, format!("unknown struct '{name}'")))?;
+                let layout = self.structs.get(name).ok_or_else(|| self.err("E_TYPE_003", pos.line, pos.col, format!("unknown struct '{name}'")))?;
                 // every field exactly once (any order), types must match
                 for (fname, fexpr) in fields {
                     let fty = layout
                         .field_type(fname)
-                        .ok_or_else(|| self.err(fexpr.pos().line, fexpr.pos().col, format!("struct '{name}' has no field '{fname}'")))?;
+                        .ok_or_else(|| self.err("E_TYPE_003", fexpr.pos().line, fexpr.pos().col, format!("struct '{name}' has no field '{fname}'")))?;
                     let t = self.check_expr(fexpr, scopes)?;
                     if !self.assignable(fty, &t) {
                         let note = self.trait_mismatch_note(fty, &t).unwrap_or_default();
-                        return Err(self.err(fexpr.pos().line, fexpr.pos().col, format!(
+                        return Err(self.err("E_TYPE_002", fexpr.pos().line, fexpr.pos().col, format!(
                                 "field '{fname}' of '{name}' must be {fty}, found {t}{note}"
                             )));
                     }
@@ -2069,7 +2082,7 @@ impl<'a> Tc<'a> {
                         .filter(|(n, _)| !provided.contains(n.as_str()))
                         .map(|(n, _)| n.clone())
                         .collect();
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                             "struct literal '{}' is missing field(s): {}",
                             name,
                             missing.join(", ")
@@ -2081,7 +2094,7 @@ impl<'a> Tc<'a> {
                 for (i, (fname, _)) in fields.iter().enumerate() {
                     if let Some(&first) = seen.get(fname.as_str()) {
                         let fpos = fields[first].1.pos();
-                        return Err(self.err(fpos.line, fpos.col, format!("field '{fname}' given more than once in struct literal")));
+                        return Err(self.err("E_TYPE_001", fpos.line, fpos.col, format!("field '{fname}' given more than once in struct literal")));
                     }
                     seen.insert(fname.as_str(), i);
                 }
@@ -2106,17 +2119,17 @@ impl<'a> Tc<'a> {
                     if !scopes.contains_key(rname) {
                         if let Some(einfo) = self.enums.get(rname).cloned() {
                             let Some((_, fields)) = einfo.variant(name) else {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_003", pos.line, pos.col, format!(
                                     "enum '{rname}' has no variant '{name}'"
                                 )));
                             };
                             if args.iter().any(|a| a.name.is_some()) {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                                     "enum variant '{rname}.{name}' takes positional arguments only"
                                 )));
                             }
                             if args.len() != fields.len() {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                                     "variant '{rname}.{name}' expects {} argument(s), found {}",
                                     fields.len(),
                                     args.len()
@@ -2141,16 +2154,16 @@ impl<'a> Tc<'a> {
                     let tinfo = self.traits.get(&tname).cloned().expect("trait in table");
                     let Some(tm) = tinfo.methods.iter().find(|m| m.name == *name).cloned() else {
                         let declared: Vec<String> = tinfo.methods.iter().map(|m| format!("'{}'", m.name)).collect();
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_003", pos.line, pos.col, format!(
                             "trait '{tname}' has no method '{name}' (declared methods: {}); a trait value is opaque — only the trait's own methods can be called on it",
                             declared.join(", ")
                         )));
                     };
                     if args.iter().any(|a| a.name.is_some()) {
-                        return Err(self.err(pos.line, pos.col, format!("method '{name}' takes positional arguments only")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("method '{name}' takes positional arguments only")));
                     }
                     if args.len() != tm.params.len() {
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                             "method '{name}' of trait '{tname}' expects {} argument(s), found {}",
                             tm.params.len(),
                             args.len()
@@ -2166,7 +2179,7 @@ impl<'a> Tc<'a> {
                 let mname = match &rt {
                     Type::Struct(s) => format!("{s}.{name}"),
                     other => {
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_003", pos.line, pos.col, format!(
                             "cannot call method '{name}' on a value of type {other}: methods are declared on a struct type (`def Type.{name}(self: Type, ...)`)"
                         )))
                     }
@@ -2186,17 +2199,17 @@ impl<'a> Tc<'a> {
                 if let Some((ename, vname)) = name.split_once('.') {
                     if let Some(einfo) = self.enums.get(ename).cloned() {
                         let Some((_, fields)) = einfo.variant(vname) else {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_003", pos.line, pos.col, format!(
                                 "enum '{ename}' has no variant '{vname}'"
                             )));
                         };
                         if args.iter().any(|a| a.name.is_some()) {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                                 "enum variant '{ename}.{vname}' takes positional arguments only"
                             )));
                         }
                         if args.len() != fields.len() {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                                 "variant '{ename}.{vname}' expects {} argument(s), found {}",
                                 fields.len(),
                                 args.len()
@@ -2213,11 +2226,11 @@ impl<'a> Tc<'a> {
                 // runtime-tagged scalar.
                 if name == "any_wrap" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "any_wrap expects exactly 1 positional argument (a scalar value)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "any_wrap expects exactly 1 positional argument (a scalar value)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if !t.is_printable() {
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                             "any_wrap takes an int, float, bool or string, found {t}"
                         )));
                     }
@@ -2225,22 +2238,22 @@ impl<'a> Tc<'a> {
                 }
                 if name == "any_tag" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "any_tag expects exactly 1 positional argument (an Any)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "any_tag expects exactly 1 positional argument (an Any)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if t != Type::Any {
-                        return Err(self.err(pos.line, pos.col, format!("any_tag expects Any, found {t}")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("any_tag expects Any, found {t}")));
                     }
                     // "int" / "float" / "bool" / "string"
                     return Ok(Type::Str);
                 }
                 if name == "any_int" || name == "any_float" || name == "any_bool" || name == "any_str" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (an Any)")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects exactly 1 positional argument (an Any)")));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if t != Type::Any {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects Any, found {t}")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects Any, found {t}")));
                     }
                     let ret = if name == "any_int" {
                         Type::Int
@@ -2264,43 +2277,43 @@ impl<'a> Tc<'a> {
                 // assert / exit / command-line arguments (v0.42.0)
                 if name == "assert" {
                     if args.is_empty() || args.len() > 2 || args.iter().any(|a| a.name.is_some()) {
-                        return Err(self.err(pos.line, pos.col, "assert expects (condition: bool[, message: string])"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "assert expects (condition: bool[, message: string])"));
                     }
                     let ct = self.check_expr(&args[0].value, scopes)?;
                     if ct != Type::Bool {
-                        return Err(self.err(pos.line, pos.col, format!("assert condition must be bool, found {ct}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("assert condition must be bool, found {ct}")));
                     }
                     if args.len() == 2 {
                         let mt = self.check_expr(&args[1].value, scopes)?;
                         if mt != Type::Str {
-                            return Err(self.err(pos.line, pos.col, format!("assert message must be string, found {mt}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("assert message must be string, found {mt}")));
                         }
                     }
                     return Ok(Type::Void);
                 }
                 if name == "exit" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "exit expects exactly 1 positional argument (code: int)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "exit expects exactly 1 positional argument (code: int)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if t != Type::Int {
-                        return Err(self.err(pos.line, pos.col, format!("exit code must be int, found {t}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("exit code must be int, found {t}")));
                     }
                     return Ok(Type::Void);
                 }
                 if name == "argc" {
                     if !args.is_empty() {
-                        return Err(self.err(pos.line, pos.col, "argc expects no arguments"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "argc expects no arguments"));
                     }
                     return Ok(Type::Int);
                 }
                 if name == "arg" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "arg expects exactly 1 positional argument (index: int)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "arg expects exactly 1 positional argument (index: int)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if t != Type::Int {
-                        return Err(self.err(pos.line, pos.col, format!("arg index must be int, found {t}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("arg index must be int, found {t}")));
                     }
                     return Ok(Type::Str);
                 }
@@ -2312,23 +2325,23 @@ impl<'a> Tc<'a> {
                     // language, and half of them is not a feature, it is a
                     // question.
                     if args.iter().any(|a| a.name.is_some()) {
-                        return Err(self.err(pos.line, pos.col, "print takes positional arguments only"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "print takes positional arguments only"));
                     }
                     for a in args {
                         let t = self.check_expr(&a.value, scopes)?;
                         if !t.is_printable() {
-                            return Err(self.err(a.value.pos().line, a.value.pos().col, format!("print requires int, float, bool, or string, found {t}")));
+                            return Err(self.err("E_TYPE_002", a.value.pos().line, a.value.pos().col, format!("print requires int, float, bool, or string, found {t}")));
                         }
                     }
                     return Ok(Type::Void);
                 }
                 if name == "len" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "len expects exactly 1 positional argument"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "len expects exactly 1 positional argument"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if !matches!(t, Type::Array { .. } | Type::Str | Type::Dict(_) | Type::Set(_)) {
-                        return Err(self.err(pos.line, pos.col, format!("len requires an array, string, dict or set, found {t}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("len requires an array, string, dict or set, found {t}")));
                     }
                     return Ok(Type::Int);
                 }
@@ -2338,15 +2351,15 @@ impl<'a> Tc<'a> {
                 if name == "set_add" || name == "set_has" || name == "set_del" {
                     let ok_args = args.len() == 2 && args.iter().all(|a| a.name.is_none());
                     if !ok_args {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects (set, element)")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (set, element)")));
                     }
                     let st = self.check_expr(&args[0].value, scopes)?;
                     let et = self.check_expr(&args[1].value, scopes)?;
                     let Type::Set(elem) = st.clone() else {
-                        return Err(self.err(pos.line, pos.col, format!("{name} requires a set, found {st}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name} requires a set, found {st}")));
                     };
                     if et != *elem {
-                        return Err(self.err(pos.line, pos.col, format!("{name} element must be {}, found {et}", elem)));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name} element must be {}, found {et}", elem)));
                     }
                     if name == "set_add" || name == "set_del" {
                         return Ok(Type::Bool);
@@ -2355,33 +2368,33 @@ impl<'a> Tc<'a> {
                 }
                 if name == "set_len" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "set_len expects exactly 1 positional argument (s: set)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "set_len expects exactly 1 positional argument (s: set)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if !matches!(t, Type::Set(_)) {
-                        return Err(self.err(pos.line, pos.col, format!("set_len requires a set, found {t}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("set_len requires a set, found {t}")));
                     }
                     return Ok(Type::Int);
                 }
                 if name == "set_clear" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "set_clear expects exactly 1 positional argument (s: set)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "set_clear expects exactly 1 positional argument (s: set)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if !matches!(t, Type::Set(_)) {
-                        return Err(self.err(pos.line, pos.col, format!("set_clear requires a set, found {t}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("set_clear requires a set, found {t}")));
                     }
                     return Ok(Type::Void);
                 }
                 if name == "set_union" || name == "set_intersect" || name == "set_diff" {
                     let ok_args = args.len() == 2 && args.iter().all(|a| a.name.is_none());
                     if !ok_args {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects (set, set)")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (set, set)")));
                     }
                     let a = self.check_expr(&args[0].value, scopes)?;
                     let b = self.check_expr(&args[1].value, scopes)?;
                     if a != b || !matches!(a, Type::Set(_)) {
-                        return Err(self.err(pos.line, pos.col, format!("{name} requires two sets of the same element type, found {a} and {b}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name} requires two sets of the same element type, found {a} and {b}")));
                     }
                     return Ok(a);
                 }
@@ -2389,25 +2402,25 @@ impl<'a> Tc<'a> {
                 if name == "dict_has" || name == "dict_del" {
                     let ok_args = args.len() == 2 && args.iter().all(|a| a.name.is_none());
                     if !ok_args {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects (dict, key)")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (dict, key)")));
                     }
                     let dt = self.check_expr(&args[0].value, scopes)?;
                     let kt = self.check_expr(&args[1].value, scopes)?;
                     if !matches!(dt, Type::Dict(_)) {
-                        return Err(self.err(pos.line, pos.col, format!("{name} requires a dict, found {dt}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name} requires a dict, found {dt}")));
                     }
                     if kt != Type::Str {
-                        return Err(self.err(pos.line, pos.col, format!("{name} key must be a string, found {kt}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name} key must be a string, found {kt}")));
                     }
                     return Ok(Type::Bool);
                 }
                 if name == "str" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "str expects exactly 1 positional argument"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "str expects exactly 1 positional argument"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if !t.is_printable() {
-                        return Err(self.err(pos.line, pos.col, format!("cannot convert {t} to string")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot convert {t} to string")));
                     }
                     return Ok(Type::Str);
                 }
@@ -2418,25 +2431,25 @@ impl<'a> Tc<'a> {
                 // builds itself (never the literal spec text).
                 if name == "str_fmt" {
                     if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-                        return Err(self.err(pos.line, pos.col, "str_fmt expects (value, spec)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "str_fmt expects (value, spec)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     let spec = match &args[1].value {
                         Expr::Str(s, _) => s.as_str(),
                         other => {
                             let p = other.pos();
-                            return Err(self.err(p.line, p.col, "an f-string format specifier must be literal text"));
+                            return Err(self.err("E_TYPE_004", p.line, p.col, "an f-string format specifier must be literal text"));
                         }
                     };
                     match t {
                         Type::Float => {
-                            crate::fmt_spec::parse_float(spec).map_err(|m| self.err(pos.line, pos.col, m))?;
+                            crate::fmt_spec::parse_float(spec).map_err(|m| self.err("E_TYPE_008", pos.line, pos.col, m))?;
                         }
                         Type::Int => {
-                            crate::fmt_spec::parse_int(spec).map_err(|m| self.err(pos.line, pos.col, m))?;
+                            crate::fmt_spec::parse_int(spec).map_err(|m| self.err("E_TYPE_008", pos.line, pos.col, m))?;
                         }
                         other => {
-                            return Err(self.err(
+                            return Err(self.err("E_TYPE_002", 
                                 pos.line,
                                 pos.col,
                                 format!("a format specifier needs an int or float, found {other}"),
@@ -2451,7 +2464,7 @@ impl<'a> Tc<'a> {
                 // a to_ prefix)
                 if name == "to_int" || name == "to_float" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects exactly 1 positional argument")));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     // to_int on a function pointer yields its raw address
@@ -2461,7 +2474,7 @@ impl<'a> Tc<'a> {
                         return Ok(Type::Int);
                     }
                     if !matches!(t, Type::Int | Type::Float | Type::Bool) {
-                        return Err(self.err(pos.line, pos.col, format!("{name}() requires int, float, or bool, found {t}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name}() requires int, float, or bool, found {t}")));
                     }
                     return Ok(if name == "to_int" { Type::Int } else { Type::Float });
                 }
@@ -2474,12 +2487,12 @@ impl<'a> Tc<'a> {
                 // without an extern.
                 if name == "to_bits" || name == "from_bits" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects exactly 1 positional argument")));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     let want = if name == "to_bits" { Type::Float } else { Type::Int };
                     if t != want {
-                        return Err(self.err(pos.line, pos.col, format!("{name}() requires {want}, found {t}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name}() requires {want}, found {t}")));
                     }
                     return Ok(if name == "to_bits" { Type::Int } else { Type::Float });
                 }
@@ -2487,11 +2500,11 @@ impl<'a> Tc<'a> {
                 // addresses are plain `int` (pointer-sized); use with care
                 if name == "load_i64" || name == "load_f64" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (address: int)")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects exactly 1 positional argument (address: int)")));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if t != Type::Int {
-                        return Err(self.err(pos.line, pos.col, format!("{name} address must be int, found {t}")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name} address must be int, found {t}")));
                     }
                     if name == "load_f64" {
                         return Ok(Type::Float);
@@ -2503,7 +2516,7 @@ impl<'a> Tc<'a> {
                     // address or a `string` (bytes of the string)
                     let want_args = if name == "load_u8" { 2 } else { 3 };
                     if args.len() != want_args || args.iter().any(|a| a.name.is_some()) {
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                                 "{name} expects ({}, offset: int{})",
                                 if name == "load_u8" { "base: int|string)" } else { "base: int|string, value: int)" },
                                 if name == "store_u8" { ")" } else { "" }
@@ -2512,12 +2525,12 @@ impl<'a> Tc<'a> {
                     let bt = self.check_expr(&args[0].value, scopes)?;
                     let ot = self.check_expr(&args[1].value, scopes)?;
                     if (bt != Type::Int && bt != Type::Str) || ot != Type::Int {
-                        return Err(self.err(pos.line, pos.col, format!("{name} base/offset must be (int|string, int), found ({bt}, {ot})")));
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name} base/offset must be (int|string, int), found ({bt}, {ot})")));
                     }
                     if name == "store_u8" {
                         let vt = self.check_expr(&args[2].value, scopes)?;
                         if vt != Type::Int {
-                            return Err(self.err(pos.line, pos.col, format!("store_u8 value must be int, found {vt}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("store_u8 value must be int, found {vt}")));
                         }
                         return Ok(Type::Void);
                     }
@@ -2525,40 +2538,40 @@ impl<'a> Tc<'a> {
                 }
                 if name == "store_i64" || name == "store_f64" {
                     if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects (address: int, value)")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (address: int, value)")));
                     }
                     let at = self.check_expr(&args[0].value, scopes)?;
                     let vt = self.check_expr(&args[1].value, scopes)?;
                     let want = if name == "store_f64" { Type::Float } else { Type::Int };
                     if at != Type::Int || vt != want {
-                        return Err(self.err(pos.line, pos.col, format!("{name} expects (int, {}), found ({at}, {vt})", want)));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (int, {}), found ({at}, {vt})", want)));
                     }
                     return Ok(Type::Void);
                 }
                 if name == "target_os" {
                     // compile-time platform query: "windows" | "linux" | "macos" | "other"
                     if !args.is_empty() {
-                        return Err(self.err(pos.line, pos.col, "target_os expects no arguments"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "target_os expects no arguments"));
                     }
                     return Ok(Type::Str);
                 }
                 if name == "as_string" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "as_string expects exactly 1 positional argument (ptr: int)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "as_string expects exactly 1 positional argument (ptr: int)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if t != Type::Int {
-                        return Err(self.err(pos.line, pos.col, format!("as_string expects int, found {t}")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("as_string expects int, found {t}")));
                     }
                     return Ok(Type::Str);
                 }
                 if name == "as_ptr" {
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "as_ptr expects exactly 1 positional argument (s: string)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "as_ptr expects exactly 1 positional argument (s: string)"));
                     }
                     let t = self.check_expr(&args[0].value, scopes)?;
                     if t != Type::Str {
-                        return Err(self.err(pos.line, pos.col, format!("as_ptr expects string, found {t}")));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("as_ptr expects string, found {t}")));
                     }
                     return Ok(Type::Int);
                 }
@@ -2580,11 +2593,11 @@ impl<'a> Tc<'a> {
                     // `T | None` it is the tagged carrier, `sizeof(T | None)`
                     // bytes a container copies wholesale.
                     if args.len() != 1 || args[0].name.is_some() {
-                        return Err(self.err(pos.line, pos.col, "addr_of expects exactly 1 positional argument (an lvalue: variable, field, or array element)"));
+                        return Err(self.err("E_TYPE_004", pos.line, pos.col, "addr_of expects exactly 1 positional argument (an lvalue: variable, field, or array element)"));
                     }
                     let target = &args[0].value;
                     if !target.is_lvalue() {
-                        return Err(self.err(target.pos().line, target.pos().col, "addr_of requires an lvalue (a variable, field, or array element); a temporary has no address"));
+                        return Err(self.err("E_TYPE_004", target.pos().line, target.pos().col, "addr_of requires an lvalue (a variable, field, or array element); a temporary has no address"));
                     }
                     // A reference variable NAMES an object, so its address is
                     // that object's — the pointer the variable holds, never
@@ -2625,7 +2638,7 @@ impl<'a> Tc<'a> {
                         let declared_opt = matches!(self.narrowed.get(name), Some(Type::Opt(_)));
                         let shown = scopes.get(name).cloned();
                         if declared_opt && !matches!(shown, Some(Type::Opt(_))) {
-                            return Err(self.err(target.pos().line, target.pos().col, format!(
+                            return Err(self.err("E_TYPE_008", target.pos().line, target.pos().col, format!(
                                 "cannot take the address of '{name}' here: it is narrowed to {} in this branch, and a narrowed nullable has no single address (a read is its payload, a write also sets the tag). Take the address outside the branch, or copy the value to a plain variable first",
                                 shown.unwrap_or(Type::Void)
                             )));
@@ -2651,7 +2664,7 @@ impl<'a> Tc<'a> {
                         && !matches!(args[0].value, Expr::RefOf { .. });
                     if !probe {
                         if !user_defined {
-                            return Err(self.err(pos.line, pos.col, "next expects exactly 1 positional argument (a generator)"));
+                            return Err(self.err("E_TYPE_004", pos.line, pos.col, "next expects exactly 1 positional argument (a generator)"));
                         }
                         // fall through: a user function named `next` may take
                         // any signature; ordinary resolution reports arity
@@ -2664,7 +2677,7 @@ impl<'a> Tc<'a> {
                             return Ok(Type::Opt(elem));
                         }
                         if !user_defined {
-                            return Err(self.err(pos.line, pos.col, format!("next(g) requires a generator, found {t}")));
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("next(g) requires a generator, found {t}")));
                         }
                         // a user-defined `next(...)` handles non-generator
                         // arguments; fall through to ordinary resolution (the
@@ -2689,10 +2702,10 @@ impl<'a> Tc<'a> {
                         // never sees it)
                         self.local_reads.insert(name.clone());
                         if args.iter().any(|a| a.name.is_some()) {
-                            return Err(self.err(pos.line, pos.col, format!("function pointer '{name}' takes positional arguments only")));
+                            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("function pointer '{name}' takes positional arguments only")));
                         }
                         if args.len() != params.len() {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                                     "function pointer '{name}' expects {} argument(s), found {}",
                                     params.len(),
                                     args.len()
@@ -2701,7 +2714,7 @@ impl<'a> Tc<'a> {
                         for (i, a) in args.iter().enumerate() {
                             let t = self.check_expr(&a.value, scopes)?;
                             if !self.assignable(&params[i], &t) {
-                                return Err(self.err(a.value.pos().line, a.value.pos().col, format!(
+                                return Err(self.err("E_TYPE_004", a.value.pos().line, a.value.pos().col, format!(
                                         "argument {} of '{}' must be {}, found {}",
                                         i + 1,
                                         name,
@@ -2716,10 +2729,10 @@ impl<'a> Tc<'a> {
                     if let Some(Type::Closure { ret, params }) = scopes.get(name).cloned() {
                         self.local_reads.insert(name.clone());
                         if args.iter().any(|a| a.name.is_some()) {
-                            return Err(self.err(pos.line, pos.col, format!("closure '{name}' takes positional arguments only")));
+                            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("closure '{name}' takes positional arguments only")));
                         }
                         if args.len() != params.len() {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                                 "closure '{name}' expects {} argument(s), found {}",
                                 params.len(),
                                 args.len()
@@ -2730,17 +2743,17 @@ impl<'a> Tc<'a> {
                         }
                         return Ok(*ret);
                     }
-                    return Err(self.err(pos.line, pos.col, format!("call to undefined function or struct '{name}'")));
+                    return Err(self.err("E_TYPE_003", pos.line, pos.col, format!("call to undefined function or struct '{name}'")));
                 }
                 // borrow the signature piecewise: params/ret are read between
                 // argument checks, never across a `&mut self` call
                 let nparams = self.sigs[name].params.len();
                 let required = self.sigs[name].required;
                 if args.iter().any(|a| a.name.is_some()) {
-                    return Err(self.err(pos.line, pos.col, format!("function '{}' takes positional arguments only", name)));
+                    return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("function '{}' takes positional arguments only", name)));
                 }
                 if args.len() < required || args.len() > nparams {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                             "function '{}' expects {} argument(s), found {}",
                             name,
                             if required == nparams { format!("{nparams}") } else { format!("{required} to {nparams}") },
@@ -2764,12 +2777,12 @@ impl<'a> Tc<'a> {
                         let mname = format!("{s}.{proto}");
                         if let Some(sig) = self.sigs.get(&mname).cloned() {
                             if sig.params.len() != 1 || sig.params[0] != t {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                                     "operator method '{mname}' must take exactly one parameter of type {t} (the value the operator applies to)"
                                 )));
                             }
                             if matches!(op, UnOp::Not) && sig.ret != Type::Bool {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                                     "operator method '{mname}' for `not` must return bool, found {}",
                                     sig.ret
                                 )));
@@ -2781,12 +2794,12 @@ impl<'a> Tc<'a> {
                 }
                 match (op, t) {
                     (UnOp::Not, Type::Bool) => Ok(Type::Bool),
-                    (UnOp::Not, other) => Err(self.err(pos.line, pos.col, format!("'!' requires bool, found {other}"))),
+                    (UnOp::Not, other) => Err(self.err("E_TYPE_002", pos.line, pos.col, format!("'!' requires bool, found {other}"))),
                     (UnOp::Neg, Type::Int) => Ok(Type::Int),
                     (UnOp::Neg, Type::Float) => Ok(Type::Float),
-                    (UnOp::Neg, other) => Err(self.err(pos.line, pos.col, format!("unary '-' requires int or float, found {other}"))),
+                    (UnOp::Neg, other) => Err(self.err("E_TYPE_002", pos.line, pos.col, format!("unary '-' requires int or float, found {other}"))),
                     (UnOp::BitNot, Type::Int) => Ok(Type::Int),
-                    (UnOp::BitNot, other) => Err(self.err(pos.line, pos.col, format!("unary '~' requires int, found {other}"))),
+                    (UnOp::BitNot, other) => Err(self.err("E_TYPE_002", pos.line, pos.col, format!("unary '~' requires int, found {other}"))),
                 }
             }
             Expr::Binary { op, lhs, rhs, pos } => {
@@ -2799,7 +2812,7 @@ impl<'a> Tc<'a> {
                     if !none_test {
                         let side = if matches!(lt, Type::Opt(_)) { "left" } else { "right" };
                         let t = if matches!(lt, Type::Opt(_)) { &lt } else { &rt };
-                        return Err(self.err(pos.line, pos.col, format!(
+                        return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                 "the {side} operand is {t}: a nullable value cannot be used here — test it with `is None` / `is not None` first"
                             )));
                     }
@@ -2820,24 +2833,24 @@ impl<'a> Tc<'a> {
                         let mname = format!("{s}.{proto}");
                         if let Some(sig) = self.sigs.get(&mname).cloned() {
                             if sig.params.len() != 2 {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                                     "operator method '{mname}' must take two parameters (self and the other operand)"
                                 )));
                             }
                             if sig.params[0] != lt {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                                     "operator method '{mname}' must take its receiver type {lt} first, found {}",
                                     sig.params[0]
                                 )));
                             }
                             if !self.assignable(&sig.params[1], &rt) {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                                     "'{}' on {lt} calls '{mname}', which expects a {} as its right operand, found {rt}",
                                     op_str(*op), sig.params[1]
                                 )));
                             }
                             if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) && sig.ret != Type::Bool {
-                                return Err(self.err(pos.line, pos.col, format!(
+                                return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                                     "operator method '{mname}' for '{}' must return bool, found {}",
                                     op_str(*op), sig.ret
                                 )));
@@ -2855,7 +2868,7 @@ impl<'a> Tc<'a> {
                     Is | IsNot => {
                         let nullable = matches!(lt, Type::None | Type::Opt(_)) || matches!(rt, Type::None | Type::Opt(_));
                         if !nullable {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                     "'{}' compares against None; found ({lt}, {rt})",
                                     op_str(*op)
                                 )));
@@ -2871,7 +2884,7 @@ impl<'a> Tc<'a> {
                         // array has no equality, so the answer would be a lie.
                         let comparable = |t: &Type| matches!(t, Type::Int | Type::Float | Type::Bool | Type::Str);
                         if !comparable(&lt) {
-                            return Err(self.err(pos.line, pos.col, format!(
+                            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                     "'{}' needs a comparable left operand, found {lt} (structs and arrays have no equality)",
                                     op_str(*op)
                                 )));
@@ -2882,7 +2895,7 @@ impl<'a> Tc<'a> {
                             Type::Dict(_) if lt == Type::Str => Ok(Type::Bool),
                             // `x in s` on a set (unreleased, E7): membership
                             Type::Set(elem) if comparable(elem) && lt == **elem => Ok(Type::Bool),
-                            other => Err(self.err(pos.line, pos.col, format!(
+                            other => Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                     "'{}' cannot test a {lt} against {other}: a string is searched for the substring, \
                                      an array for the element, a dict for the key",
                                     op_str(*op)
@@ -2893,16 +2906,16 @@ impl<'a> Tc<'a> {
                         if lt == Type::Bool && rt == Type::Bool {
                             Ok(Type::Bool)
                         } else {
-                            Err(self.err(pos.line, pos.col, format!("'{}' requires bool operands, found ({lt}, {rt})", op_str(*op))))
+                            Err(self.err("E_TYPE_002", pos.line, pos.col, format!("'{}' requires bool operands, found ({lt}, {rt})", op_str(*op))))
                         }
                     }
                     Eq | Ne => {
                         if lt.is_compound() || rt.is_compound() {
-                            Err(self.err(pos.line, pos.col, format!("cannot compare compound type {lt} with {rt}")))
+                            Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot compare compound type {lt} with {rt}")))
                         } else if lt == rt && lt != Type::Void {
                             Ok(Type::Bool)
                         } else {
-                            Err(self.err(pos.line, pos.col, format!("cannot compare {lt} with {rt}")))
+                            Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot compare {lt} with {rt}")))
                         }
                     }
                     Lt | Le | Gt | Ge => {
@@ -2913,7 +2926,7 @@ impl<'a> Tc<'a> {
                             if numeric {
                                 Ok(Type::Bool)
                             } else {
-                                Err(self.err(pos.line, pos.col, format!(
+                                Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                         "'{}' requires two int, two float, or two string operands, found ({lt}, {rt})",
                                         op_str(*op)
                                     )))
@@ -2925,12 +2938,12 @@ impl<'a> Tc<'a> {
                             if lt == Type::Str && rt == Type::Str {
                                 Ok(Type::Str)
                             } else {
-                                Err(self.err(pos.line, pos.col, format!("cannot concatenate string with {rt}")))
+                                Err(self.err("E_TYPE_002", pos.line, pos.col, format!("cannot concatenate {lt} with {rt}")))
                             }
                         } else if (lt == Type::Int || lt == Type::Float) && lt == rt {
                             Ok(lt)
                         } else {
-                            Err(self.err(pos.line, pos.col, format!(
+                            Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                     "'+' requires two int or two float operands, found ({lt}, {rt})"
                                 )))
                         }
@@ -2939,7 +2952,7 @@ impl<'a> Tc<'a> {
                         if (lt == Type::Int || lt == Type::Float) && lt == rt {
                             Ok(lt)
                         } else {
-                            Err(self.err(pos.line, pos.col, format!(
+                            Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                     "'{}' requires two int or two float operands, found ({lt}, {rt})",
                                     op_str(*op)
                                 )))
@@ -2949,7 +2962,7 @@ impl<'a> Tc<'a> {
                         if lt == Type::Int && rt == Type::Int {
                             Ok(Type::Int)
                         } else {
-                            Err(self.err(pos.line, pos.col, format!("'%' requires two int operands, found ({lt}, {rt})")))
+                            Err(self.err("E_TYPE_002", pos.line, pos.col, format!("'%' requires two int operands, found ({lt}, {rt})")))
                         }
                     }
                     // `**` (v0.51.0): two ints or two floats, like every other
@@ -2963,7 +2976,7 @@ impl<'a> Tc<'a> {
                         if (lt == Type::Int || lt == Type::Float) && lt == rt {
                             Ok(lt)
                         } else {
-                            Err(self.err(pos.line, pos.col, format!(
+                            Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                     "'**' requires two int or two float operands, found ({lt}, {rt})"
                                 )))
                         }
@@ -2975,7 +2988,7 @@ impl<'a> Tc<'a> {
                         if lt == Type::Int && rt == Type::Int {
                             Ok(Type::Int)
                         } else {
-                            Err(self.err(pos.line, pos.col, format!(
+                            Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                                 "'{}' requires two int operands, found ({lt}, {rt})",
                                 op_str(*op)
                             )))
@@ -3011,7 +3024,7 @@ impl<'a> Tc<'a> {
             return Ok(None);
         }
         if args.iter().any(|a| a.name.is_some()) {
-            return Err(self.err(pos.line, pos.col, format!("{name} takes positional arguments only")));
+            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} takes positional arguments only")));
         }
         // ---- type queries: one TypeInfo argument ----
         if matches!(
@@ -3028,7 +3041,7 @@ impl<'a> Tc<'a> {
                 | "fn_ret_type"
         ) {
             if args.len() != 1 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a TypeInfo)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a TypeInfo)")));
             }
             self.reflect_ti_arg(name, 0, args, scopes)?;
             let ret = match name {
@@ -3044,7 +3057,7 @@ impl<'a> Tc<'a> {
             "field_name" | "field_kind" | "field_type" | "variant_name" | "variant_arity" | "tuple_type" | "fn_param_type"
         ) {
             if args.len() != 2 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects (a TypeInfo, index: int)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (a TypeInfo, index: int)")));
             }
             self.reflect_ti_arg(name, 0, args, scopes)?;
             self.reflect_int_arg(name, 1, args, scopes, "index")?;
@@ -3058,7 +3071,7 @@ impl<'a> Tc<'a> {
         // ---- (TypeInfo, name: string) ----
         if name == "field_index" || name == "variant_index" {
             if args.len() != 2 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects (a TypeInfo, name: string)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (a TypeInfo, name: string)")));
             }
             self.reflect_ti_arg(name, 0, args, scopes)?;
             self.reflect_str_arg(name, 1, args, scopes, "name")?;
@@ -3067,7 +3080,7 @@ impl<'a> Tc<'a> {
         // ---- (TypeInfo, variant index, field index) ----
         if matches!(name, "variant_field_name" | "variant_field_kind" | "variant_field_type") {
             if args.len() != 3 {
-                return Err(self.err(
+                return Err(self.err("E_TYPE_004", 
                     pos.line,
                     pos.col,
                     format!("{name} expects (a TypeInfo, variant_index: int, field_index: int)"),
@@ -3082,23 +3095,23 @@ impl<'a> Tc<'a> {
         // ---- type_of(value) / reflect(value) ----
         if name == "type_of" || name == "reflect" {
             if args.len() != 1 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a value)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a value)")));
             }
             let t = self.check_expr(&args[0].value, scopes)?;
             // void is not a value and `None` has no type of its own: it is
             // the absence of one, only meaningful in a nullable slot.
             if t == Type::Void || t == Type::None {
-                return Err(self.err(pos.line, pos.col, format!("{name} requires a value, found {t}")));
+                return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("{name} requires a value, found {t}")));
             }
             if name == "reflect" && t == Type::ReflectValue {
-                return Err(self.err(pos.line, pos.col, "reflect expects an Aoxn value, found ReflectValue (it is already boxed)".to_string()));
+                return Err(self.err("E_TYPE_002", pos.line, pos.col, "reflect expects an Aoxn value, found ReflectValue (it is already boxed)".to_string()));
             }
             return Ok(Some(if name == "type_of" { Type::TypeInfo } else { Type::ReflectValue }));
         }
         // ---- value-level struct field access: (struct, name) ----
         if matches!(name, "has_field" | "get_field_int" | "get_field_float" | "get_field_bool" | "get_field_str") {
             if args.len() != 2 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects (a struct value, field name: string)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (a struct value, field name: string)")));
             }
             self.reflect_struct_arg(name, 0, args, scopes)?;
             self.reflect_str_arg(name, 1, args, scopes, "field name")?;
@@ -3113,7 +3126,7 @@ impl<'a> Tc<'a> {
         // ---- set_field_*: (struct lvalue, name, value) ----
         if matches!(name, "set_field_int" | "set_field_float" | "set_field_bool" | "set_field_str") {
             if args.len() != 3 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects (a struct lvalue, field name: string, value)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (a struct lvalue, field name: string, value)")));
             }
             self.reflect_struct_lvalue_arg(name, 0, args, scopes)?;
             self.reflect_str_arg(name, 1, args, scopes, "field name")?;
@@ -3126,7 +3139,7 @@ impl<'a> Tc<'a> {
             let vt = self.check_expr(&args[2].value, scopes)?;
             if vt != want {
                 let p = args[2].value.pos();
-                return Err(self.err(p.line, p.col, format!("{name} value must be {want}, found {vt}")));
+                return Err(self.err("E_TYPE_002", p.line, p.col, format!("{name} value must be {want}, found {vt}")));
             }
             return Ok(Some(Type::Void));
         }
@@ -3146,7 +3159,7 @@ impl<'a> Tc<'a> {
                 | "reflect_unwrap"
         ) {
             if args.len() != 1 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a ReflectValue)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects exactly 1 positional argument (a ReflectValue)")));
             }
             self.reflect_rv_arg(name, 0, args, scopes)?;
             let ret = match name {
@@ -3162,7 +3175,7 @@ impl<'a> Tc<'a> {
         // ---- ReflectValue accessors: (rv, name: string) ----
         if name == "reflect_field" || name == "reflect_has_field" {
             if args.len() != 2 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects (a ReflectValue, name: string)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (a ReflectValue, name: string)")));
             }
             self.reflect_rv_arg(name, 0, args, scopes)?;
             self.reflect_str_arg(name, 1, args, scopes, "name")?;
@@ -3171,7 +3184,7 @@ impl<'a> Tc<'a> {
         // ---- ReflectValue accessors: (rv, index: int) ----
         if name == "reflect_elem" || name == "reflect_variant_field" {
             if args.len() != 2 {
-                return Err(self.err(pos.line, pos.col, format!("{name} expects (a ReflectValue, index: int)")));
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("{name} expects (a ReflectValue, index: int)")));
             }
             self.reflect_rv_arg(name, 0, args, scopes)?;
             self.reflect_int_arg(name, 1, args, scopes, "index")?;
@@ -3180,7 +3193,7 @@ impl<'a> Tc<'a> {
         // ---- reflect_set_field(rv, name, value: ReflectValue) ----
         if name == "reflect_set_field" {
             if args.len() != 3 {
-                return Err(self.err(
+                return Err(self.err("E_TYPE_004", 
                     pos.line,
                     pos.col,
                     "reflect_set_field expects (a ReflectValue, name: string, value: ReflectValue)".to_string(),
@@ -3193,7 +3206,7 @@ impl<'a> Tc<'a> {
         }
         // Every name in reflection::BUILTIN_NAMES is handled above; reaching
         // here would mean the two lists drifted apart.
-        Err(self.err(pos.line, pos.col, format!("internal error: reflection builtin '{name}' has no checker rule")))
+        Err(Diag::internal_at(self.cur_file, pos.line, pos.col, format!("internal error: reflection builtin '{name}' has no checker rule")))
     }
 
     /// Check that argument `i` is a `TypeInfo` (from `type_of`).
@@ -3201,7 +3214,7 @@ impl<'a> Tc<'a> {
         let t = self.check_expr(&args[i].value, scopes)?;
         if t != Type::TypeInfo {
             let p = args[i].value.pos();
-            return Err(self.err(
+            return Err(self.err("E_TYPE_004", 
                 p.line,
                 p.col,
                 format!("argument {} of '{name}' must be a TypeInfo (from type_of(x)), found {t}", i + 1),
@@ -3215,7 +3228,7 @@ impl<'a> Tc<'a> {
         let t = self.check_expr(&args[i].value, scopes)?;
         if t != Type::Int {
             let p = args[i].value.pos();
-            return Err(self.err(p.line, p.col, format!("{name} {what} must be int, found {t}")));
+            return Err(self.err("E_TYPE_004", p.line, p.col, format!("{name} {what} must be int, found {t}")));
         }
         Ok(())
     }
@@ -3225,7 +3238,7 @@ impl<'a> Tc<'a> {
         let t = self.check_expr(&args[i].value, scopes)?;
         if t != Type::Str {
             let p = args[i].value.pos();
-            return Err(self.err(p.line, p.col, format!("{name} {what} must be a string, found {t}")));
+            return Err(self.err("E_TYPE_004", p.line, p.col, format!("{name} {what} must be a string, found {t}")));
         }
         Ok(())
     }
@@ -3235,7 +3248,7 @@ impl<'a> Tc<'a> {
         let t = self.check_expr(&args[i].value, scopes)?;
         if t != Type::ReflectValue {
             let p = args[i].value.pos();
-            return Err(self.err(p.line, p.col, format!("{name} expects a ReflectValue (from reflect(x)), found {t}")));
+            return Err(self.err("E_TYPE_004", p.line, p.col, format!("{name} expects a ReflectValue (from reflect(x)), found {t}")));
         }
         Ok(())
     }
@@ -3248,14 +3261,14 @@ impl<'a> Tc<'a> {
         let t = self.check_expr(&args[i].value, scopes)?;
         match &t {
             Type::Struct(s) if !self.enums.contains_key(s) => Ok(()),
-            Type::Struct(s) => Err(self.err(
+            Type::Struct(s) => Err(self.err("E_TYPE_002", 
                 p.line,
                 p.col,
                 format!(
                     "{name} requires a struct value, found enum {s} (an enum is a handle: read its variant metadata from type_of(v) — variant_count / variant_name / variant_field_* — or box the value with reflect(v))"
                 ),
             )),
-            other => Err(self.err(p.line, p.col, format!("{name} requires a struct value, found {other}"))),
+            other => Err(self.err("E_TYPE_002", p.line, p.col, format!("{name} requires a struct value, found {other}"))),
         }
     }
 
@@ -3268,7 +3281,7 @@ impl<'a> Tc<'a> {
         let target = &args[i].value;
         let p = target.pos();
         if !target.is_lvalue() {
-            return Err(self.err(
+            return Err(self.err("E_TYPE_004", 
                 p.line,
                 p.col,
                 format!("{name} first argument must be an lvalue (a variable, a struct field or an array element) so the write reaches the caller's value; a temporary has no address"),
@@ -3287,7 +3300,7 @@ impl<'a> Tc<'a> {
             let declared_opt = matches!(self.narrowed.get(vname), Some(Type::Opt(_)));
             let shown = scopes.get(vname).cloned();
             if declared_opt && !matches!(shown, Some(Type::Opt(_))) {
-                return Err(self.err(
+                return Err(self.err("E_TYPE_008", 
                     p.line,
                     p.col,
                     format!(
@@ -3314,7 +3327,7 @@ impl<'a> Tc<'a> {
             (Type::Ref(_), Expr::RefOf { .. }) => {
                 let rt = self.check_ref_of(value, scopes)?;
                 if *want != rt {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_004", 
                         value.pos().line,
                         value.pos().col,
                         format!("argument {} of '{}' must be {want}, found {rt}", i + 1, callee),
@@ -3323,14 +3336,14 @@ impl<'a> Tc<'a> {
             }
             (Type::Ref(inner), _) => {
                 let t = self.check_expr(value, scopes)?;
-                return Err(self.err(value.pos().line, value.pos().col, format!(
+                return Err(self.err("E_TYPE_006", value.pos().line, value.pos().col, format!(
                     "argument {} of '{}' is a reference parameter (`ref {inner}`): pass `ref <variable>` so the call shows that the argument may be modified (found a value of type {t})",
                     i + 1,
                     callee
                 )));
             }
             (_, Expr::RefOf { pos, .. }) => {
-                return Err(self.err(
+                return Err(self.err("E_TYPE_006", 
                     pos.line,
                     pos.col,
                     format!("argument {} of '{}' takes a value, not a reference: remove the `ref`", i + 1, callee),
@@ -3340,7 +3353,7 @@ impl<'a> Tc<'a> {
                 let t = self.check_expr_expected(value, scopes, Some(want))?;
                 if !self.assignable(want, &t) {
                     let note = self.trait_mismatch_note(want, &t).unwrap_or_default();
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_004", 
                         value.pos().line,
                         value.pos().col,
                         format!("argument {} of '{}' must be {want}, found {t}{note}", i + 1, callee),
@@ -3355,7 +3368,7 @@ impl<'a> Tc<'a> {
     /// `ref T` where `T` is the type of the object `e` names
     fn check_ref_of(&mut self, expr: &Expr, scopes: &mut Scopes) -> Result<Type, Diag> {
         let Expr::RefOf { expr: target, pos } = expr else {
-            return Err(self.err(expr.pos().line, expr.pos().col, "internal: check_ref_of on a non-ref expression"));
+            return Err(Diag::internal_at(expr.pos().file, expr.pos().line, expr.pos().col, "internal: check_ref_of on a non-ref expression"));
         };
         self.ref_target_type(target, *pos, scopes)
     }
@@ -3377,7 +3390,7 @@ impl<'a> Tc<'a> {
         // private copy. Taking a reference there would silently write to a
         // copy that disappears when the call returns.
         if self.lambda_depth > 0 {
-            return Err(self.err(
+            return Err(self.err("E_TYPE_006", 
                 pos.line,
                 pos.col,
                 "`ref` cannot be used inside a lambda: a lambda captures its free variables by value, so a reference there would name the thunk's private copy, not the caller's object (take the reference outside the lambda, or pass a heap handle)",
@@ -3397,13 +3410,13 @@ impl<'a> Tc<'a> {
             let t = match declared {
                 Some(t) => t,
                 None => {
-                    return Err(self.err(pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                         "'{name}' is not a variable: a reference names a variable, a struct field or an array element"
                     )));
                 }
             };
             if !is_refable(&t) {
-                return Err(self.err(pos.line, pos.col, format!("cannot take a reference to '{name}': it is {t} and {}", unrefable_why(&t))));
+                return Err(self.err("E_TYPE_006", pos.line, pos.col, format!("cannot take a reference to '{name}': it is {t} and {}", unrefable_why(&t))));
             }
             // naming the object is using it (W001): a call that writes
             // through the reference is the read the binding was for
@@ -3411,7 +3424,7 @@ impl<'a> Tc<'a> {
             return Ok(Type::Ref(Box::new(t)));
         }
         if !target.is_lvalue() {
-            return Err(self.err(
+            return Err(self.err("E_TYPE_006", 
                 pos.line,
                 pos.col,
                 "a `ref` needs a variable, a struct field or an array element to name: a temporary value has no address",
@@ -3430,7 +3443,7 @@ impl<'a> Tc<'a> {
         if let Expr::Var { name, .. } = root {
             let declared = self.narrowed.get(name).cloned().or_else(|| scopes.get(name).cloned());
             if matches!(declared, Some(Type::Opt(_))) {
-                return Err(self.err(pos.line, pos.col, format!(
+                return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                     "cannot take a reference into '{name}': it is {} and a nullable slot is a tagged carrier, not the value",
                     declared.unwrap_or(Type::Void)
                 )));
@@ -3438,7 +3451,7 @@ impl<'a> Tc<'a> {
         }
         let t = self.check_expr(target, scopes)?;
         if !is_refable(&t) {
-            return Err(self.err(pos.line, pos.col, format!("cannot take a reference to a value of type {t}: {}", unrefable_why(&t))));
+            return Err(self.err("E_TYPE_006", pos.line, pos.col, format!("cannot take a reference to a value of type {t}: {}", unrefable_why(&t))));
         }
         Ok(Type::Ref(Box::new(t)))
     }
@@ -3459,12 +3472,12 @@ impl<'a> Tc<'a> {
     ) -> Result<Type, Diag> {
         let ct = self.check_expr(cond, scopes)?;
         if ct != Type::Bool {
-            return Err(self.err(pos.line, pos.col, format!("the condition of a conditional expression must be bool, found {ct}")));
+            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!("the condition of a conditional expression must be bool, found {ct}")));
         }
         let tt = self.check_expr_expected(then_expr, scopes, expected)?;
         let et = self.check_expr_expected(else_expr, scopes, expected)?;
         if tt != et {
-            return Err(self.err(pos.line, pos.col, format!(
+            return Err(self.err("E_TYPE_002", pos.line, pos.col, format!(
                     "both branches of a conditional expression must have the same type, found {tt} and {et}"
                 )));
         }
@@ -3483,13 +3496,13 @@ impl<'a> Tc<'a> {
     /// TVec) still shares its storage, as everywhere else.
     fn check_lambda(&mut self, expr: &Expr, scopes: &mut Scopes, expected: Option<&Type>) -> Result<Type, Diag> {
         let Expr::Lambda { params, ret, body, pos } = expr else {
-            return Err(self.err(expr.pos().line, expr.pos().col, "internal: check_lambda on a non-lambda expression"));
+            return Err(Diag::internal_at(expr.pos().file, expr.pos().line, expr.pos().col, "internal: check_lambda on a non-lambda expression"));
         };
         let expected_sig: Option<(Vec<Type>, Type, bool)> = match expected {
             Some(Type::Closure { ret, params }) => Some((params.clone(), (**ret).clone(), false)),
             Some(Type::FnPtr { ret, params }) => Some((params.clone(), (**ret).clone(), true)),
             Some(other) => {
-                return Err(self.err(
+                return Err(self.err("E_TYPE_002", 
                     pos.line,
                     pos.col,
                     format!("a lambda has a callable type (`closure(...) -> ...` or `fn(...) -> ...`), so it cannot be used where {other} is expected"),
@@ -3499,7 +3512,7 @@ impl<'a> Tc<'a> {
         };
         if let Some((ep, _, _)) = &expected_sig {
             if ep.len() != params.len() {
-                return Err(self.err(
+                return Err(self.err("E_TYPE_004", 
                     pos.line,
                     pos.col,
                     format!("lambda has {} parameter(s), but the expected callable takes {}", params.len(), ep.len()),
@@ -3508,7 +3521,7 @@ impl<'a> Tc<'a> {
         }
         for (i, p) in params.iter().enumerate() {
             if params[..i].iter().any(|q| q.name == p.name) {
-                return Err(self.err(p.pos.line, p.pos.col, format!("duplicate lambda parameter '{}'", p.name)));
+                return Err(self.err("E_TYPE_001", p.pos.line, p.pos.col, format!("duplicate lambda parameter '{}'", p.name)));
             }
         }
         let mut param_tys: Vec<Type> = Vec::with_capacity(params.len());
@@ -3516,16 +3529,16 @@ impl<'a> Tc<'a> {
             let annotated = match &p.ty {
                 Some(t) => {
                     if *t == Type::Void {
-                        return Err(self.err(p.pos.line, p.pos.col, format!("lambda parameter '{}' cannot have type void", p.name)));
+                        return Err(self.err("E_TYPE_002", p.pos.line, p.pos.col, format!("lambda parameter '{}' cannot have type void", p.name)));
                     }
                     if contains_ref(t) {
-                        return Err(self.err(
+                        return Err(self.err("E_TYPE_006", 
                             p.pos.line,
                             p.pos.col,
                             format!("lambda parameter '{}' cannot be a reference: {REF_NOT_STORED}", p.name),
                         ));
                     }
-                    resolve_ty(t, self.structs).map_err(|m| self.err(p.pos.line, p.pos.col, format!("lambda parameter '{}': {m}", p.name)))?;
+                    resolve_ty(t, self.structs).map_err(|m| self.err("E_TYPE_003", p.pos.line, p.pos.col, format!("lambda parameter '{}': {m}", p.name)))?;
                     Some(t.clone())
                 }
                 None => None,
@@ -3533,7 +3546,7 @@ impl<'a> Tc<'a> {
             let ty = match (annotated, expected_sig.as_ref()) {
                 (Some(t), Some((ep, _, _))) => {
                     if t != ep[i] {
-                        return Err(self.err(
+                        return Err(self.err("E_TYPE_004", 
                             p.pos.line,
                             p.pos.col,
                             format!("lambda parameter '{}' is {t}, but the expected callable says {}", p.name, ep[i]),
@@ -3544,7 +3557,7 @@ impl<'a> Tc<'a> {
                 (Some(t), None) => t,
                 (None, Some((ep, _, _))) => ep[i].clone(),
                 (None, None) => {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_008", 
                         p.pos.line,
                         p.pos.col,
                         format!(
@@ -3559,9 +3572,9 @@ impl<'a> Tc<'a> {
         let ann_ret: Option<Type> = match ret {
             Some(t) => {
                 if contains_ref(t) {
-                    return Err(self.err(body.pos().line, body.pos().col, format!("lambda return type cannot be a reference: {REF_NOT_STORED}")));
+                    return Err(self.err("E_TYPE_006", body.pos().line, body.pos().col, format!("lambda return type cannot be a reference: {REF_NOT_STORED}")));
                 }
-                resolve_ty(t, self.structs).map_err(|m| self.err(pos.line, pos.col, format!("lambda return type: {m}")))?;
+                resolve_ty(t, self.structs).map_err(|m| self.err("E_TYPE_003", pos.line, pos.col, format!("lambda return type: {m}")))?;
                 Some(t.clone())
             }
             None => None,
@@ -3609,7 +3622,7 @@ impl<'a> Tc<'a> {
             (Some((ep, er, raw)), ann) => {
                 if let Some(a) = ann {
                     if !assignable(&er, &a) {
-                        return Err(self.err(
+                        return Err(self.err("E_TYPE_002", 
                             body.pos().line,
                             body.pos().col,
                             format!("lambda returns {a}, but the expected callable returns {er}"),
@@ -3617,7 +3630,7 @@ impl<'a> Tc<'a> {
                     }
                 }
                 if !assignable(&er, &body_ty) {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_002", 
                         body.pos().line,
                         body.pos().col,
                         format!("lambda body has type {body_ty}, but the expected return type is {er}"),
@@ -3626,7 +3639,7 @@ impl<'a> Tc<'a> {
                 let ty = if raw {
                     if !captures.is_empty() {
                         let names: Vec<&str> = captures.iter().map(|(n, _)| n.as_str()).collect();
-                        return Err(self.err(
+                        return Err(self.err("E_TYPE_008", 
                             pos.line,
                             pos.col,
                             format!(
@@ -3643,7 +3656,7 @@ impl<'a> Tc<'a> {
             }
             (None, Some(a)) => {
                 if !assignable(&a, &body_ty) {
-                    return Err(self.err(
+                    return Err(self.err("E_TYPE_002", 
                         body.pos().line,
                         body.pos().col,
                         format!("lambda body has type {body_ty}, but its return annotation is {a}"),
@@ -3686,27 +3699,27 @@ impl<'a> Tc<'a> {
         scopes: &mut Scopes,
     ) -> Result<Type, Diag> {
         if self.generics.contains_key(mname) {
-            return Err(self.err(pos.line, pos.col, format!(
+            return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                 "generic method '{mname}' is not supported: declare a free generic function and call it as a function"
             )));
         }
         let sig = match self.sigs.get(mname).cloned() {
             Some(s) => s,
             None => {
-                return Err(self.err(pos.line, pos.col, format!(
+                return Err(self.err("E_TYPE_003", pos.line, pos.col, format!(
                     "type {rt} has no method '{name}' (declare it as `def {rt}.{name}(self: {rt}, ...)`)"
                 )))
             }
         };
         if let Some(Type::Ref(inner)) = sig.params.first() {
-            return Err(self.err(pos.line, pos.col, format!(
+            return Err(self.err("E_TYPE_006", pos.line, pos.col, format!(
                 "method '{name}' of {rt} takes its receiver by reference (`self: ref {inner}`): a `ref` call must spell `ref` at the call site, and `p.{name}()` does not — declare `def {rt}.{name}(self: {rt})` or call the function by name"
             )));
         }
         // the receiver is argument 0, the explicit args are 1..
         let total = 1 + args.len();
         if total < sig.required || total > sig.params.len() {
-            return Err(self.err(pos.line, pos.col, format!(
+            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                 "method '{name}' of {rt} expects {} argument(s), found {}",
                 if sig.required == sig.params.len() {
                     format!("{}", sig.params.len().saturating_sub(1))
@@ -3717,7 +3730,7 @@ impl<'a> Tc<'a> {
             )));
         }
         if args.iter().any(|a| a.name.is_some()) {
-            return Err(self.err(pos.line, pos.col, format!("method '{name}' takes positional arguments only")));
+            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("method '{name}' takes positional arguments only")));
         }
         self.check_arg_against(recv, &sig.params[0].clone(), 0, mname, scopes)?;
         for (i, a) in args.iter().enumerate() {
@@ -3742,7 +3755,7 @@ impl<'a> Tc<'a> {
         // `ref x` handed to a VALUE parameter (unreleased, A1): the word
         // is the mismatch, so say that rather than "must be T"
         if matches!(at, Type::Ref(_)) && !matches!(g.params[i].ty, Type::Ref(_)) {
-            return Err(self.err(value.pos().line, value.pos().col, format!(
+            return Err(self.err("E_TYPE_006", value.pos().line, value.pos().col, format!(
                 "argument {} of '{}' takes a value, not a reference: remove the `ref`",
                 i + 1,
                 name
@@ -3752,14 +3765,14 @@ impl<'a> Tc<'a> {
             // the one mismatch worth naming: a value handed to a `ref`
             // parameter is missing the word, not the type
             if matches!(g.params[i].ty, Type::Ref(_)) && !matches!(at, Type::Ref(_)) {
-                return Err(self.err(value.pos().line, value.pos().col, format!(
+                return Err(self.err("E_TYPE_006", value.pos().line, value.pos().col, format!(
                     "argument {} of '{}' is a reference parameter (`{}`): pass `ref <variable>` so the call shows that the argument may be modified (found a value of type {at})",
                     i + 1,
                     name,
                     g.params[i].ty
                 )));
             }
-            return Err(self.err(value.pos().line, value.pos().col, format!(
+            return Err(self.err("E_TYPE_004", value.pos().line, value.pos().col, format!(
                 "argument {} of '{}' must be {}, found {}",
                 i + 1,
                 name,
@@ -3781,12 +3794,12 @@ impl<'a> Tc<'a> {
         scopes: &mut Scopes,
     ) -> Result<Type, Diag> {
         if args.iter().any(|a| a.name.is_some()) {
-            return Err(self.err(pos.line, pos.col, format!("function '{name}' takes positional arguments only")));
+            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!("function '{name}' takes positional arguments only")));
         }
         // arity check from a borrow — the signature pieces are only cloned
         // when a new instance actually needs to be created
         if args.len() != self.generics[name].params.len() {
-            return Err(self.err(pos.line, pos.col, format!(
+            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                     "function '{name}' expects {} argument(s), found {}",
                     self.generics[name].params.len(),
                     args.len()
@@ -3828,7 +3841,7 @@ impl<'a> Tc<'a> {
             self.unify_call_arg(name, i, &a.value, &t, &mut subst_t, &mut len_subst)?;
             arg_types[i] = Some(t);
         }
-        let ret = subst_type(&self.generics[name].ret, &subst_t, &len_subst).map_err(|m| self.err(pos.line, pos.col, m))?;
+        let ret = subst_type(&self.generics[name].ret, &subst_t, &len_subst).map_err(|m| self.err("E_TYPE_007", pos.line, pos.col, m))?;
         let key = mangle(name, &self.generics[name].type_params, &subst_t, &len_subst, &self.generics[name].len_params);
         self.call_map.insert(call_expr as *const Expr as usize, key.clone());
         if !self.done.contains(&key) {
@@ -3846,7 +3859,7 @@ impl<'a> Tc<'a> {
                         check_constraint(actual, cap, &self.sigs, self.structs)
                     };
                     checked.map_err(|m| {
-                        self.err(pos.line, pos.col, format!("constraint `{tp}: {cap}` of '{name}' is not satisfied by {actual}: {m}"))
+                        self.err("E_TYPE_007", pos.line, pos.col, format!("constraint `{tp}: {cap}` of '{name}' is not satisfied by {actual}: {m}"))
                     })?;
                 }
             }
@@ -3856,17 +3869,17 @@ impl<'a> Tc<'a> {
             inst.type_params = Vec::new();
             inst.constraints = Vec::new();
             for p in &mut inst.params {
-                p.ty = subst_type(&p.ty, &subst_t, &len_subst).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
+                p.ty = subst_type(&p.ty, &subst_t, &len_subst).map_err(|m| Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_007",  m))?;
                 // `ref T` is legal as a declaration; the instantiated type
                 // still has to be one a reference can name (`ref int | None`,
                 // `ref dict[int]` and `ref fn(..)` are not)
                 if matches!(p.ty, Type::Ref(_)) {
-                    resolve_ty(&p.ty, self.structs).map_err(|m| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, m))?;
+                    resolve_ty(&p.ty, self.structs).map_err(|m| Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_003",  m))?;
                 }
             }
             inst.ret = ret.clone();
             let lps = self.generics[name].len_params.clone();
-            subst_block_types(&mut inst.body, &subst_t, &len_subst, &lps).map_err(|m| self.err(pos.line, pos.col, m))?;
+            subst_block_types(&mut inst.body, &subst_t, &len_subst, &lps).map_err(|m| self.err("E_TYPE_007", pos.line, pos.col, m))?;
             // checked in pass 4 as the same object codegen will emit
             self.queue.push_back(inst);
         }
@@ -3886,25 +3899,25 @@ impl<'a> Tc<'a> {
         // resolves as a type); it is not constructible — a trait value comes
         // from a concrete struct widened into it (unreleased, C4 residual)
         if self.traits.contains_key(name) {
-            return Err(self.err(pos.line, pos.col, format!(
+            return Err(self.err("E_TYPE_007", pos.line, pos.col, format!(
                 "cannot construct trait '{name}': a trait value comes from a concrete struct that implements it (`impl {name} for SomeStruct:`), e.g. `s: {name} = SomeStruct(...)`"
             )));
         }
         // all arguments must be named
         for a in args {
             if a.name.is_none() {
-                return Err(self.err(a.value.pos().line, a.value.pos().col, format!("struct '{name}' must be constructed with named fields: {name}(field=value, ...)")));
+                return Err(self.err("E_TYPE_004", a.value.pos().line, a.value.pos().col, format!("struct '{name}' must be constructed with named fields: {name}(field=value, ...)")));
             }
         }
         for a in args {
             let fname = a.name.as_ref().unwrap();
             let fty = layout
                 .field_type(fname)
-                .ok_or_else(|| self.err(a.value.pos().line, a.value.pos().col, format!("struct '{name}' has no field '{fname}'")))?;
+                .ok_or_else(|| self.err("E_TYPE_003", a.value.pos().line, a.value.pos().col, format!("struct '{name}' has no field '{fname}'")))?;
             let t = self.check_expr_expected(&a.value, scopes, Some(fty))?;
             if !self.assignable(fty, &t) {
                 let note = self.trait_mismatch_note(fty, &t).unwrap_or_default();
-                return Err(self.err(a.value.pos().line, a.value.pos().col, format!("field '{fname}' of '{name}' must be {fty}, found {t}{note}")));
+                return Err(self.err("E_TYPE_002", a.value.pos().line, a.value.pos().col, format!("field '{fname}' of '{name}' must be {fty}, found {t}{note}")));
             }
         }
         // duplicates (error points at the duplicate argument itself)
@@ -3912,7 +3925,7 @@ impl<'a> Tc<'a> {
         for a in args.iter() {
             let an = a.name.as_ref().unwrap();
             if seen.insert(an.as_str(), ()).is_some() {
-                return Err(self.err(a.value.pos().line, a.value.pos().col, format!("field '{an}' given more than once in '{name}'")));
+                return Err(self.err("E_TYPE_001", a.value.pos().line, a.value.pos().col, format!("field '{an}' given more than once in '{name}'")));
             }
         }
         // completeness
@@ -3927,7 +3940,7 @@ impl<'a> Tc<'a> {
                 .filter(|(n, _)| !provided.contains(n.as_str()))
                 .map(|(n, _)| n.clone())
                 .collect();
-            return Err(self.err(pos.line, pos.col, format!(
+            return Err(self.err("E_TYPE_004", pos.line, pos.col, format!(
                     "struct literal '{name}' is missing field(s): {}",
                     missing.join(", ")
                 )));
@@ -4727,7 +4740,7 @@ fn check_trait_names(decls: &[TraitDecl]) -> Result<(), Diag> {
     let mut seen: Vec<&str> = Vec::new();
     for t in decls {
         if seen.contains(&t.name.as_str()) {
-            return Err(Diag::at("type", t.pos.file, t.pos.line, t.pos.col, format!("trait '{}' is defined more than once", t.name)));
+            return Err(Diag::at("type", t.pos.file,  t.pos.line,  t.pos.col, "E_TYPE_001",  format!("trait '{}' is defined more than once", t.name)));
         }
         if is_capability(&t.name) {
             return Err(Diag::at(
@@ -4735,6 +4748,7 @@ fn check_trait_names(decls: &[TraitDecl]) -> Result<(), Diag> {
                 t.pos.file,
                 t.pos.line,
                 t.pos.col,
+                "E_TYPE_008",
                 format!("trait name '{}' is reserved for a builtin `where` capability; choose another name", t.name),
             ));
         }
@@ -4768,7 +4782,7 @@ fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTab
         let mut methods: Vec<TraitMethod> = Vec::new();
         for m in &t.methods {
             if methods.iter().any(|x| x.name == m.name) {
-                return Err(Diag::at("type", m.pos.file, m.pos.line, m.pos.col, format!("trait '{}' declares method '{}' more than once", t.name, m.name)));
+                return Err(Diag::at("type", m.pos.file,  m.pos.line,  m.pos.col, "E_TYPE_001",  format!("trait '{}' declares method '{}' more than once", t.name, m.name)));
             }
             let Some(first) = m.params.first() else {
                 return Err(Diag::at(
@@ -4776,6 +4790,7 @@ fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTab
                     m.pos.file,
                     m.pos.line,
                     m.pos.col,
+                    "E_TYPE_007",
                     format!("trait method '{}.{}' needs a receiver parameter: write `def {}(self: {}, ...) -> ...`", t.name, m.name, m.name, t.name),
                 ));
             };
@@ -4785,6 +4800,7 @@ fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTab
                     first.pos.file,
                     first.pos.line,
                     first.pos.col,
+                    "E_TYPE_007",
                     format!(
                         "trait method '{}.{}' must take the trait itself as its receiver (`self: {}`), found `{}: {}`",
                         t.name, m.name, t.name, first.name, first.ty
@@ -4793,7 +4809,7 @@ fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTab
             }
             for (i, p) in m.params.iter().enumerate() {
                 if m.params[..i].iter().any(|q| q.name == p.name) {
-                    return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("duplicate parameter '{}' in trait method '{}.{}'", p.name, t.name, m.name)));
+                    return Err(Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_001",  format!("duplicate parameter '{}' in trait method '{}.{}'", p.name, t.name, m.name)));
                 }
                 if p.default.is_some() {
                     return Err(Diag::at(
@@ -4801,6 +4817,7 @@ fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTab
                         p.pos.file,
                         p.pos.line,
                         p.pos.col,
+                        "E_TYPE_007",
                         format!(
                             "a trait method cannot have a default parameter value (found '{}' in '{}.{}'): every impl must match the declared arity",
                             p.name, t.name, m.name
@@ -4808,7 +4825,7 @@ fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTab
                     ));
                 }
                 if p.ty == Type::Void {
-                    return Err(Diag::at("type", p.pos.file, p.pos.line, p.pos.col, format!("parameter '{}' of trait method '{}.{}' cannot have type void", p.name, t.name, m.name)));
+                    return Err(Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_002",  format!("parameter '{}' of trait method '{}.{}' cannot have type void", p.name, t.name, m.name)));
                 }
                 if contains_ref(&p.ty) {
                     return Err(Diag::at(
@@ -4816,15 +4833,16 @@ fn collect_traits(decls: &[TraitDecl], structs: &StructTable) -> Result<TraitTab
                         p.pos.file,
                         p.pos.line,
                         p.pos.col,
+                        "E_TYPE_007",
                         format!("a trait method cannot take a reference parameter ('{}'): a reference is non-escaping and cannot cross a dynamic dispatch call", p.name),
                     ));
                 }
-                resolve_ty(&p.ty, structs).map_err(|msg| Diag::at("type", p.pos.file, p.pos.line, p.pos.col, msg))?;
+                resolve_ty(&p.ty, structs).map_err(|msg| Diag::at("type", p.pos.file,  p.pos.line,  p.pos.col, "E_TYPE_003",  msg))?;
             }
             if contains_ref(&m.ret) {
-                return Err(Diag::at("type", m.pos.file, m.pos.line, m.pos.col, format!("trait method '{}.{}' cannot return a reference", t.name, m.name)));
+                return Err(Diag::at("type", m.pos.file,  m.pos.line,  m.pos.col, "E_TYPE_006",  format!("trait method '{}.{}' cannot return a reference", t.name, m.name)));
             }
-            resolve_ty(&m.ret, structs).map_err(|msg| Diag::at("type", m.pos.file, m.pos.line, m.pos.col, msg))?;
+            resolve_ty(&m.ret, structs).map_err(|msg| Diag::at("type", m.pos.file,  m.pos.line,  m.pos.col, "E_TYPE_003",  msg))?;
             methods.push(TraitMethod {
                 name: m.name.clone(),
                 params: m.params[1..].iter().map(|p| (p.name.clone(), p.ty.clone())).collect(),
@@ -4852,12 +4870,13 @@ fn check_impl_targets(
     let mut seen: ImplSet = HashSet::default();
     for imp in decls {
         let (tr, ty) = (&imp.trait_name, &imp.type_name);
-        let diag = |file: u32, line: usize, col: usize, msg: String| Diag::at("type", file, line, col, msg);
+        let diag = |file: u32, line: usize, col: usize, code: &'static str, msg: String| Diag::at("type", file, line, col, code, msg);
         if !traits.contains_key(tr) {
             return Err(diag(
                 imp.pos.file,
                 imp.pos.line,
                 imp.pos.col,
+                "E_TYPE_007",
                 format!("impl of unknown trait '{tr}' for '{ty}': declare `trait {tr}:` (or import it) before implementing it"),
             ));
         }
@@ -4866,6 +4885,7 @@ fn check_impl_targets(
                 imp.pos.file,
                 imp.pos.line,
                 imp.pos.col,
+                "E_TYPE_007",
                 format!("a trait cannot implement another trait (`impl {tr} for {ty}`): implement {tr} for a struct instead"),
             ));
         }
@@ -4874,6 +4894,7 @@ fn check_impl_targets(
                 imp.pos.file,
                 imp.pos.line,
                 imp.pos.col,
+                "E_TYPE_007",
                 format!("only a struct can implement a trait: '{ty}' is an enum (an enum value is already a heap handle — `match` on it instead)"),
             ));
         }
@@ -4882,6 +4903,7 @@ fn check_impl_targets(
                 imp.pos.file,
                 imp.pos.line,
                 imp.pos.col,
+                "E_TYPE_007",
                 format!("impl target '{ty}' is not a known struct type: `impl {tr} for {ty}:` needs a struct declared in this program or imported"),
             ));
         }
@@ -4890,6 +4912,7 @@ fn check_impl_targets(
                 imp.pos.file,
                 imp.pos.line,
                 imp.pos.col,
+                "E_TYPE_001",
                 format!("duplicate impl of trait '{tr}' for type '{ty}': a trait is implemented at most once per struct"),
             ));
         }
@@ -4921,7 +4944,7 @@ fn collect_impls(
     let mut set: ImplSet = HashSet::default();
     for imp in decls {
         let (tr, ty) = (&imp.trait_name, &imp.type_name);
-        let diag = |file: u32, line: usize, col: usize, msg: String| Diag::at("type", file, line, col, msg);
+        let diag = |file: u32, line: usize, col: usize, code: &'static str, msg: String| Diag::at("type", file, line, col, code, msg);
         let tinfo = traits.get(tr).expect("validated by check_impl_targets");
         set.insert((tr.clone(), ty.clone()));
         // a method the trait does not declare is not part of the contract
@@ -4932,6 +4955,7 @@ fn collect_impls(
                     mpos.file,
                     mpos.line,
                     mpos.col,
+                    "E_TYPE_007",
                     format!(
                         "method '{mname}' in `impl {tr} for {ty}` is not declared by trait '{tr}' (trait methods: {}); put extra behavior in an ordinary `def {ty}.{mname}(...)` outside the impl block",
                         declared.join(", ")
@@ -4946,6 +4970,7 @@ fn collect_impls(
                     imp.pos.file,
                     imp.pos.line,
                     imp.pos.col,
+                    "E_TYPE_007",
                     format!(
                         "impl of trait '{tr}' for '{ty}' is missing method '{}': add `def {}(self: {ty}, ...) -> ...` to the impl block",
                         tm.name, tm.name
@@ -4954,12 +4979,8 @@ fn collect_impls(
             };
             let fname = format!("{ty}.{}", tm.name);
             let Some(sig) = sigs.get(&fname) else {
-                return Err(diag(
-                    mpos.file,
-                    mpos.line,
-                    mpos.col,
-                    format!("internal error: impl method '{fname}' was not registered as a function signature"),
-                ));
+                return Err(Diag::internal_at(mpos.file, mpos.line, mpos.col,
+                    format!("internal error: impl method '{fname}' was not registered as a function signature")));
             };
             // the expected and actual signatures, spelled the way the source does
             let mut exp_parts: Vec<String> = vec![format!("self: {ty}")];
@@ -4987,6 +5008,7 @@ fn collect_impls(
                     mpos.file,
                     mpos.line,
                     mpos.col,
+                    "E_TYPE_007",
                     format!(
                         "method '{}' of `impl {tr} for {ty}` must take `self: {ty}` as its first parameter, found {got}",
                         tm.name
@@ -4998,6 +5020,7 @@ fn collect_impls(
                     mpos.file,
                     mpos.line,
                     mpos.col,
+                    "E_TYPE_007",
                     format!(
                         "method '{}' of `impl {tr} for {ty}` cannot have default parameter values: trait '{tr}' fixes the signature `{expected}`",
                         tm.name
@@ -5012,6 +5035,7 @@ fn collect_impls(
                     mpos.file,
                     mpos.line,
                     mpos.col,
+                    "E_TYPE_007",
                     format!("method '{}' of `impl {tr} for {ty}` does not match trait '{tr}': expected `{expected}`, found `{found}`", tm.name),
                 ));
             }
@@ -5029,25 +5053,26 @@ fn collect_enums(decls: &[EnumDecl], structs: &StructTable) -> Result<EnumTable,
     let mut table: EnumTable = HashMap::default();
     for e in decls {
         if table.contains_key(&e.name) {
-            return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("enum '{}' is defined more than once", e.name)));
+            return Err(Diag::at("type", e.pos.file,  e.pos.line,  e.pos.col, "E_TYPE_001",  format!("enum '{}' is defined more than once", e.name)));
         }
         let mut variants: Vec<(String, Vec<(String, Type)>)> = Vec::new();
         for v in &e.variants {
             if variants.iter().any(|(n, _)| n == &v.name) {
-                return Err(Diag::at("type", v.pos.file, v.pos.line, v.pos.col, format!("duplicate variant '{}' in enum '{}'", v.name, e.name)));
+                return Err(Diag::at("type", v.pos.file,  v.pos.line,  v.pos.col, "E_TYPE_001",  format!("duplicate variant '{}' in enum '{}'", v.name, e.name)));
             }
             let mut fields: Vec<(String, Type)> = Vec::new();
             for (i, f) in v.fields.iter().enumerate() {
                 if v.fields[..i].iter().any(|q| q.name == f.name) {
-                    return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("duplicate field '{}' in variant '{}'", f.name, v.name)));
+                    return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_001",  format!("duplicate field '{}' in variant '{}'", f.name, v.name)));
                 }
-                resolve_ty(&f.ty, structs).map_err(|m| Diag::at("type", f.pos.file, f.pos.line, f.pos.col, m))?;
+                resolve_ty(&f.ty, structs).map_err(|m| Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_003",  m))?;
                 if contains_ref(&f.ty) {
                     return Err(Diag::at(
                         "type",
                         f.pos.file,
                         f.pos.line,
                         f.pos.col,
+                        "E_TYPE_006",
                         format!("variant field '{}' cannot hold a reference: {REF_NOT_STORED}", f.name),
                     ));
                 }
@@ -5076,13 +5101,13 @@ fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl], tra
     // by-value struct field and the cycle pass leaves it alone).
     for s in decls {
         if table.contains_key(&s.name) {
-            return Err(Diag::at("type", s.pos.file, s.pos.line, s.pos.col, format!("struct '{}' is defined more than once", s.name)));
+            return Err(Diag::at("type", s.pos.file,  s.pos.line,  s.pos.col, "E_TYPE_001",  format!("struct '{}' is defined more than once", s.name)));
         }
         table.insert(s.name.clone(), StructInfo::new(Vec::new()));
     }
     for e in enum_decls {
         if table.contains_key(&e.name) {
-            return Err(Diag::at("type", e.pos.file, e.pos.line, e.pos.col, format!("'{}' is already defined as a struct or enum", e.name)));
+            return Err(Diag::at("type", e.pos.file,  e.pos.line,  e.pos.col, "E_TYPE_001",  format!("'{}' is already defined as a struct or enum", e.name)));
         }
         table.insert(e.name.clone(), StructInfo::new(Vec::new()));
     }
@@ -5092,7 +5117,7 @@ fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl], tra
     // a by-value field, and the cycle pass leaves it alone.
     for t in trait_decls {
         if table.contains_key(&t.name) {
-            return Err(Diag::at("type", t.pos.file, t.pos.line, t.pos.col, format!("'{}' is already defined as a struct or enum", t.name)));
+            return Err(Diag::at("type", t.pos.file,  t.pos.line,  t.pos.col, "E_TYPE_001",  format!("'{}' is already defined as a struct or enum", t.name)));
         }
         table.insert(t.name.clone(), StructInfo::new(Vec::new()));
     }
@@ -5102,11 +5127,11 @@ fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl], tra
         let mut fields: Vec<(String, Type)> = Vec::new();
         for (i, f) in s.fields.iter().enumerate() {
             if s.fields[..i].iter().any(|q| q.name == f.name) {
-                return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("duplicate field '{}' in struct '{}'", f.name, s.name)));
+                return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_001",  format!("duplicate field '{}' in struct '{}'", f.name, s.name)));
             }
-            resolve_ty(&f.ty, &table).map_err(|m| Diag::at("type", f.pos.file, f.pos.line, f.pos.col, m))?;
+            resolve_ty(&f.ty, &table).map_err(|m| Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_003",  m))?;
             if f.ty == Type::Void {
-                return Err(Diag::at("type", f.pos.file, f.pos.line, f.pos.col, format!("field '{}' cannot have type void", f.name)));
+                return Err(Diag::at("type", f.pos.file,  f.pos.line,  f.pos.col, "E_TYPE_002",  format!("field '{}' cannot have type void", f.name)));
             }
             // A field outlives the call that stored into it. A reference in a
             // field could therefore name a frame that has already gone (or a
@@ -5118,6 +5143,7 @@ fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl], tra
                     f.pos.file,
                     f.pos.line,
                     f.pos.col,
+                    "E_TYPE_006",
                     format!("field '{}' cannot hold a reference: {REF_NOT_STORED}", f.name),
                 ));
             }
@@ -5162,7 +5188,7 @@ fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl], tra
     let mut black: HashSet<String> = HashSet::new();
     for s in decls {
         if cycles(&s.name, &table, &mut gray, &mut black).is_some() {
-            return Err(Diag::at("type", s.pos.file, s.pos.line, s.pos.col, format!(
+            return Err(Diag::at("type", s.pos.file,  s.pos.line,  s.pos.col, "E_TYPE_008",  format!(
                     "recursive struct '{}' (a struct cannot contain itself, directly or indirectly)",
                     s.name
                 )));
