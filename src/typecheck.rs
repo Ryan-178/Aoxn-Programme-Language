@@ -2791,7 +2791,11 @@ impl<'a> Tc<'a> {
                 Ok(self.sigs[name].ret.clone())
             }
             Expr::Unary { op, expr: inner, pos } => {
-                let t = self.check_expr(inner, scopes)?;
+                let t = if matches!(op, UnOp::Not) && self.is_builtin_todo_call(inner, scopes) {
+                    self.check_expr_expected(inner, scopes, Some(&Type::Bool))?
+                } else {
+                    self.check_expr(inner, scopes)?
+                };
                 // `-p` / `~p` / `not p` on a struct (unreleased, language-gaps
                 // C5): an operator method `def Point.op_neg(self: Point) ->
                 // Point` makes the operator mean that function. With no
@@ -2827,8 +2831,30 @@ impl<'a> Tc<'a> {
                 }
             }
             Expr::Binary { op, lhs, rhs, pos } => {
-                let lt = self.check_expr(lhs, scopes)?;
-                let rt = self.check_expr(rhs, scopes)?;
+                // A bottom `todo(...)` operand takes its expected type from
+                // the operator: bool operands for `and`/`or`, otherwise the
+                // other operand's type. This keeps `true and todo("x")`,
+                // `todo("x") + 1.0` and `1.0 + todo("x")` type-clean while
+                // still recording the hole and warning with the adopted type.
+                let lhs_hole = self.is_builtin_todo_call(lhs, scopes);
+                let rhs_hole = self.is_builtin_todo_call(rhs, scopes);
+                let (lt, rt) = if matches!(op, BinOp::And | BinOp::Or) {
+                    let lt = self.check_expr_expected(lhs, scopes, Some(&Type::Bool))?;
+                    let rt = self.check_expr_expected(rhs, scopes, Some(&Type::Bool))?;
+                    (lt, rt)
+                } else if lhs_hole && !rhs_hole {
+                    let rt = self.check_expr(rhs, scopes)?;
+                    let lt = self.check_expr_expected(lhs, scopes, Some(&rt))?;
+                    (lt, rt)
+                } else if rhs_hole && !lhs_hole {
+                    let lt = self.check_expr(lhs, scopes)?;
+                    let rt = self.check_expr_expected(rhs, scopes, Some(&lt))?;
+                    (lt, rt)
+                } else {
+                    let lt = self.check_expr(lhs, scopes)?;
+                    let rt = self.check_expr(rhs, scopes)?;
+                    (lt, rt)
+                };
                 // a nullable value has no operators: point at the narrowing
                 // that unlocks it instead of "cannot compare X with Y"
                 if matches!(lt, Type::Opt(_)) || matches!(rt, Type::Opt(_)) {
@@ -5458,30 +5484,106 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
     }
 }
 
-/// A statement whose direct expression is a recorded built-in typed hole:
-/// an expression statement, or a `let`/assignment whose direct initializer is
-/// the hole. Evaluating it always traps, so no path continues past it.
-fn stmt_is_hole(stmt: &Stmt, holes: &HashMap<usize, Type>) -> bool {
-    let expr = match stmt {
-        Stmt::ExprStmt { expr } | Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => expr,
-        _ => return false,
-    };
-    matches!(expr, Expr::Call { .. }) && holes.contains_key(&(expr as *const Expr as usize))
+/// Constant boolean value of an expression, when it is syntactically known.
+/// Used only for `and`/`or` short-circuit divergence analysis.
+fn const_bool(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Bool(b, _) => Some(*b),
+        Expr::Unary { op: UnOp::Not, expr, .. } => const_bool(expr).map(|b| !b),
+        _ => None,
+    }
 }
 
-/// True if control flow cannot continue past this statement.
+/// True when evaluating this expression NECESSARILY reaches a recorded typed
+/// hole (bottom), and therefore diverges (traps) before producing a value.
+///
+/// Bottom propagates through every strict subexpression: operands, arguments,
+/// receivers, indices, fields, slices, casts, container literals and
+/// comprehensions' source. It does NOT propagate into lambda bodies (not
+/// evaluated at creation), through short-circuited `and`/`or` operands unless
+/// the left side is statically known to evaluate the right, or out of a single
+/// arm of a conditional expression (both arms must diverge, for an `if`
+/// expression, the condition diverging alone is enough).
+fn expr_diverges(expr: &Expr, holes: &HashMap<usize, Type>) -> bool {
+    if holes.contains_key(&(expr as *const Expr as usize)) {
+        return true;
+    }
+    match expr {
+        Expr::Int(..) | Expr::Float(..) | Expr::Str(..) | Expr::Bool(..)
+        | Expr::NoneLit(..) | Expr::Var { .. } | Expr::SizeOf { .. } | Expr::Lambda { .. } => false,
+        Expr::IfExp { then_expr, cond, else_expr, .. } => {
+            expr_diverges(cond, holes)
+                || (expr_diverges(then_expr, holes) && expr_diverges(else_expr, holes))
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            if expr_diverges(lhs, holes) {
+                return true;
+            }
+            match op {
+                BinOp::And => const_bool(lhs) == Some(true) && expr_diverges(rhs, holes),
+                BinOp::Or => const_bool(lhs) == Some(false) && expr_diverges(rhs, holes),
+                _ => expr_diverges(rhs, holes),
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::RefOf { expr, .. } => {
+            expr_diverges(expr, holes)
+        }
+        Expr::Call { args, .. } => args.iter().any(|a| expr_diverges(&a.value, holes)),
+        Expr::MethodCall { recv, args, .. } => {
+            expr_diverges(recv, holes) || args.iter().any(|a| expr_diverges(&a.value, holes))
+        }
+        Expr::Index { arr, idx, .. } => expr_diverges(arr, holes) || expr_diverges(idx, holes),
+        Expr::Slice { base, from, to, .. } => {
+            expr_diverges(base, holes)
+                || from.as_ref().is_some_and(|e| expr_diverges(e, holes))
+                || to.as_ref().is_some_and(|e| expr_diverges(e, holes))
+        }
+        Expr::Field { obj, .. } => expr_diverges(obj, holes),
+        Expr::ArrayLit { elems, .. } | Expr::SetLit { elems, .. } | Expr::TupleLit { elems, .. } => {
+            elems.iter().any(|e| expr_diverges(e, holes))
+        }
+        Expr::ArrayRep { elem, .. } => expr_diverges(elem, holes),
+        Expr::DictLit { entries, .. } => entries
+            .iter()
+            .any(|(k, v)| expr_diverges(k, holes) || expr_diverges(v, holes)),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_diverges(v, holes)),
+        // A comprehension always evaluates its source, but its body/key/filter
+        // only run if the source has at least one element, so they are not
+        // necessarily evaluated.
+        Expr::Comp { iter, .. } => expr_diverges(iter, holes),
+    }
+}
+
+fn stmt_expr_diverges(stmt: &Stmt, holes: &HashMap<usize, Type>) -> bool {
+    match stmt {
+        Stmt::ExprStmt { expr } | Stmt::Let { expr, .. } => expr_diverges(expr, holes),
+        Stmt::Assign { target, expr, .. } => {
+            expr_diverges(target, holes) || expr_diverges(expr, holes)
+        }
+        Stmt::MultiLet { expr, .. } => expr_diverges(expr, holes),
+        Stmt::Raise { expr, .. } | Stmt::Yield { expr, .. } => expr_diverges(expr, holes),
+        Stmt::With { expr, .. } => expr_diverges(expr, holes),
+        _ => false,
+    }
+}
+
+/// True if control flow cannot continue past this statement. A statement
+/// diverges when every path through it either exits (`return`/uncaught
+/// `raise`), necessarily evaluates to a bottom typed hole, or is a compound
+/// statement all of whose arms diverge.
 fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize, holes: &HashMap<usize, Type>) -> bool {
+    if stmt_expr_diverges(stmt, holes) {
+        return true;
+    }
     match stmt {
         Stmt::Return { .. } => true,
-        // a built-in `todo("...")` traps at runtime: no path continues past
-        // it, whether used as a statement or as a binding/assignment RHS.
-        s if stmt_is_hole(s, holes) => true,
         // a raise leaves the block, but inside a `try` BODY it lands in that
         // try's own handler, so control continues (v0.40.0)
         Stmt::Raise { .. } => try_depth == 0,
-        Stmt::If { then_block, else_block, .. } => {
-            block_returns_all(then_block, holes)
-                && else_block.as_ref().map(|e| block_returns_all(e, holes)).unwrap_or(false)
+        Stmt::If { cond, then_block, else_block, .. } => {
+            expr_diverges(cond, holes)
+                || (block_returns_all(then_block, holes)
+                    && else_block.as_ref().map(|e| block_returns_all(e, holes)).unwrap_or(false))
         }
         // The try body may raise into the handler, so the handler decides
         // whether a RAISE leaves — but only once the body is known to end in a
@@ -5496,10 +5598,23 @@ fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize, holes: &HashMap<usize, 
         Stmt::Try { body, handler, .. } => block_ends_in_exit(body, holes) && block_returns_all(handler, holes),
         // a `with` body always runs, and its release runs before the `with`
         // completes; so the `with` leaves exactly when its body does
-        Stmt::With { body, .. } => block_returns_all(body, holes),
+        Stmt::With { expr, body, .. } => {
+            expr_diverges(expr, holes) || block_returns_all(body, holes)
+        }
         // a `match` is exhaustive (the checker proved it), so every value
         // takes one arm — the statement leaves iff every arm leaves
-        Stmt::Match { arms, .. } => arms.iter().all(|a| block_returns_all(&a.body, holes)),
+        Stmt::Match { scrutinee, arms, .. } => {
+            expr_diverges(scrutinee, holes)
+                || arms.iter().all(|a| block_returns_all(&a.body, holes))
+        }
+        // A loop/while condition is evaluated at least once; its body may run
+        // zero times, so only divergence in the condition/iterator makes the
+        // statement itself necessarily diverge.
+        Stmt::While { cond, .. } => expr_diverges(cond, holes),
+        Stmt::For { iter, .. } => match iter {
+            crate::ast::ForIter::Range(args) => args.iter().any(|e| expr_diverges(e, holes)),
+            crate::ast::ForIter::Array(e) | crate::ast::ForIter::Dict(e) => expr_diverges(e, holes),
+        },
         _ => false,
     }
 }
@@ -5517,25 +5632,11 @@ pub(crate) fn block_returns_all(block: &Block, holes: &HashMap<usize, Type>) -> 
     block.stmts.iter().any(|s| stmt_guarantees_return(s, 0, holes))
 }
 
-/// Every path through this block ends in a `return` or a `raise` — for the
-/// body of a `try`, where a raise lands in that try's own handler (unreleased).
+/// Every path through this block ends in an exit (a `return`, a `raise`, or a
+/// necessarily-diverging bottom expression) — asked of the body of a `try`,
+/// where a raise lands in that try's own handler (unreleased).
 fn block_ends_in_exit(block: &Block, holes: &HashMap<usize, Type>) -> bool {
-    block.stmts.iter().any(|s| stmt_ends_in_exit(s, holes))
-}
-
-fn stmt_ends_in_exit(stmt: &Stmt, holes: &HashMap<usize, Type>) -> bool {
-    match stmt {
-        Stmt::Return { .. } | Stmt::Raise { .. } => true,
-        s if stmt_is_hole(s, holes) => true,
-        Stmt::If { then_block, else_block, .. } => {
-            block_ends_in_exit(then_block, holes)
-                && else_block.as_ref().map(|e| block_ends_in_exit(e, holes)).unwrap_or(false)
-        }
-        Stmt::Try { body, handler, .. } => block_ends_in_exit(body, holes) && block_ends_in_exit(handler, holes),
-        Stmt::With { body, .. } => block_ends_in_exit(body, holes),
-        Stmt::Match { arms, .. } => arms.iter().all(|a| block_ends_in_exit(&a.body, holes)),
-        _ => false,
-    }
+    block.stmts.iter().any(|s| stmt_guarantees_return(s, 0, holes))
 }
 
 pub(crate) fn stmt_pos(s: &Stmt) -> Pos {
