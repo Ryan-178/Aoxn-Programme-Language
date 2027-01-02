@@ -318,11 +318,27 @@ def path_has_ext(path: string, ext: string) -> int:
         i = i + 1
     return 1
 
+# Absolute on every supported platform: POSIX `/x`, UNC `\\x` or a Windows
+# drive path `C:/x` / `C:\\x`. A drive path must never be joined under the
+# importer directory (the generated test driver imports the entry by absolute
+# path, and joining it produced `target/cache/D:/...` on Windows).
+def is_abs_spec(spec: string) -> int:
+    n = len(spec)
+    if n == 0:
+        return 0
+    c0 = str_get(spec, 0)
+    if c0 == 47 or c0 == 92:
+        return 1
+    if n >= 2 and str_get(spec, 1) == 58:
+        if (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122):
+            return 1
+    return 0
+
 def resolve_import(importer: string, spec: string) -> string:
     if spec == "stdlib" or spec_prefix(spec, "stdlib/") == 1:
         # stdlib paths are cwd- or env-rooted, never importer-relative
         return normalize_path(resolve_specifier(spec))
-    if len(spec) > 0 and str_get(spec, 0) == 47:
+    if is_abs_spec(spec) == 1:
         # absolute specifier: never joined against the importer directory
         return normalize_path(spec)
     base = join_path(dir_of(importer), spec)

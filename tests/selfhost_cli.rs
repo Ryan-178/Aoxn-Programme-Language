@@ -968,3 +968,27 @@ fn cli_parity_language_features() {
         );
     }
 }
+
+
+/// Regression: `aoxn test <absolute entry>` must import the entry by an
+/// absolute path without joining it under the cache directory. On Windows the
+/// entry path is `D:/...`, which used to become `target/cache/D:/...`.
+#[test]
+fn selfhost_test_command_accepts_absolute_entry_path() {
+    let fx = fixture();
+    let ctx = Ctx::new(fx, "abs-entry-test");
+    ctx.write("abs_suite.ax", "def test_abs():\n    assert(1 == 1)\n");
+    let entry = ctx.dir.join("abs_suite.ax");
+    let entry_str = entry.to_str().unwrap();
+    for exe in [&fx.stage1, &fx.stage2] {
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+        let out = ctx.invoke(exe, &["test", entry_str]);
+        status(&out, 0, &name);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("PASS"),
+            "{name} did not run the absolute-path suite: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
