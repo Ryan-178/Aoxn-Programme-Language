@@ -759,8 +759,9 @@ def cli_test_one(o: CliOpts, entry: string, idx: int) -> int:
 
 def cli_win_attr_is_dir(attr: int) -> int:
     # FILE_ATTRIBUTE_DIRECTORY = 16 (0x10): inspect bit 0x10 without assuming
-    # a bitwise operator. GetFileAttributesA returns DWORD; -1 is INVALID.
-    if attr < 0:
+    # a bitwise operator. GetFileAttributesA returns DWORD; INVALID_FILE_ATTRIBUTES
+    # (-1) can arrive sign-extended or zero-extended through the 64-bit int ABI.
+    if attr < 0 or attr == 4294967295:
         return 0
     return (attr / 16) % 2
 
