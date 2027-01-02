@@ -3105,7 +3105,7 @@ def check_lambda(c: CState, node: int, expected: int) -> CState:
         if assignable(c, er, body_ty) == 0:
             return cerr(c, "E_TYPE_002", "lambda body has type " + ty_display(c, body_ty) + ", but the expected return type is " + ty_display(c, er))
         if raw == 1 and cap_names.len > 0:
-            return cerr(c, "E_TYPE_002", "this lambda cannot be a raw `fn(...) -> ...` function pointer: give the target a `closure(...) -> ...` type instead")
+            return cerr(c, "E_TYPE_014", "this lambda cannot be a raw `fn(...) -> ...` function pointer: give the target a `closure(...) -> ...` type instead")
         if raw == 1:
             c = alloc_fn_ty(c, er, param_tys)
         else:

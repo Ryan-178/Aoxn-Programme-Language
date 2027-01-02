@@ -3689,7 +3689,7 @@ impl<'a> Tc<'a> {
                 let ty = if raw {
                     if !captures.is_empty() {
                         let names: Vec<&str> = captures.iter().map(|(n, _)| n.as_str()).collect();
-                        return Err(self.err("E_TYPE_008", 
+                        return Err(self.err("E_TYPE_014", 
                             pos.line,
                             pos.col,
                             format!(

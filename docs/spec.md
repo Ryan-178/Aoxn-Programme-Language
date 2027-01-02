@@ -2178,12 +2178,13 @@ with a documented code rather than `"code":null`; message prose is unstable
 | `E_TYPE_005` | `type` | Control flow | Illegal `return`/`break`/`continue`, unreachable control flow, program with no `main`. |
 | `E_TYPE_006` | `type` | Reference | `ref` binding/assignment/deref error, reference storage constraint, assignment through a read-only target. |
 | `E_TYPE_007` | `type` | Generic / trait / impl | Generic constraint unsatisfied, duplicate/missing trait method, impl resolution, generic edge cases. |
-| `E_TYPE_008` | `type` | Other / lambda edge | Lambda parameter type inference or raw-`fn` capture edge and residual frontend guards (no longer the bucket for collection, match, assignment or format-specifier errors; see `E_TYPE_009`–`E_TYPE_013`). |
+| `E_TYPE_008` | `type` | Lambda parameter inference | A lambda parameter has no type and no expected callable type supplies one; add an annotation or a callable target type. (Self-hosted internal malformed-AST guards also keep this code, but they are not reachable from user source.) |
 | `E_TYPE_009` | `type` | Match / pattern shape | `match` is not exhaustive over all enum variants, or a case binds the wrong number of variant fields. |
 | `E_TYPE_010` | `type` | Assignment / addressability | Invalid assignment target, writing a field of a narrowed nullable, or taking the address of a narrowed nullable. |
 | `E_TYPE_011` | `type` | Literal / collection shape | Empty array/dict/set literal needing an annotation or source element, non-positive array replication count, array comprehension filter without a type, or tuple index not a literal / out of range. |
 | `E_TYPE_012` | `type` | Format specifier | Malformed or unsupported f-string format specifier for an int/float value. |
 | `E_TYPE_013` | `type` | Declaration / constraint shape | Unknown `where` constraint, trait name reserved for a builtin capability, or recursive struct definition. |
+| `E_TYPE_014` | `type` | Lambda / fn-pointer boundary | A lambda captures an outer local but is given a raw `fn(...) -> ...` target type; use `closure(...) -> ...` so the environment can be carried. |
 | `E_RESOLVE_001` | `resolve` | Module / symbol resolution | Imported name absent, module name bound twice, same-named symbol coming from multiple modules, or `extern def` redeclarations with differing signatures (identical signatures merge). |
 | `E_CODEGEN_001` | `codegen` | Codegen backend failure | C backend hit an invariant while emitting C text or writing its artifact. |
 | `E_LINK_001` | `link` | Link failure | Linker executable missing, link process cannot be spawned, linker returns non-zero. |

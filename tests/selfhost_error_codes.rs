@@ -7,7 +7,7 @@
 //! the semantic message text. The pinned expected codes below mirror the
 //! documented table in `docs/spec.md` → "Error codes":
 //!
-//!   E_LEX_001, E_PARSE_001, E_TYPE_001..008, E_RESOLVE_001, E_CODEGEN_001,
+//!   E_LEX_001, E_PARSE_001, E_TYPE_001..014, E_RESOLVE_001, E_CODEGEN_001,
 //!   E_LINK_001, E_IO_001, E_ASSET_001, E_CC_001, E_INTERNAL_001
 //!
 //! Only `check --json` is exercised here; stage2 is not rebuilt (that is the
@@ -563,6 +563,8 @@ const RECURSIVE_STRUCT: &str = "struct Node:\n    next: Node\n\ndef main() -> in
 
 const LAMBDA_INFER: &str = "def main() -> int:\n    f = lambda x: x\n    return 0\n";
 
+const LAMBDA_RAW_CAPTURE: &str = "def main() -> int:\n    k = 1\n    f: fn(int) -> int = lambda x: x + k\n    return f(2) - 3\n";
+
 fn fixtures() -> Vec<Fixture> {
     vec![
         // The three regression cases previously misfiled by message-keyword guessing.
@@ -670,6 +672,13 @@ fn fixtures() -> Vec<Fixture> {
             expected_stage: "type",
             expected_code: "E_TYPE_008",
             message_contains: "cannot infer the type of lambda parameter",
+        },
+        Fixture {
+            label: "lambda-raw-capture",
+            source: LAMBDA_RAW_CAPTURE,
+            expected_stage: "type",
+            expected_code: "E_TYPE_014",
+            message_contains: "cannot be a raw",
         },
     ]
 }
