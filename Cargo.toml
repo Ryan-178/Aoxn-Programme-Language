@@ -24,7 +24,11 @@ license = "LicenseRef-MITNC-1.1"
 # linked for the `aoxn` binary only (pkg-management subcommands live in the
 # separate aoxn-pkg crate)
 [dependencies]
-aoxn-pkg = { path = "crates/aoxn-pkg" }
+aoxn-pkg = { path = "crates/aoxn-pkg", optional = true }
+
+[features]
+default = ["pkg"]
+pkg = ["dep:aoxn-pkg"]
 
 [[bin]]
 name = "aoxn"

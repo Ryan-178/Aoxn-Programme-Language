@@ -74,7 +74,11 @@ emitting backend is the only backend (history:
   `check`/`c`/`symbols` and pure-Aoxn builds work without it.
 - The compiler library `src/` has no external Rust crates; `cargo` builds the
   workspace. The `aoxn` binary links `crates/aoxn-pkg` (clap/serde/pubgrub and
-  their locked dependencies), so `cargo tree -p aoxn` is not dependency-free.
+  their locked dependencies) through the default `pkg` feature, so default
+  `cargo tree -p aoxn` is not dependency-free (96 lines). Build with
+  `--no-default-features` for a zero-external-crate binary (`cargo tree -p
+  aoxn --no-default-features` lists only `aoxn`); package-manager commands are
+  feature-gated and print a clear disabled message in that build.
 
 ### Common commands
 
