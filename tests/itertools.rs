@@ -169,13 +169,10 @@ DONE
 #[test]
 fn itertools_order_matches_python() {
     let py = Command::new("python").arg("--version").output();
-    let Ok(py) = py else {
-        eprintln!("skipping: python unavailable");
-        return;
-    };
-    if !py.status.success() {
-        eprintln!("skipping: python unavailable");
-        return;
+    match py {
+        Ok(ref out) if out.status.success() => {}
+        Ok(out) => panic!("python is required for this differential test but `python --version` failed: {}", String::from_utf8_lossy(&out.stderr)),
+        Err(e) => panic!("python is required for this differential test but could not be spawned: {e}"),
     }
     let dir = root().join("target").join(format!("itertools-diff-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
