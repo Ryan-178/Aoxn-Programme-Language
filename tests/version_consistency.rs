@@ -5,7 +5,11 @@
 use std::{fs, path::PathBuf};
 
 fn read(root: &PathBuf, rel: &str) -> String {
-    fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
+    // Normalize CRLF so the newline-sensitive assertions also hold on the
+    // Windows checkout (git autocrlf).
+    fs::read_to_string(root.join(rel))
+        .unwrap_or_else(|e| panic!("read {rel}: {e}"))
+        .replace("\r\n", "\n")
 }
 
 #[test]
