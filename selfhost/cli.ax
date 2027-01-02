@@ -18,9 +18,18 @@ extern def remove(path: string) -> int
 extern def rename(old: string, new: string) -> int
 extern def _mkdir(path: string) -> int
 extern def mkdir(path: string, mode: int) -> int
+# POSIX directory traversal (used only on the non-Windows branch; unreferenced
+# prototypes emit no symbol reference on Windows).
 extern def opendir(path: string) -> int
 extern def readdir(dir: int) -> int
 extern def closedir(dir: int) -> int
+# Win32 directory traversal (FindFirstFileA/FindNextFileA/FindClose, narrow
+# CRT paths like the rest of the self-hosted CLI). Keeping these declared is
+# fine: on POSIX the Windows branches are folded away before linking.
+extern def GetFileAttributesA(path: string) -> int
+extern def FindFirstFileA(pattern: string, data: int) -> int
+extern def FindNextFileA(h: int, data: int) -> int
+extern def FindClose(h: int) -> int
 
 def cli_version() -> string:
     return "0.57.1"
@@ -732,7 +741,16 @@ def cli_test_one(o: CliOpts, entry: string, idx: int) -> int:
 
 # ---- `aoxn test <dir>`: readdir, sorted `test_*.ax`, SUMMARY ----
 
+def cli_win_attr_is_dir(attr: int) -> int:
+    # FILE_ATTRIBUTE_DIRECTORY = 16 (0x10): inspect bit 0x10 without assuming
+    # a bitwise operator. GetFileAttributesA returns DWORD; -1 is INVALID.
+    if attr < 0:
+        return 0
+    return (attr / 16) % 2
+
 def cli_dir_is_dir(path: string) -> int:
+    if target_os() == "windows":
+        return cli_win_attr_is_dir(GetFileAttributesA(path))
     d = opendir(path)
     if d == 0:
         return 0
@@ -792,8 +810,29 @@ def cli_str_lt(a: string, b: string) -> int:
         return 1
     return 0
 
-def cli_test_dir_collect(dir: string) -> Vec:
+# Names of regular files in a directory. "." and ".." are excluded and names
+# are copied into fresh buffers so they outlive the directory iterator.
+def cli_dir_regular_names(dir: string) -> Vec:
     out = vec_new()
+    if target_os() == "windows":
+        # WIN32_FIND_DATAA: dwFileAttributes at 0, cFileName at 44, size 320.
+        data = malloc(320)
+        if data == 0:
+            return out
+        h = FindFirstFileA(dir + "\\*", data)
+        if h != -1:
+            more = 1
+            while more == 1:
+                if cli_win_attr_is_dir(load_u8(data, 0)) == 0:
+                    raw = as_string(data + 44)
+                    name = buf_str(data + 44, len(raw))
+                    if name != "." and name != "..":
+                        out = vec_push(out, as_ptr(name))
+                if FindNextFileA(h, data) == 0:
+                    more = 0
+            FindClose(h)
+        free(data)
+        return out
     d = opendir(dir)
     if d == 0:
         return out
@@ -805,9 +844,20 @@ def cli_test_dir_collect(dir: string) -> Vec:
         else:
             raw = as_string(e + cli_dirent_name_off())
             name = str_sub(raw, 0, len(raw))
-            if name != "." and name != ".." and cli_dirent_is_reg(e) == 1 and cli_name_is_test_suite(name) == 1:
+            if name != "." and name != ".." and cli_dirent_is_reg(e) == 1:
                 out = vec_push(out, as_ptr(name))
     closedir(d)
+    return out
+
+def cli_test_dir_collect(dir: string) -> Vec:
+    out = vec_new()
+    names = cli_dir_regular_names(dir)
+    i = 0
+    while i < names.len:
+        name = as_string(vec_get(names, i))
+        if cli_name_is_test_suite(name) == 1:
+            out = vec_push(out, as_ptr(name))
+        i = i + 1
     # insertion sort by name (stable, matches Rust Vec<PathBuf>::sort)
     i = 1
     while i < out.len:
@@ -1002,20 +1052,13 @@ def cli_examples_dir() -> string:
 
 def cli_count_ax(dir: string) -> int:
     n = 0
-    d = opendir(dir)
-    if d == 0:
-        return 0
-    more = 1
-    while more == 1:
-        e = readdir(d)
-        if e == 0:
-            more = 0
-        else:
-            raw = as_string(e + cli_dirent_name_off())
-            name = str_sub(raw, 0, len(raw))
-            if cli_dirent_is_reg(e) == 1 and cli_name_is_ax(name) == 1:
-                n = n + 1
-    closedir(d)
+    names = cli_dir_regular_names(dir)
+    i = 0
+    while i < names.len:
+        name = as_string(vec_get(names, i))
+        if cli_name_is_ax(name) == 1:
+            n = n + 1
+        i = i + 1
     return n
 
 def cli_rustc_path() -> string:
