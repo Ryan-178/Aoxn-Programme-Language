@@ -2105,9 +2105,11 @@ Each `<Diag>` object has exactly these fields:
 Every error diagnostic carries a stable, non-null `code` of the form
 `E_<SUBSYS>_<NNN>`. Codes are **added, never renamed**: a diagnostic that is
 reclassified keeps the old code valid in the table, and new categories append
-new numbers. Classification is derived from the pipeline `stage` plus stable
-message keywords; an unrecognized message falls back to that stage's OTHER
-bucket, so a new or unexpected diagnostic can never serialize as `"code":null`.
+new numbers. Each diagnostic emission point carries its documented code
+explicitly: the code is chosen by trigger category at the call site, never
+inferred from the message wording. A diagnostic therefore always serializes
+with a documented code rather than `"code":null`; message prose is unstable
+(see [Stable identifiers vs prose](#stable-identifiers-vs-prose)).
 
 | Code | Stage | Trigger category | Description |
 |---|---|---|---|
@@ -2148,7 +2150,7 @@ Warning codes:
   report a column off by one for the documented edges (see
   [selfhost notes](selfhost.md)). Every error carries a documented non-null
   code; a caller should not tolerate `null` in `code`.
-- Evidence: `src/lib.rs::Diag` / `classify_error`, `src/typecheck.rs` (W001),
+- Evidence: `src/lib.rs::Diag` (every emission point passes its explicit `code`), `src/typecheck.rs` (W001),
   `tests/tooling_contract.rs` (schema field presence and `ok` true/false pins),
   `tests/error_codes.rs` (code non-null, in-table and determinism pins).
 

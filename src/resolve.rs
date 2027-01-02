@@ -366,6 +366,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
                                 imp.pos.file,
                                 imp.pos.line,
                                 imp.pos.col,
+                                "E_RESOLVE_001",
                                 format!("module '{target_key}' has no top-level name '{}'", it.name),
                             ));
                         }
@@ -382,6 +383,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
                             imp.pos.file,
                             imp.pos.line,
                             imp.pos.col,
+                            "E_RESOLVE_001",
                             format!("module name '{bound}' is bound twice (to '{prev}' and to '{target_key}')"),
                         )),
                         Some(_) => {}
@@ -608,6 +610,7 @@ fn add_binding(map: &mut HashMap<String, (usize, String)>, local: String, src: (
             pos.file,
             pos.line,
             pos.col,
+            "E_RESOLVE_001",
             format!(
                 "name '{local}' comes from two modules; import the modules (`import ...`) and qualify the use, \
                  or rename one side with `as`"

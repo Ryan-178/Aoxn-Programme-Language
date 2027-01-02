@@ -68,7 +68,7 @@ impl Parser {
 
     /// parse-stage diagnostic at the current token's file (B1 helper)
     fn perr(&self, line: usize, col: usize, message: impl Into<String>) -> Diag {
-        Diag::at("parse", self.toks[self.idx].pos.file, line, col, message)
+        Diag::at("parse", self.toks[self.idx].pos.file, line, col, "E_PARSE_001", message)
     }
 
     fn lit_id(&mut self) -> usize {

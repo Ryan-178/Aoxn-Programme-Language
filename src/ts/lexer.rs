@@ -98,7 +98,7 @@ pub fn lex(file: u32, src: &str) -> Result<Vec<Token>, Diag> {
 
 impl<'a> Lexer<'a> {
     fn err(&self, line: usize, col: usize, msg: impl Into<String>) -> Diag {
-        Diag::at("lex", self.file, line, col, msg)
+        Diag::at("lex", self.file, line, col, "E_LEX_001", msg)
     }
 
     fn peek(&self) -> Option<char> {

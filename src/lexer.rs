@@ -240,7 +240,7 @@ struct Lexer<'c> {
 
 impl<'c> Lexer<'c> {
     fn err(&self, line: usize, col: usize, message: impl Into<String>) -> Diag {
-        Diag::at("lex", self.file_id, line, col, message)
+        Diag::at("lex", self.file_id, line, col, "E_LEX_001", message)
     }
 
     fn run(mut self) -> Result<Vec<Token>, Diag> {
