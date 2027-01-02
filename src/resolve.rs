@@ -271,6 +271,35 @@ fn exports(m: &Module) -> Vec<(String, bool)> {
     v
 }
 
+/// Two `extern def` declarations name the same C symbol with the same
+/// signature: same return type, parameter types and generic header. Extern
+/// parameter names and source positions are irrelevant at the C ABI boundary.
+fn extern_signatures_equal(a: &FnDecl, b: &FnDecl) -> bool {
+    a.is_extern
+        && b.is_extern
+        && a.type_params == b.type_params
+        && a.len_params == b.len_params
+        && a.constraints == b.constraints
+        && a.ret == b.ret
+        && a.params.len() == b.params.len()
+        && a.params.iter().zip(&b.params).all(|(x, y)| x.ty == y.ty)
+}
+
+/// Is `(module, name)` an extern declaration with the same signature as the
+/// extern declaration `(module, name)` in `other`?
+fn same_extern_signature(mods: &[Module], a: (usize, &str), b: (usize, &str)) -> bool {
+    let fa = mods
+        .get(a.0)
+        .and_then(|m| m.funcs.iter().find(|f| f.is_extern && f.name == a.1));
+    let fb = mods
+        .get(b.0)
+        .and_then(|m| m.funcs.iter().find(|f| f.is_extern && f.name == b.1));
+    match (fa, fb) {
+        (Some(x), Some(y)) => extern_signatures_equal(x, y),
+        _ => false,
+    }
+}
+
 /// Resolve every module and flatten the program.
 ///
 /// `order` is the post-order module traversal (dependencies first) that the
@@ -346,7 +375,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
                     // arrives through two paths is recognised as one function
                     // rather than as two modules disagreeing.
                     for (name, src) in exports_of[imp.target].clone() {
-                        add_binding(&mut names[i], name.clone(), src.clone(), imp.pos, &mut errs);
+                        add_binding(&mut names[i], name.clone(), src.clone(), imp.pos, &mut errs, &mods);
                         exports_of[i].insert(name, src);
                     }
                 }
@@ -359,6 +388,7 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
                                 (imp.target, it.name.clone()),
                                 imp.pos,
                                 &mut errs,
+                                &mods,
                             );
                         } else {
                             errs.push(Diag::at(
@@ -603,19 +633,39 @@ pub fn resolve(mut mods: Vec<Module>, order: &[usize], entries: &[usize]) -> Res
     Ok(Flattened { structs, enums, traits, impls, funcs, source_names })
 }
 
-fn add_binding(map: &mut HashMap<String, (usize, String)>, local: String, src: (usize, String), pos: Pos, errs: &mut Vec<Diag>) {
+fn add_binding(
+    map: &mut HashMap<String, (usize, String)>,
+    local: String,
+    src: (usize, String),
+    pos: Pos,
+    errs: &mut Vec<Diag>,
+    mods: &[Module],
+) {
     match map.get(&local) {
-        Some(prev) if *prev != src => errs.push(Diag::at(
-            "resolve",
-            pos.file,
-            pos.line,
-            pos.col,
-            "E_RESOLVE_001",
-            format!(
-                "name '{local}' comes from two modules; import the modules (`import ...`) and qualify the use, \
-                 or rename one side with `as`"
-            ),
-        )),
+        Some(prev) if *prev != src => {
+            // An `extern def` is only a declaration of a C symbol: two
+            // modules declaring the same symbol with an identical signature
+            // are one binding (the flatten pass already deduplicates the
+            // declarations). Only differing signatures are a real conflict.
+            let same_extern = same_extern_signature(
+                mods,
+                (prev.0, prev.1.as_str()),
+                (src.0, src.1.as_str()),
+            );
+            if !same_extern {
+                errs.push(Diag::at(
+                    "resolve",
+                    pos.file,
+                    pos.line,
+                    pos.col,
+                    "E_RESOLVE_001",
+                    format!(
+                        "name '{local}' comes from two modules; import the modules (`import ...`) and qualify the use, \
+                         or rename one side with `as`"
+                    ),
+                ));
+            }
+        }
         Some(_) => {}
         None => {
             map.insert(local, src);

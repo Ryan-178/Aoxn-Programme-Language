@@ -64,7 +64,6 @@ extern def unlink(path: string) -> int
 extern def rename(src: string, dst: string) -> int
 extern def stat(path: string, buf: int) -> int
 extern def lstat(path: string, buf: int) -> int
-extern def getenv(name: string) -> int
 extern def setenv(name: string, value: string, overwrite: int) -> int
 extern def unsetenv(name: string) -> int
 extern def getcwd(buf: int, size: int) -> int
@@ -389,9 +388,9 @@ def os_getenv(name: string) -> string:
         free(w)
         return s
     p = getenv(name)
-    if p == 0:
+    if as_ptr(p) == 0:
         return ""
-    return as_string(p)
+    return p
 
 # a variable that exists with an empty value is NOT the same as one that is
 # unset — GetEnvironmentVariableW returns 0 for both (the distinction comes
@@ -416,7 +415,7 @@ def os_has_env(name: string) -> bool:
         free(w)
         free(buf)
         return err != OS_ENVVAR_NOT_FOUND()
-    return getenv(name) != 0
+    return as_ptr(getenv(name)) != 0
 
 def os_setenv(name: string, value: string) -> bool:
     if target_os() == "windows":

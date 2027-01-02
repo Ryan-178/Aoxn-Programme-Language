@@ -43,8 +43,6 @@ import * from "../time.ax"
 import * from "./blocks.ax"
 import * from "./tools.ax"
 
-extern def getenv(name: string) -> string
-
 # ---- environment ("" when unset; getenv may return NULL) ----
 
 def an_env(name: string) -> string:

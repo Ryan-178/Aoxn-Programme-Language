@@ -272,7 +272,11 @@ def main() -> int:
 ```
 
 - `extern def` declares a bodyless function resolved at link time from default
-  or explicitly linked libraries. Externs cannot be named `main`, be generic,
+  or explicitly linked libraries. Two `extern def` declarations of the same
+  C symbol with an identical signature (return type, parameter types and
+  generic header) in different modules are one binding and do not conflict
+  when both modules are imported; differing signatures are `E_RESOLVE_001`.
+  Externs cannot be named `main`, be generic,
   take void or `ref` parameters, or have default parameters. A `fn(...) -> ...`
   parameter is a real C function-pointer parameter (unreleased): the C
   prototype spells it with the parenthesised declarator and a call passes the
@@ -301,7 +305,12 @@ def main() -> int:
   was parsed and ignored). A **module** binding is a namespace, not a value:
   `m.f(...)` and `m.Type` work, `x = m` does not. Two modules may both define
   `f` as long as they are reached through their modules; star-importing both
-  into one scope is a conflict, because the name would have two meanings.
+  into one scope is a conflict, because the name would have two meanings —
+  except identical-signature `extern def` declarations, which name the same
+  C symbol and merge. Importing the same origin through a diamond is not a
+  conflict. Missing selective-import names, duplicate module aliases and
+  duplicate top-level definitions are reported by both drivers as
+  `E_RESOLVE_001` (resolve stage).
 
   Paths starting `./` or `../` resolve relative to the importing file, with
   extension completion (`.ax`/`.ts`/`.tsx`/`.rs`, `index.<ext>`). An **unquoted**

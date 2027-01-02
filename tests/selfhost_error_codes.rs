@@ -709,3 +709,98 @@ fn missing_file_is_io_error_on_both_clis() {
     assert_eq!(rust.code, selfhost.code);
     assert!(selfhost.message.contains("cannot open"));
 }
+
+
+/// Resolve-stage parity (E_RESOLVE_001) and the identical-extern rule:
+/// cross-module `extern def` declarations with the same signature merge, while
+/// differing signatures, duplicate top-level definitions, missing selective
+/// names and duplicate module aliases fail identically on both CLIs.
+#[test]
+fn resolve_errors_and_identical_externs_agree_on_both_clis() {
+    let scratch = Scratch::new("errcodes-resolve");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cli_src = root.join("selfhost").join("cli.ax");
+    let clang = aoxn::find_clang().expect("no C compiler: set AOXN_CLANG or PATH");
+    let stage1 = scratch.0.join(format!("stage1{}", std::env::consts::EXE_SUFFIX));
+    build_paths_exe(&[cli_src.display().to_string()], &stage1, true)
+        .expect("Rust-build the selfhost CLI (stage1)");
+
+    let ctx = Ctx {
+        root,
+        dir: scratch.0.clone(),
+        rust_cli: PathBuf::from(env!("CARGO_BIN_EXE_aoxn")),
+        stage1,
+        clang: Some(clang),
+    };
+    let cases = ctx.dir.join("resolve_cases");
+    fs::create_dir_all(&cases).expect("mkdir resolve_cases");
+    fs::write(cases.join("ext_a.ax"), "extern def r_ext(x: int) -> int\n").unwrap();
+    fs::write(cases.join("ext_b_same.ax"), "extern def r_ext(x: int) -> int\n").unwrap();
+    fs::write(cases.join("ext_b_diff.ax"), "extern def r_ext(x: string) -> string\n").unwrap();
+    fs::write(cases.join("dup_a.ax"), "def r_dup() -> int:\n    return 1\n").unwrap();
+    fs::write(cases.join("dup_b.ax"), "def r_dup() -> int:\n    return 2\n").unwrap();
+    fs::write(
+        cases.join("ok_same.ax"),
+        "import * from \"./ext_a.ax\"\nimport * from \"./ext_b_same.ax\"\n\ndef main() -> int:\n    return r_ext(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        cases.join("bad_diff.ax"),
+        "import * from \"./ext_a.ax\"\nimport * from \"./ext_b_diff.ax\"\n\ndef main() -> int:\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        cases.join("bad_dup.ax"),
+        "import * from \"./dup_a.ax\"\nimport * from \"./dup_b.ax\"\n\ndef main() -> int:\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        cases.join("bad_sel.ax"),
+        "from dup_a import missing\n\ndef main() -> int:\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(cases.join("alias_a.ax"), "def p() -> int:\n    return 1\n").unwrap();
+    fs::write(cases.join("alias_b.ax"), "def p() -> int:\n    return 2\n").unwrap();
+    fs::write(
+        cases.join("bad_alias.ax"),
+        "import alias_a as q\nimport alias_b as q\n\ndef main() -> int:\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        cases.join("ok_getenv.ax"),
+        "import * from \"stdlib/stdlib.ax\"\nimport * from \"stdlib/os.ax\"\n\ndef main() -> int:\n    if os_getenv(\"PATH\") == \"\":\n        return 1\n    return 0\n",
+    )
+    .unwrap();
+
+    // Identical extern signatures and the stdlib stdlib.ax+os.ax pair compile.
+    for rel in ["ok_same.ax", "ok_getenv.ax"] {
+        let file = cases.join(rel);
+        let file_s = file.to_string_lossy().into_owned();
+        for (label, exe) in [("rust", &ctx.rust_cli), ("stage1", &ctx.stage1)] {
+            let (status, _out, err) = ctx.invoke(exe, &["check", file_s.as_str(), "--json"]);
+            assert_eq!(status, 0, "{label}/{rel} should pass:\n{err}");
+        }
+    }
+
+    let mut failures = Vec::new();
+    for (rel, needle) in [
+        ("bad_diff.ax", "comes from two modules"),
+        ("bad_dup.ax", "comes from two modules"),
+        ("bad_sel.ax", "no top-level name"),
+        ("bad_alias.ax", "module name"),
+    ] {
+        let file = cases.join(rel);
+        let rust = ctx.check(&ctx.rust_cli, &file, &format!("rust/{rel}"));
+        let selfhost = ctx.check(&ctx.stage1, &file, &format!("stage1/{rel}"));
+        if rust.stage != "resolve" || selfhost.stage != "resolve" {
+            failures.push(format!("[{rel}] stage: rust={} selfhost={}", rust.stage, selfhost.stage));
+        }
+        if rust.code != "E_RESOLVE_001" || selfhost.code != "E_RESOLVE_001" {
+            failures.push(format!("[{rel}] code: rust={} selfhost={} ({} / {})", rust.code, selfhost.code, rust.message, selfhost.message));
+        }
+        if !rust.message.contains(needle) || !selfhost.message.contains(needle) {
+            failures.push(format!("[{rel}] message missing `{needle}`: rust=`{}` selfhost=`{}`", rust.message, selfhost.message));
+        }
+    }
+    assert!(failures.is_empty(), "resolve parity failures:\n{}", failures.join("\n"));
+}

@@ -32,8 +32,6 @@ import * from "../net/http.ax"
 import * from "../net/sse.ax"
 import * from "../time.ax"
 
-extern def getenv(name: string) -> string
-
 # ---- environment ("" when unset; getenv may return NULL) ----
 
 def oa_env(name: string) -> string:
