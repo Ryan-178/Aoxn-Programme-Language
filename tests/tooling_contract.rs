@@ -19,7 +19,7 @@ const AOXN: &str = env!("CARGO_BIN_EXE_aoxn");
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 const KNOWN_STAGES: &[&str] = &[
-    "lex", "parse", "type", "internal", "link", "io", "asset", "cc",
+    "lex", "parse", "type", "resolve", "codegen", "internal", "link", "io", "asset", "cc",
 ];
 
 /// Scratch directory outside the repo, removed when the test ends.

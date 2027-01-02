@@ -126,8 +126,116 @@ def cli_warnings_text(names: Vec, lines: Vec, cols: Vec, file: string):
 def cli_ok_json(warn: string) -> string:
     return "{\"ok\":true,\"errors\":[],\"warnings\":" + warn + "}"
 
+# substring membership, byte-wise; mirrors the Rust classify_error keywords.
+def cli_str_contains(hay: string, needle: string) -> int:
+    hn = len(hay)
+    nn = len(needle)
+    if nn == 0:
+        return 1
+    if hn < nn:
+        return 0
+    i = 0
+    while i <= hn - nn:
+        hit = 1
+        j = 0
+        while j < nn:
+            if load_u8(hay, i + j) != load_u8(needle, j):
+                hit = 0
+            j = j + 1
+        if hit == 1:
+            return 1
+        i = i + 1
+    return 0
+
+# `type` stage subtype split, aligned with src/lib.rs::classify_type. The
+# fall-through is the documented type OTHER bucket E_TYPE_008.
+def cli_type_code(message: string) -> string:
+    # 001 — declaration / name conflicts.
+    if cli_str_contains(message, "duplicate") == 1:
+        return "E_TYPE_001"
+    if cli_str_contains(message, "defined more than once") == 1:
+        return "E_TYPE_001"
+    if cli_str_contains(message, "already defined") == 1:
+        return "E_TYPE_001"
+    if cli_str_contains(message, "re-declare") == 1:
+        return "E_TYPE_001"
+    if cli_str_contains(message, "bound twice") == 1:
+        return "E_TYPE_001"
+    if cli_str_contains(message, "comes from two modules") == 1:
+        return "E_TYPE_001"
+    # 003 — undefined name / missing member.
+    if cli_str_contains(message, "undefined") == 1:
+        return "E_TYPE_003"
+    if cli_str_contains(message, "undeclared") == 1:
+        return "E_TYPE_003"
+    if cli_str_contains(message, "unknown variable") == 1:
+        return "E_TYPE_003"
+    if cli_str_contains(message, "no top-level name") == 1:
+        return "E_TYPE_003"
+    # 006 — reference handling.
+    if cli_str_contains(message, "reference") == 1:
+        return "E_TYPE_006"
+    # 007 — generic / trait / impl surface.
+    if cli_str_contains(message, "trait") == 1:
+        return "E_TYPE_007"
+    if cli_str_contains(message, "generic") == 1:
+        return "E_TYPE_007"
+    if cli_str_contains(message, "constraint") == 1:
+        return "E_TYPE_007"
+    # 004 — call / argument shape.
+    if cli_str_contains(message, "expects") == 1:
+        return "E_TYPE_004"
+    if cli_str_contains(message, "argument") == 1:
+        return "E_TYPE_004"
+    if cli_str_contains(message, "parameter") == 1:
+        return "E_TYPE_004"
+    # 005 — control flow.
+    if cli_str_contains(message, "return") == 1:
+        return "E_TYPE_005"
+    if cli_str_contains(message, "no 'main'") == 1:
+        return "E_TYPE_005"
+    # 002 — type mismatch.
+    if cli_str_contains(message, "must be") == 1:
+        return "E_TYPE_002"
+    if cli_str_contains(message, "found ") == 1:
+        return "E_TYPE_002"
+    if cli_str_contains(message, "cannot assign") == 1:
+        return "E_TYPE_002"
+    if cli_str_contains(message, "void") == 1:
+        return "E_TYPE_002"
+    return "E_TYPE_008"
+
+# Stable error code for a diagnostic. Stage maps to the subsystem code; the
+# `type` stage is split by message keywords. An unknown stage falls back to
+# E_INTERNAL_001 rather than emitting a null code.
+def cli_code_for(stage: string, message: string) -> string:
+    if cli_str_contains(message, "parse error:") == 1:
+        return "E_PARSE_001"
+    if stage == "lex":
+        return "E_LEX_001"
+    if stage == "parse":
+        return "E_PARSE_001"
+    if stage == "resolve":
+        return "E_RESOLVE_001"
+    if stage == "io":
+        return "E_IO_001"
+    if stage == "asset":
+        return "E_ASSET_001"
+    if stage == "cc":
+        return "E_CC_001"
+    if stage == "link":
+        return "E_LINK_001"
+    if stage == "codegen":
+        return "E_CODEGEN_001"
+    if stage == "internal":
+        return "E_INTERNAL_001"
+    if stage == "type":
+        return cli_type_code(message)
+    return "E_INTERNAL_001"
+
 def cli_err_json(stage: string, file: string, line: int, col: int, message: string, warn: string) -> string:
-    obj = "{\"stage\":" + js_str(stage) + ",\"severity\":\"error\",\"code\":null"
+    code = cli_code_for(stage, message)
+    obj = "{\"stage\":" + js_str(stage) + ",\"severity\":\"error\",\"code\":" + js_str(code)
     obj = obj + ",\"file\":" + js_str(file) + ",\"line\":" + str(line) + ",\"col\":" + str(col)
     obj = obj + ",\"message\":" + js_str(message) + "}"
     return "{\"ok\":false,\"errors\":[" + obj + "],\"warnings\":" + warn + "}"
