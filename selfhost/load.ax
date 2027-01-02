@@ -64,10 +64,16 @@ struct LoadState:
     imp_tgt: Vec
     imp_kind: Vec
     imp_node: Vec
+    imp_src: Vec
     nb_spell: Vec
     nb_orig: Vec
     nb_tgt: Vec
+    nb_src: Vec
     decl_names: Vec
+    decl_ast: Vec
+    exp_file: Vec
+    exp_name: Vec
+    exp_node: Vec
     stack: Vec
     err: int
     errmsg: string
@@ -89,10 +95,16 @@ def load_new() -> LoadState:
         imp_tgt=vec_new(),
         imp_kind=vec_new(),
         imp_node=vec_new(),
+        imp_src=vec_new(),
         nb_spell=vec_new(),
         nb_orig=vec_new(),
         nb_tgt=vec_new(),
+        nb_src=vec_new(),
         decl_names=vec_new(),
+        decl_ast=vec_new(),
+        exp_file=vec_new(),
+        exp_name=vec_new(),
+        exp_node=vec_new(),
         stack=vec_new(),
         err=0,
         errmsg="",
@@ -232,7 +244,8 @@ def ls_splice_source(ls: LoadState, src: string, path: string) -> LoadState:
                 vec_set(ls.p.n_next, ch, -1)
                 ls.p = append_child(ls.p, ls.root, ch)
                 ls = ls_file_set(ls, ch, path)
-                ls = ls_decl_note(ls, nm)
+                ls = ls_decl_note(ls, nm, ch)
+                ls = ls_export_note(ls, path, nm, ch)
         ch = nxt
     return ls
 
@@ -244,8 +257,15 @@ def ls_name_known(ls: LoadState, name: string) -> int:
         i = i + 1
     return 0
 
-def ls_decl_note(ls: LoadState, name: string) -> LoadState:
+def ls_decl_note(ls: LoadState, name: string, node: int) -> LoadState:
     ls.decl_names = vec_push(ls.decl_names, as_ptr(name))
+    ls.decl_ast = vec_push(ls.decl_ast, node)
+    return ls
+
+def ls_export_note(ls: LoadState, path: string, name: string, node: int) -> LoadState:
+    ls.exp_file = vec_push(ls.exp_file, as_ptr(path))
+    ls.exp_name = vec_push(ls.exp_name, as_ptr(name))
+    ls.exp_node = vec_push(ls.exp_node, node)
     return ls
 
 def ls_file_of(ls: LoadState, node: int, dflt: string) -> string:
@@ -365,6 +385,7 @@ def load_file(ls: LoadState, path: string) -> LoadState:
             ls.imp_tgt = vec_push(ls.imp_tgt, as_ptr(tgt))
             ls.imp_kind = vec_push(ls.imp_kind, kind)
             ls.imp_node = vec_push(ls.imp_node, ch)
+            ls.imp_src = vec_push(ls.imp_src, as_ptr(path))
             if kind == 1:
                 nm = node_next(ls.p, imp)
                 while nm != -1:
@@ -377,11 +398,14 @@ def load_file(ls: LoadState, path: string) -> LoadState:
                         ls.nb_spell = vec_push(ls.nb_spell, as_ptr(local))
                         ls.nb_orig = vec_push(ls.nb_orig, as_ptr(orig))
                         ls.nb_tgt = vec_push(ls.nb_tgt, as_ptr(tgt))
+                        ls.nb_src = vec_push(ls.nb_src, as_ptr(path))
                     nm = node_next(ls.p, nm)
             ls = load_file(ls, tgt)
         else:
             ntag = node_tag(ls.p, ch)
             nname = node_sval(ls.p, ch)
+            if ntag == N_EXTERN() or ntag == N_FN() or ntag == N_STRUCT() or ntag == N_ENUM() or ntag == N_TRAIT_DECL():
+                ls = ls_export_note(ls, path, nname, ch)
             dup_extern = 0
             if ntag == N_EXTERN() and ls_name_known(ls, nname) == 1:
                 dup_extern = 1
@@ -392,7 +416,7 @@ def load_file(ls: LoadState, path: string) -> LoadState:
                 ls.p = append_child(ls.p, ls.root, ch)
                 ls = ls_file_set(ls, ch, path)
                 if ntag == N_EXTERN() or ntag == N_FN():
-                    ls = ls_decl_note(ls, nname)
+                    ls = ls_decl_note(ls, nname, ch)
         ch = nxt
     ls.stack = vec_pop(ls.stack)
     return ls
@@ -615,10 +639,203 @@ def ls_resolve_walk(ls: LoadState, node: int) -> LoadState:
         kid = node_next(ls.p, kid)
     return ls
 
+# ---- cross-module resolve checks (E_RESOLVE_001, mirrors src/resolve.rs) ----
+
+# Structural equality of two parsed type nodes (tag, sval, ival, children).
+def ls_type_node_equal(p: PState, a: int, b: int) -> int:
+    if a == -1 or b == -1:
+        if a == b:
+            return 1
+        return 0
+    if node_tag(p, a) != node_tag(p, b):
+        return 0
+    if node_sval(p, a) != node_sval(p, b):
+        return 0
+    if node_ival(p, a) != node_ival(p, b):
+        return 0
+    ca = node_child(p, a)
+    cb = node_child(p, b)
+    while ca != -1 and cb != -1:
+        if ls_type_node_equal(p, ca, cb) == 0:
+            return 0
+        ca = node_next(p, ca)
+        cb = node_next(p, cb)
+    if ca == -1 and cb == -1:
+        return 1
+    return 0
+
+# Extern signature equality: return type and parameter type nodes must match
+# structurally (param names/positions are not part of the C ABI signature).
+def ls_extern_sig_equal(p: PState, a: int, b: int) -> int:
+    if node_tag(p, a) != N_EXTERN() or node_tag(p, b) != N_EXTERN():
+        return 0
+    pa = vec_new()
+    pb = vec_new()
+    ra = -1
+    rb = -1
+    ca = node_child(p, a)
+    while ca != -1:
+        tg = node_tag(p, ca)
+        if tg == N_PARAM():
+            pa = vec_push(pa, node_child(p, ca))
+        elif tg != N_TYPEPARAMS() and tg != N_CONSTRAINT():
+            ra = ca
+        ca = node_next(p, ca)
+    cb = node_child(p, b)
+    while cb != -1:
+        tg = node_tag(p, cb)
+        if tg == N_PARAM():
+            pb = vec_push(pb, node_child(p, cb))
+        elif tg != N_TYPEPARAMS() and tg != N_CONSTRAINT():
+            rb = cb
+        cb = node_next(p, cb)
+    if pa.len != pb.len:
+        return 0
+    i = 0
+    while i < pa.len:
+        if ls_type_node_equal(p, vec_get(pa, i), vec_get(pb, i)) == 0:
+            return 0
+        i = i + 1
+    return ls_type_node_equal(p, ra, rb)
+
+def ls_find_export_node(ls: LoadState, path: string, name: string) -> int:
+    i = 0
+    while i < ls.exp_name.len:
+        if as_string(vec_get(ls.exp_file, i)) == path and as_string(vec_get(ls.exp_name, i)) == name:
+            return vec_get(ls.exp_node, i)
+        i = i + 1
+    return -1
+
+def ls_export_has_name(ls: LoadState, path: string, name: string) -> int:
+    if ls_find_export_node(ls, path, name) != -1:
+        return 1
+    return 0
+
+# Add (local -> origin node) unless already bound; returns 1 on a real
+# conflict. Identical-signature externs from different modules are one C
+# symbol and are allowed to merge.
+def ls_bind_node(ls: LoadState, names: Vec, nodes: Vec, local: string, node: int) -> int:
+    i = 0
+    while i < names.len:
+        if as_string(vec_get(names, i)) == local:
+            prev = vec_get(nodes, i)
+            if prev == node:
+                return 0
+            if node_tag(ls.p, prev) == N_EXTERN() and node_tag(ls.p, node) == N_EXTERN():
+                if ls_extern_sig_equal(ls.p, prev, node) == 1:
+                    return 0
+            return 1
+        i = i + 1
+    return 0
+
+def ls_bound_has(names: Vec, local: string) -> int:
+    i = 0
+    while i < names.len:
+        if as_string(vec_get(names, i)) == local:
+            return 1
+        i = i + 1
+    return 0
+
+def ls_resolve_fail(ls: LoadState, file: string, msg: string) -> LoadState:
+    if ls.err == 0:
+        ls = load_err_at(ls, "resolve", "E_RESOLVE_001", file, 1, 1, msg, msg)
+    return ls
+
+def ls_check_binding(ls: LoadState, file: string, names: Vec, nodes: Vec, local: string, node: int) -> LoadState:
+    if ls_bind_node(ls, names, nodes, local, node) == 0:
+        if ls_bound_has(names, local) == 0:
+            # caller appends the new binding on first use
+            pass
+        return ls
+    msg = "name '" + local + "' comes from two modules; import the modules (`import ...`) and qualify the use, or rename one side with `as`"
+    return ls_resolve_fail(ls, file, msg)
+
+# Check every module's own declarations + imports for cross-module top-level
+# conflicts. Direct exports are enough for the conflict pair (transitive
+# re-exports keep their original node, so same-origin diamonds are equal).
+def ls_resolve_check(ls: LoadState) -> LoadState:
+    fi = 0
+    while fi < ls.files.len and ls.err == 0:
+        path = as_string(vec_get(ls.files, fi))
+        bnames = vec_new()
+        bnodes = vec_new()
+        # own direct declarations bind first
+        ei = 0
+        while ei < ls.exp_name.len and ls.err == 0:
+            if as_string(vec_get(ls.exp_file, ei)) == path:
+                nm = as_string(vec_get(ls.exp_name, ei))
+                nd = vec_get(ls.exp_node, ei)
+                if ls_bound_has(bnames, nm) == 0:
+                    bnames = vec_push(bnames, as_ptr(nm))
+                    bnodes = vec_push(bnodes, nd)
+                else:
+                    # same-module duplicate definitions are a typecheck
+                    # duplicate (E_TYPE_001), not an import conflict
+                    pass
+            ei = ei + 1
+        # module alias bindings for this importer
+        anames = vec_new()
+        atgts = vec_new()
+        ii = 0
+        while ii < ls.imp_tgt.len and ls.err == 0:
+            if as_string(vec_get(ls.imp_src, ii)) == path:
+                tgt = as_string(vec_get(ls.imp_tgt, ii))
+                kind = vec_get(ls.imp_kind, ii)
+                if kind == 2:
+                    an = as_string(vec_get(ls.imp_al, ii))
+                    found = 0
+                    k = 0
+                    while k < anames.len:
+                        if as_string(vec_get(anames, k)) == an:
+                            found = 1
+                            prev_tgt = as_string(vec_get(atgts, k))
+                            if prev_tgt != tgt:
+                                msg = "module name '" + an + "' is bound twice (to '" + prev_tgt + "' and to '" + tgt + "')"
+                                ls = ls_resolve_fail(ls, path, msg)
+                        k = k + 1
+                    if found == 0:
+                        anames = vec_push(anames, as_ptr(an))
+                        atgts = vec_push(atgts, as_ptr(tgt))
+                elif kind == 0:
+                    # star import binds the target's direct exports
+                    ej = 0
+                    while ej < ls.exp_name.len and ls.err == 0:
+                        if as_string(vec_get(ls.exp_file, ej)) == tgt:
+                            local = as_string(vec_get(ls.exp_name, ej))
+                            nd = vec_get(ls.exp_node, ej)
+                            if ls_bound_has(bnames, local) == 0:
+                                bnames = vec_push(bnames, as_ptr(local))
+                                bnodes = vec_push(bnodes, nd)
+                            else:
+                                ls = ls_check_binding(ls, path, bnames, bnodes, local, nd)
+                        ej = ej + 1
+            ii = ii + 1
+        # selective imports (`from target import name as local`)
+        ni = 0
+        while ni < ls.nb_tgt.len and ls.err == 0:
+            if as_string(vec_get(ls.nb_src, ni)) == path:
+                tgt = as_string(vec_get(ls.nb_tgt, ni))
+                orig = as_string(vec_get(ls.nb_orig, ni))
+                local = as_string(vec_get(ls.nb_spell, ni))
+                nd = ls_find_export_node(ls, tgt, orig)
+                if nd == -1:
+                    msg = "module '" + tgt + "' has no top-level name '" + orig + "'"
+                    ls = ls_resolve_fail(ls, path, msg)
+                elif ls_bound_has(bnames, local) == 0:
+                    bnames = vec_push(bnames, as_ptr(local))
+                    bnodes = vec_push(bnodes, nd)
+                else:
+                    ls = ls_check_binding(ls, path, bnames, bnodes, local, nd)
+            ni = ni + 1
+        fi = fi + 1
+    return ls
+
 def load_program(path: string) -> LoadState:
     ls = load_new()
     ls = load_file(ls, path)
     ls.p.root = ls.root
+    if ls.err == 0:
+        ls = ls_resolve_check(ls)
     if ls.err == 0:
         ls = ls_mark_hidden(ls)
         ls = ls_resolve_walk(ls, ls.root)

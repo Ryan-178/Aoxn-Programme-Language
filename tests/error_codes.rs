@@ -246,6 +246,46 @@ fn resolve_error_is_e_resolve_001() {
     assert_eq!(codes, vec!["E_RESOLVE_001"]);
 }
 
+/// Identical-signature `extern def` declarations from two imported modules
+/// are one C symbol (no E_RESOLVE_001); a differing signature is a conflict.
+/// Also pins that stdlib.ax + os.ax no longer collide on `getenv`.
+#[test]
+fn extern_dedup_and_getenv_stdlib_resolution() {
+    let s = Scratch::new("extern-dedup");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let stdlib = root.join("stdlib");
+    let stdlib_s = stdlib.to_string_lossy().into_owned();
+    let envs = [("AOXN_STDLIB", stdlib_s.as_str())];
+
+    s.write("a.ax", "extern def dedup_fn(x: int) -> int\n");
+    s.write("b_same.ax", "extern def dedup_fn(n: int) -> int\n");
+    s.write("b_diff.ax", "extern def dedup_fn(n: string) -> string\n");
+    let ok = s.write(
+        "ok.ax",
+        "import * from \"a.ax\"\nimport * from \"b_same.ax\"\n\ndef main() -> int:\n    return dedup_fn(1)\n",
+    );
+    let (status, codes, err) = probe(&ok, &["check"], &envs);
+    assert_eq!(status, 0, "identical externs must merge: {err}");
+    assert!(codes.is_empty(), "{err}");
+
+    let bad = s.write(
+        "bad.ax",
+        "import * from \"a.ax\"\nimport * from \"b_diff.ax\"\n\ndef main() -> int:\n    return 0\n",
+    );
+    let (status, codes, err) = probe(&bad, &["check"], &envs);
+    assert_eq!(status, 1, "differing extern signatures must conflict: {err}");
+    assert_eq!(codes, vec!["E_RESOLVE_001"], "{err}");
+    assert!(err.contains("comes from two modules"), "{err}");
+
+    let os = s.write(
+        "os_ok.ax",
+        "import * from \"stdlib/stdlib.ax\"\nimport * from \"stdlib/os.ax\"\n\ndef main() -> int:\n    if os_getenv(\"PATH\") == \"\":\n        return 1\n    return 0\n",
+    );
+    let (status, codes, err) = probe(&os, &["check"], &envs);
+    assert_eq!(status, 0, "stdlib + os must resolve getenv: {err}");
+    assert!(codes.is_empty(), "{err}");
+}
+
 #[test]
 fn missing_file_is_an_io_error_with_documented_code() {
     let s = Scratch::new("io");

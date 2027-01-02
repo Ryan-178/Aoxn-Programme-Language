@@ -222,7 +222,14 @@ stage 3  CI keeps the fixed point green: stage2 builds axonc.ax, outputs match
 Progress: **stages 1–3 are complete** — the lexer (`selfhost/lexer.ax`), the
 parser (`selfhost/parser.ax`) and the type checker (`selfhost/typecheck.ax`,
 with generic monomorphization) run green in CI, including a full check of
-`stdlib.ax`. Multi-file imports are resolved in Aoxn too (`selfhost/load.ax`).
+`stdlib.ax`. Multi-file imports are resolved in Aoxn too (`selfhost/load.ax`),
+including the resolve-stage checks mirrored from `src/resolve.rs`
+(`E_RESOLVE_001`: missing selective-import names, duplicate module aliases,
+same-named symbols from two modules, and differing-signature `extern def`
+redeclarations; identical-signature externs from different modules merge).
+The selfhost compiler still does not emit the Rust-only `E_ASSET_001` (CSS
+asset pipeline) or `E_RESOLVE`'s package-manager-specific diagnostics; those
+are documented as Rust-side features in `docs/spec.md`.
 Stage 4: `selfhost/codegen.ax` emits native objects for int/float/bool/string
 and struct programs through LLVM-C (print/len/str, f-strings, value-semantics
 structs), and `selfhost/driver.ax` closes the loop — source file -> executable
