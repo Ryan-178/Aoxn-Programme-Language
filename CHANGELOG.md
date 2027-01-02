@@ -3,6 +3,88 @@
 Notable changes to the Aoxn compiler and language. Aoxn follows semver-ish
 minor bumps while pre-1.0: each minor version is a language milestone.
 
+## [0.58.0-snapshot-1] - 2027-01-02
+
+**Aoxn 0.58.0-snapshot-1** is a pre-release snapshot on top of the stable
+0.57.1 release (`v0.57.1` remains the latest stable release; this is NOT a
+stable release). The compiler version is 0.58.0 and the tag is
+`v0.58.0-snapshot-1`; the minor jump was chosen because typed-hole bottom
+divergence changes an observable all-paths-return acceptance rule. `v0.56.0`
+and `v0.57.0` tags remain untouched. License stays MITNC-1.1.
+
+- **Windows selfhost P0 fixed (PR #59)** — `selfhost/cli.ax` no longer calls
+  POSIX `opendir`/`readdir`/`closedir` on Windows (Win32
+  `GetFileAttributesA`/`FindFirstFileA`/`FindNextFileA`/`FindClose` path;
+  `INVALID_FILE_ATTRIBUTES` is not treated as a directory). The generated
+  selfhost test driver escapes import paths with `/`, the loader treats Windows
+  drive paths (`D:/...`) as absolute instead of joining them under
+  `target/cache`, and cached executables are copied as bytes on Windows rather
+  than shelling out to `cmd.exe copy` with POSIX quotes (which polluted CLI
+  stdout). Windows `classes_traits::stage2_selfhost_supports_traits_and_impls`
+  and the full Windows `cargo test -p aoxn --locked` job pass.
+- **Typed-hole bottom propagation unified (PR #60)** — `src/typecheck.rs` and
+  `selfhost/typecheck.ax` treat a built-in `todo(...)` as a bottom value that
+  necessarily diverges when evaluated: strict operands, call arguments,
+  receiver/index/field/slice/cast/container operands propagate divergence;
+  `and`/`or` propagate only when the statically known side forces evaluation
+  (`true and todo`, `false or todo`); `if`/match propagate when the condition
+  diverges or every arm diverges; a single `if c: todo(...)` arm without
+  `else` is still rejected as not all paths returning. Statements after a hole
+  remain reachable; all-paths-return accepts necessarily-diverging tails.
+  Spec, README strictness notes and the Rust+selfhost typed-hole test matrix
+  are updated.
+- **Silent Python skips removed (PR #61)** — `tests/itertools.rs` and
+  `tests/net.rs` now panic with a clear message when `python`/`python3` is
+  unavailable or fails instead of printing "skipping" and returning green.
+- **Docs/version consistency (PR #62)** — removed all 67 stale `unreleased`
+  markers from `docs/spec.md` (now `v0.56.0`, with anchors updated), removed
+  stale `snapshot-6`/0.56.0 baseline wording from `README.md`/`SECURITY.md`,
+  made `tests/selfhost_cli.rs` and `tools/test_install_linux.py` derive the
+  version dynamically, and added `tests/version_consistency.rs` asserting
+  `Cargo.toml` == `crates/aoxn-pkg` == `Cargo.lock` == selfhost
+  `cli_version()` == README/SECURITY/spec/AGENTS (CRLF-normalized for Windows).
+- **Error-code tail (PR #63)** — split the raw-`fn` capturing-lambda boundary
+  into `E_TYPE_014` on both Rust and selfhost (previously selfhost emitted
+  `E_TYPE_002`); `E_TYPE_008` is now narrowly lambda parameter inference (plus
+  unreachable selfhost malformed-AST guards). Real CLI probes added for both
+  drivers. `E_CODEGEN_001`/`E_INTERNAL_001` have no known source fixture and
+  remain explicitly constructed-only; `E_ASSET_001`/pkg diagnostics are
+  documented as Rust-only.
+- **Pkg feature gate verifiable + static guard (PR #64)** — `tests/tooling_contract.rs`
+  asserts `aoxn-pkg` is optional behind default feature `pkg`, all `aoxn_pkg::`
+  calls in `src/main.rs` are under `#[cfg(feature = "pkg")]`, and the disabled
+  path routes to `pkg_disabled()`. `cargo build -p aoxn --locked
+  --no-default-features` succeeds and `cargo tree -p aoxn --locked
+  --no-default-features` is a single line (96 lines with default features).
+- **Known issues documented (PR #65)** — `AGENTS.md` Known issues now records
+  the Windows selfhost root cause/fix, non-ASCII path limitation, selfhost
+  resolve wording/path differences, error-code coverage limits,
+  Rust-only diagnostics, local gcc-wrapper caveat, and required connector
+  workflow edits; `docs/spec.md` and `docs/selfhost.md` align.
+- **Repository gates + release test gate (PR #66; workflow files committed via
+  the GitHub connector because the local OAuth token lacks `workflow` scope)** —
+  `main` ruleset `27045598` now requires the five CI contexts (`windows`,
+  `linux (ubuntu-22.04)`, `linux (ubuntu-24.04)`, `linux (ubuntu-24.04-arm)`,
+  `macos`). `ci.yml` adds `--no-fail-fast` and `AOXN_TEST_REQUIRE_CLANG=1` to
+  compiler test steps plus a `--no-default-features` build/`cargo tree`
+  verification in the Windows, Linux and macOS jobs. `release.yml` adds a
+  `windows-latest` `test` job (`cargo test -p aoxn --locked --no-fail-fast`
+  with clang required, plus `aoxn-pkg` tests) that `build` depends on, and
+  explicitly builds packaging with `--features pkg`.
+- **Validation** — PR #59–#66 CI runs were all green across the five required
+  jobs (Windows with real clang, three Linux runners, macOS). On the
+  `v0.58.0-snapshot-1` commit locally (2027-01-02, Linux VM, clang supplied by
+  a gcc-forwarding wrapper — not real clang): full
+  `cargo test --locked --no-fail-fast` passed **590 tests, 0 failed, 0 ignored
+  across 57 test binaries** (`pipeline` 263, `tooling_contract` 9,
+  `selfhost_cli` 9, `error_codes` 23, `typed_holes` 5, `deny_warnings` 3,
+  `selfhost_error_codes` 3, `version_consistency` 1, `itertools` 2, `net` 3,
+  `classes_traits` 13, `rust_interop` 13); `cargo test -p aoxn-pkg --locked`
+  passed 116; `tools/test_install_linux.py` passed 13; `tools/check_doc_links.py`
+  reported missing-path=0 (command-drift=36 pre-existing warnings); the
+  no-default-features build and 1-line tree passed. The release workflow's new
+  Windows test job runs on this tag.
+
 ## [0.57.1] - 2027-01-02
 
 **Aoxn 0.57.1** is a correctness and packaging release on top of 0.57.0. It

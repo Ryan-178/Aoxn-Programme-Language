@@ -18,15 +18,20 @@ emitting backend is the only backend (history:
 
 - **This repo IS the compiler.** Rust workspace: root `aoxn` crate +
   `crates/aoxn-pkg` (package manager). Language sources use the `.ax` extension.
-- **Current state:** compiler version 0.57.1, released as `v0.57.1` (2027-01-02).
-  On top of the 0.56.0 language baseline and 0.57.0 fixes, 0.57.1 merges
-  identical-signature cross-module `extern def` declarations (fixing the stdlib
-  `getenv` conflict), adds selfhost resolve checks (`E_RESOLVE_001`), splits
-  `E_TYPE_008` into `E_TYPE_009`–`E_TYPE_013`, keeps statements after typed
-  holes reachable, and feature-gates `aoxn-pkg` behind the default `pkg`
-  feature (`--no-default-features` is dependency-free). See
-  [`CHANGELOG.md`](CHANGELOG.md) for the current entry and
-  [`docs/language-gaps.md`](docs/language-gaps.md) for the gap list.
+- **Current state:** compiler version 0.58.0, released as pre-release tag
+  `v0.58.0-snapshot-1` (2027-01-02); `v0.57.1` remains the latest stable
+  release. On top of the 0.56.0 language baseline and 0.57.x fixes,
+  0.58.0-snapshot-1 fixes Windows selfhost linking/directory traversal/cache
+  copy/absolute-drive imports (PR #59), unifies typed-hole bottom propagation
+  in all-paths-return checks on Rust and selfhost (PR #60), hard-fails missing
+  Python test prerequisites (PR #61), syncs stale docs/version headers with a
+  version-consistency test (PR #62), splits the lambda capture boundary into
+  `E_TYPE_014` (PR #63), guards the optional `pkg` feature statically (PR #64),
+  documents real limitations (PR #65), and adds CI/release gates via the
+  GitHub connector (PR #66: no-fail-fast, required clang, no-default-features
+  verification, Windows release test job). See [`CHANGELOG.md`](CHANGELOG.md)
+  for the current entry and [`docs/language-gaps.md`](docs/language-gaps.md)
+  for the gap list.
 - **Platforms:** Windows x86_64 is first-class; Linux x86_64 is supported
   (v0.46.0, including a rewritten X11 UI backend); a macOS core port is under
   validation — do not claim native macOS success without runtime evidence.
@@ -336,12 +341,15 @@ FFI/conservative-scan boundaries. Details: [`docs/gc-notes.md`](docs/gc-notes.md
   selfhost explicitly refuses CSS assets and `pkg` commands. `E_TYPE_008` is
   lambda parameter inference in the Rust CLI; selfhost additionally uses it for
   internal malformed-AST guards that user source cannot reach.
-- **Workflow patch pending `workflow` scope:** `ci.yml` changes
+- **Workflow edits need the GitHub connector, not the local git token:** the
+  local OAuth token lacks the `workflow` scope, so `ci.yml`/`release.yml`
+  changes cannot be pushed with git. The 0.58.0-snapshot-1 gate changes
   (`AOXN_TEST_REQUIRE_CLANG=1` on compiler test steps, `--no-fail-fast`, the
-  `--no-default-features` build/tree verification) and the `release.yml` test
-  gate before packaging are saved outside the repository
-  (`workflow-gates.patch`) because the local OAuth token lacks the `workflow`
-  scope. Until they land, CI runs the repository workflows unchanged.
+  `--no-default-features` build/tree verification in all three platform jobs,
+  and the Windows `release.yml` test job before packaging) were committed via
+  the GitHub connector (`mcp__github_oauth__create_or_update_file`) in PR #66
+  and merged. Use the connector for future workflow edits or keep the patch
+  in a PR body if the connector is unavailable.
 - Local Linux validation in the dev VM may use a gcc-backed clang wrapper
   because LLVM/clang is not installed; that is not equivalent to real
   clang/LLVM evidence. CI runners install real clang.

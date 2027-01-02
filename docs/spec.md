@@ -1,4 +1,4 @@
-# Aoxn Language Specification (v0.57.1)
+# Aoxn Language Specification (v0.58.0)
 
 Aoxn is an AI-native, statically typed, ahead-of-time compiled language with a
 Python-style syntax. Design goals: minimal syntax, explicit semantics, native
