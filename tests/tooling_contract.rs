@@ -469,38 +469,26 @@ const KNOWN_STAGES: &[&str] = &[
     "lex", "parse", "type", "resolve", "codegen", "internal", "link", "io", "asset", "cc",
 ];
 
-/// Warning code tags accepted today; `W002` is reserved for the next lint.
+/// Warning code tags accepted today (`W001` unused binding, `W002` typed hole).
 const WARNING_CODES: &[&str] = &["W001", "W002"];
 
-/// Documented error code table.
-///
-/// NOTE: the error-code branch that attaches stable `E_*` tags to compiler
-/// diagnostics has not landed on this main yet; on that branch most errors
-/// serialize `"code": null` and the membership checks below fail by design.
-/// The ranges below are the expected table to align once that branch merges:
-/// lexer `E_LEX_001..009`, parser `E_PARSE_001..009`, typecheck
-/// `E_TYPE_001..010`, plus one tag each for codegen/link/io/asset/cc/
-/// internal/resolve. If the merged branch numbers these differently, this
-/// slice is the single place to realign.
+/// Documented error code table (`docs/spec.md` → Error codes).
 const DOCUMENTED_ERROR_CODES: &[&str] = &[
-    "E_LEX_001", "E_LEX_002", "E_LEX_003", "E_LEX_004", "E_LEX_005",
-    "E_LEX_006", "E_LEX_007", "E_LEX_008", "E_LEX_009",
-    "E_PARSE_001", "E_PARSE_002", "E_PARSE_003", "E_PARSE_004", "E_PARSE_005",
-    "E_PARSE_006", "E_PARSE_007", "E_PARSE_008", "E_PARSE_009",
-    "E_TYPE_001", "E_TYPE_002", "E_TYPE_003", "E_TYPE_004", "E_TYPE_005",
-    "E_TYPE_006", "E_TYPE_007", "E_TYPE_008", "E_TYPE_009", "E_TYPE_010",
-    "E_CODEGEN_001", "E_LINK_001", "E_IO_001", "E_ASSET_001", "E_CC_001",
-    "E_INTERNAL_001", "E_RESOLVE_001",
+    "E_LEX_001", "E_PARSE_001",
+    "E_TYPE_001", "E_TYPE_002", "E_TYPE_003", "E_TYPE_004",
+    "E_TYPE_005", "E_TYPE_006", "E_TYPE_007", "E_TYPE_008",
+    "E_RESOLVE_001", "E_CODEGEN_001", "E_LINK_001", "E_IO_001",
+    "E_ASSET_001", "E_CC_001", "E_INTERNAL_001",
 ];
 
-/// `E_<PREFIX>_<NNN>` → the stage token that prefix corresponds to. Tags with
-/// no direct stage in the eight-token set (`E_CODEGEN_`, `E_RESOLVE_`) return
-/// `None` and are only checked for membership in the documented set.
+/// `E_<PREFIX>_<NNN>` → the stage token that prefix corresponds to.
 fn code_prefix_stage(code: &str) -> Option<&'static str> {
     match code {
         c if c.starts_with("E_LEX_") => Some("lex"),
         c if c.starts_with("E_PARSE_") => Some("parse"),
         c if c.starts_with("E_TYPE_") => Some("type"),
+        c if c.starts_with("E_RESOLVE_") => Some("resolve"),
+        c if c.starts_with("E_CODEGEN_") => Some("codegen"),
         c if c.starts_with("E_INTERNAL_") => Some("internal"),
         c if c.starts_with("E_LINK_") => Some("link"),
         c if c.starts_with("E_IO_") => Some("io"),
@@ -1020,27 +1008,13 @@ fn expect_code(actual: i32, expected: i32, violations: &mut Vec<String>, what: &
     }
 }
 
-/// Per-CLI behavioral profile. The Rust reference CLI is the strict contract;
-/// the self-hosted stages keep two documented gaps that this test does not
-/// pin until the selfhost catches up.
-struct Profile {
-    /// Usage-error help banner must stay off stdout. The self-hosted CLI prints
-    /// the help page to stdout after the one-line `error:` on stderr.
-    usage_stdout_empty: bool,
-    /// A `symbols` failure must emit the JSON report document. The self-hosted
-    /// CLI currently emits a plain `error: ...` line instead.
-    symbols_failure_json: bool,
-}
-
-const RUST_PROFILE: Profile = Profile { usage_stdout_empty: true, symbols_failure_json: true };
-const SELFHOST_PROFILE: Profile = Profile { usage_stdout_empty: false, symbols_failure_json: false };
-
-/// Drive the full check/c/symbols matrix for one CLI binary.
+/// Drive the full check/c/symbols matrix for one CLI binary. The Rust
+/// reference CLI and both self-hosted stages satisfy the same strict contract
+/// (no per-CLI relaxations).
 fn run_contract_matrix(
     ctx: &Ctx,
     exe: &Path,
     label: &str,
-    profile: &Profile,
     violations: &mut Vec<String>,
 ) {
     // --- check, success, --json: report on stderr, stdout empty -------------
@@ -1173,23 +1147,16 @@ fn run_contract_matrix(
     if !out.is_empty() {
         violations.push(format!("{label} symbols parse.ax: stdout must be empty on failure, got {out:?}"));
     }
-    if profile.symbols_failure_json {
-        let report = report_from(&err, violations, &format!("{label} symbols parse.ax --json"));
-        if report.ok {
-            violations.push(format!("{label} symbols parse.ax: report ok=true, expected false"));
-        }
-    } else {
-        if err.trim().is_empty() {
-            violations.push(format!("{label} symbols parse.ax: stderr must carry the failure"));
-        }
-        assert_stderr_is_prose(&err, violations, &format!("{label} symbols parse.ax"));
+    let report = report_from(&err, violations, &format!("{label} symbols parse.ax --json"));
+    if report.ok {
+        violations.push(format!("{label} symbols parse.ax: report ok=true, expected false"));
     }
 
     // --- usage errors: exit 2, prose (no JSON report document) --------------
     for cmd in ["check", "c", "symbols"] {
         let (code, out, err) = ctx.invoke(exe, &[cmd]);
         expect_code(code, 2, violations, &format!("{label} {cmd} (usage)"));
-        if profile.usage_stdout_empty && !out.is_empty() {
+        if !out.is_empty() {
             violations.push(format!("{label} {cmd} usage: stdout must be empty, got {out:?}"));
         }
         if err.trim().is_empty() {
@@ -1270,7 +1237,7 @@ fn rust_cli_report_symbols_schema_and_streams() {
     write_fixtures(&scratch);
     let ctx = Ctx::new(&scratch, None);
     let mut violations = Vec::new();
-    run_contract_matrix(&ctx, Path::new(AOXN), "rust-cli", &RUST_PROFILE, &mut violations);
+    run_contract_matrix(&ctx, Path::new(AOXN), "rust-cli", &mut violations);
     assert!(
         violations.is_empty(),
         "Rust CLI contract violations:\n- {}",
@@ -1306,8 +1273,8 @@ fn selfhost_stage1_stage2_match_the_same_contract() {
     assert!(stage2.exists(), "selfhost build must produce a second CLI");
 
     let mut violations = Vec::new();
-    run_contract_matrix(&ctx, &stage1, "stage1", &SELFHOST_PROFILE, &mut violations);
-    run_contract_matrix(&ctx, &stage2, "stage2", &SELFHOST_PROFILE, &mut violations);
+    run_contract_matrix(&ctx, &stage1, "stage1", &mut violations);
+    run_contract_matrix(&ctx, &stage2, "stage2", &mut violations);
 
     // The self-hosted emitter must match the Rust reference byte-for-byte on
     // the common subset, same as the rest of the parity suite.
