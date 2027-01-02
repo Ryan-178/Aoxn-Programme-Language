@@ -1292,3 +1292,45 @@ fn selfhost_stage1_stage2_match_the_same_contract() {
         violations.join("\n- ")
     );
 }
+
+/// Static guard for the optional `aoxn-pkg` dependency: the manifest must keep
+/// it behind the default `pkg` feature and every `aoxn_pkg::` call in the CLI
+/// must sit directly under `#[cfg(feature = "pkg")]`, with a clear
+/// `pkg_disabled` path when compiled with `--no-default-features`.
+#[test]
+fn pkg_feature_gate_is_optional_and_references_are_guarded() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        manifest.contains("aoxn-pkg = { path = \"crates/aoxn-pkg\", optional = true }"),
+        "aoxn-pkg must remain an optional dependency"
+    );
+    assert!(manifest.contains("default = [\"pkg\"]"), "pkg feature must be enabled by default");
+    assert!(manifest.contains("pkg = [\"dep:aoxn-pkg\"]"), "pkg feature must map to dep:aoxn-pkg");
+
+    let main_rs = std::fs::read_to_string(root.join("src/main.rs")).expect("read src/main.rs");
+    let lines: Vec<&str> = main_rs.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.contains("aoxn_pkg::") {
+            continue;
+        }
+        // A multi-line match arm can span several lines between its cfg
+        // attribute and the arm body; the nearest preceding #[cfg] decides.
+        let guarded = lines[..i]
+            .iter()
+            .rev()
+            .find(|l| l.trim().starts_with("#[cfg"))
+            .map(|l| l.contains("#[cfg(feature = \"pkg\")]"))
+            .unwrap_or(false);
+        assert!(
+            guarded,
+            "src/main.rs:{} references aoxn_pkg:: without an immediately enclosing #[cfg(feature = \"pkg\")]: {}",
+            i + 1,
+            line.trim()
+        );
+    }
+    assert!(
+        main_rs.contains("#[cfg(not(feature = \"pkg\"))]") && main_rs.contains("fn pkg_disabled()"),
+        "a --no-default-features build must route package commands to pkg_disabled()"
+    );
+}
