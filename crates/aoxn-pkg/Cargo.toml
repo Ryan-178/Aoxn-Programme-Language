@@ -1,6 +1,6 @@
 [package]
 name = "aoxn-pkg"
-version = "0.56.0"
+version = "0.57.0"
 edition = "2021"
 description = "Aoxn package manager (aoxn pkg / aoxn add / ...)"
 license = "LicenseRef-MITNC-1.1"

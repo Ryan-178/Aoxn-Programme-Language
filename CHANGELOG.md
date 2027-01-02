@@ -3,6 +3,76 @@
 Notable changes to the Aoxn compiler and language. Aoxn follows semver-ish
 minor bumps while pre-1.0: each minor version is a language milestone.
 
+## [0.57.0] - 2027-01-02
+
+**Aoxn 0.57.0** is a correctness and tooling release on top of the 0.56.0
+language baseline. It addresses the follow-up review of #41–#47; the `v0.56.0`
+tag remains at `509ab9b` and was not moved.
+
+- **Explicit error codes at every emission site (A, PRs #48/#49)** — removed
+  `classify_error` / `classify_type` message-keyword classification from
+  `src/lib.rs` and the keyword guessing functions (`cli_code_for`,
+  `cli_type_code`, `cli_str_contains`) from `selfhost/cli.ax`. `Diag::at` now
+  requires an explicit `code`, and each selfhost pipeline state
+  (`LexState`/`PState`/`LoadState`/`CState`/`Gen`/`DriverState`) carries
+  `err_code` that the CLI forwards verbatim. Fixes the reported misclassifications:
+  method arity errors are `E_TYPE_004`, return-type mismatches are
+  `E_TYPE_002`, and `int + string` is `E_TYPE_002` with the message naming both
+  operand types (`cannot concatenate int with string`). `docs/spec.md` documents
+  that emission sites carry stable codes while message text is not stable.
+  Tests: `tests/error_codes.rs` (19 cases incl. the three regressions and a
+  static no-classifier assertion), `tests/selfhost_error_codes.rs` (Rust vs
+  stage1 differential across 9 fixtures plus the io case). Known gap: the
+  selfhost loader does not implement the resolve pass, so `E_RESOLVE_001`
+  remains Rust-only; `E_ASSET_001` is a Rust-side stage1 feature.
+- **Typed holes: builtin identity and bottom/reachability semantics (D, PR #50)**
+  — the built-in `todo` is now identified by builtin identity rather than by
+  name lookup: a user `def todo`, generic, struct/enum/trait or local binding
+  named `todo` is an ordinary callable (no `W002`, no trap, does not satisfy
+  return paths). Built-in `todo` in statement, `let` initializer or assignment
+  RHS is a bottom path: it satisfies all-paths-return, and a following
+  statement is rejected as unreachable with `E_TYPE_005`
+  (`unreachable statement after 'return' or a typed hole`). Codegen keys off
+  recorded hole types/nodes instead of the name `"todo"`. Docs updated in
+  `docs/spec.md` and `README.md` (EN/ZH); `tests/typed_holes.rs` covers
+  assignment and user-defined `todo` across both drivers.
+- **Test honesty and `selfhost_cli` split (B, PR #51)** — missing clang is now
+  an unconditional failure instead of a silent skip across the test suite
+  (`aoxn_test::need_clang`, `tooling_contract`, `selfhost_cli`, and 30 test
+  files using `find_clang()` guards). The 332 s single-test `selfhost_cli` was
+  split into eight focused `#[test]`s sharing one `OnceLock` stage1/stage2
+  fixture with isolated scratch/cache directories; locally it runs in ~179 s.
+  The three bare `cargo test -p aoxn --locked` CI steps still do not set
+  `AOXN_TEST_REQUIRE_CLANG=1` because the OAuth token lacked `workflow` scope
+  when this landed; the tests themselves no longer depend on that variable.
+- **`--deny-warnings` / `-Werror` (C, PR #52)** — both the Rust and selfhost
+  CLIs accept `--deny-warnings` (alias `-Werror`) on `check`, `c`, `build`,
+  `run` and `test`: any warning exits `1`; with `--json` the report sets
+  `"ok": false` while keeping `errors: []` and warning entries with
+  `"severity": "warning"` and their `W001`/`W002` codes; plain output adds
+  `error: warnings treated as errors (--deny-warnings)`. Under deny, `c` does
+  not print C, `build`/`run` bypass the cache and do not publish/execute, and
+  `test` fails. Docs: `docs/spec.md`, `README.md`; tests:
+  `tests/deny_warnings.rs` (3 cases).
+- **Dependency wording aligned with `cargo tree` (E, PR #52)** — README
+  (EN/ZH) and `AGENTS.md` now state that the compiler library `src/` has zero
+  external Rust crates, while the `aoxn` binary links `aoxn-pkg`
+  (clap/serde/pubgrub and locked transitive dependencies); `cargo tree -p aoxn`
+  is not dependency-free.
+- **Release 0.57.0 (F)** — version bumped in `Cargo.toml`, `Cargo.lock`,
+  `crates/aoxn-pkg/Cargo.toml`, `selfhost/cli.ax` (`version`), version
+  assertions/tests and release notes. Release artifacts are built by
+  `.github/workflows/release.yml` on tag `v0.57.0`: Windows installer
+  `Aoxn-0.57.0-Setup.exe`, SHA-256 files and `SHA256SUMS.txt`. See
+  `docs/releases/v0.57.0.md`.
+- **Known baseline issue (not introduced by 0.57.0)** — `stdlib/stdlib.ax`
+  declares `extern def getenv(name: string) -> string` while `stdlib/os.ax`
+  declares `extern def getenv(name: string) -> int`; importing both surfaces
+  `E_RESOLVE_001: name 'getenv' comes from two modules`. Tests hitting it
+  (`json_fileio`, `osglob`, `shutil`, `linux_abi`, `stdlib_defect_pins`,
+  `stdlib_perf_pins`, `linux_sdks`) fail on 0.56.0 as well and remain to be
+  fixed in the stdlib.
+
 ## [0.56.0] - 2027-01-02
 
 **Aoxn 0.56.0** is the first stable release since `0.55.0-snapshot-6`. It rolls
