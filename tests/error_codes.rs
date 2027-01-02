@@ -35,6 +35,7 @@ const VALID_CODES: &[&str] = &[
     "E_TYPE_011",
     "E_TYPE_012",
     "E_TYPE_013",
+    "E_TYPE_014",
     "E_RESOLVE_001",
     "E_CODEGEN_001",
     "E_LINK_001",
@@ -233,15 +234,29 @@ fn trait_impl_contract_is_e_type_007() {
     assert_eq!(codes, vec!["E_TYPE_007"]);
 }
 
-/// E_TYPE_008 — residual lambda/capture edge: a lambda whose parameter type
+/// E_TYPE_008 — lambda parameter inference: a lambda whose parameter type
 /// cannot be inferred without a target callable type.
 #[test]
-fn other_type_edge_is_e_type_008() {
+fn lambda_inference_is_e_type_008() {
     let s = Scratch::new("type008");
     let f = s.write("lambda.ax", "def main() -> int:\n    f = lambda x: x\n    return 0\n");
     let (status, codes, err) = probe(&f, &["check"], &[]);
     assert_eq!(status, 1, "stderr: {err}");
     assert_eq!(codes, vec!["E_TYPE_008"], "stderr: {err}");
+}
+
+/// E_TYPE_014 — lambda / fn-pointer boundary: a capturing lambda cannot be
+/// assigned to a raw `fn(...) -> ...` type (it needs a `closure` target).
+#[test]
+fn capturing_lambda_raw_fn_is_e_type_014() {
+    let s = Scratch::new("type014");
+    let f = s.write(
+        "lambda_capture.ax",
+        "def main() -> int:\n    k = 1\n    f: fn(int) -> int = lambda x: x + k\n    return f(2) - 3\n",
+    );
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_TYPE_014"], "stderr: {err}");
 }
 
 /// E_TYPE_009..E_TYPE_013 — the old E_TYPE_008 OTHER bucket is split into
@@ -494,6 +509,7 @@ fn every_documented_code_is_covered() {
         "E_TYPE_001", "E_TYPE_002", "E_TYPE_003", "E_TYPE_004",
         "E_TYPE_005", "E_TYPE_006", "E_TYPE_007", "E_TYPE_008",
         "E_TYPE_009", "E_TYPE_010", "E_TYPE_011", "E_TYPE_012", "E_TYPE_013",
+        "E_TYPE_014",
         "E_RESOLVE_001", "E_IO_001", "E_LINK_001", "E_CC_001",
         "E_ASSET_001",
     ];
