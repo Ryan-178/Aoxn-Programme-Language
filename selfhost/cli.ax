@@ -512,12 +512,39 @@ def cli_shq(s: string) -> string:
     out = out + "'"
     return out
 
-# Publish a cached executable to the `-o` output (mirrors src/main.rs
-# `publish_from_cache`). `cp` preserves the source's executable mode, which a
-# fresh fopen/wb copy would drop.
+# Binary file copy used to publish cached executables. POSIX `cp` preserves
+# the source's executable mode, which a fresh fopen/wb copy would drop; on
+# Windows there is no executable bit and a shell `copy` would print to the
+# CLI's stdout (and the POSIX single-quote quoting is not cmd.exe syntax), so
+# copy bytes directly through the CRT.
 def cli_copy_file(src: string, dst: string) -> int:
     if target_os() == "windows":
-        return system("copy /Y " + cli_shq(src) + " " + cli_shq(dst))
+        fin = fopen(src, "rb")
+        if fin == 0:
+            return 1
+        fseek(fin, 0, 2)
+        size = ftell(fin)
+        fseek(fin, 0, 0)
+        buf = malloc(size + 1)
+        if buf == 0:
+            fclose(fin)
+            return 1
+        got = fread(buf, 1, size, fin)
+        fclose(fin)
+        if got != size:
+            free(buf)
+            return 1
+        remove(dst)
+        fout = fopen(dst, "wb")
+        if fout == 0:
+            free(buf)
+            return 1
+        wrote = fwrite(buf, 1, size, fout)
+        fclose(fout)
+        free(buf)
+        if wrote != size:
+            return 1
+        return 0
     return system("cp -- " + cli_shq(src) + " " + cli_shq(dst))
 
 # ---- commands ----
