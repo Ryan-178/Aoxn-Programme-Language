@@ -6,9 +6,11 @@
 //! runs. Codes are attached explicitly at each emission point — there is no
 //! message-keyword classifier to pin against, so these tests drive the
 //! compiled `aoxn` binary with minimal substring/shape assertions (no JSON
-//! parser), matching the rest of the contract tests, and construct the
-//! backend-stage codes directly through the public `Diag` API where a fixture
-//! cannot reach that stage from user source.
+//! parser), matching the rest of the contract tests. Asset errors are probed
+//! through the real CLI (a stylesheet with a missing/circular @import). The
+//! remaining backend codes (`E_CODEGEN_001`, `E_INTERNAL_001`) have no known
+//! source fixture that reaches them, so they are constructed through the
+//! public `Diag` API and explicitly marked as constructed-only coverage.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -28,6 +30,11 @@ const VALID_CODES: &[&str] = &[
     "E_TYPE_006",
     "E_TYPE_007",
     "E_TYPE_008",
+    "E_TYPE_009",
+    "E_TYPE_010",
+    "E_TYPE_011",
+    "E_TYPE_012",
+    "E_TYPE_013",
     "E_RESOLVE_001",
     "E_CODEGEN_001",
     "E_LINK_001",
@@ -111,7 +118,8 @@ fn probe(file: &PathBuf, extra: &[&str], envs: &[(&str, &str)]) -> (i32, Vec<Str
 }
 
 /// Assert the report built from one constructed diagnostic carries the exact
-/// documented code (used for backend stages a source fixture cannot reach).
+/// documented code (constructed-only coverage for backend stages without a
+/// known source-level CLI probe).
 fn assert_constructed_code(stage: &'static str, code: &'static str) {
     let diag = aoxn::Diag::at(stage, u32::MAX, 1, 1, code, "pinned diagnostic");
     let json = aoxn::report_to_json(&[diag], &[]);
@@ -225,14 +233,56 @@ fn trait_impl_contract_is_e_type_007() {
     assert_eq!(codes, vec!["E_TYPE_007"]);
 }
 
-/// E_TYPE_008 — other type edge: an empty dict literal needs an annotation.
+/// E_TYPE_008 — residual lambda/capture edge: a lambda whose parameter type
+/// cannot be inferred without a target callable type.
 #[test]
 fn other_type_edge_is_e_type_008() {
     let s = Scratch::new("type008");
-    let f = s.write("d.ax", "def main() -> int:\n    d = {}\n    return 0\n");
+    let f = s.write("lambda.ax", "def main() -> int:\n    f = lambda x: x\n    return 0\n");
     let (status, codes, err) = probe(&f, &["check"], &[]);
     assert_eq!(status, 1, "stderr: {err}");
-    assert_eq!(codes, vec!["E_TYPE_008"]);
+    assert_eq!(codes, vec!["E_TYPE_008"], "stderr: {err}");
+}
+
+/// E_TYPE_009..E_TYPE_013 — the old E_TYPE_008 OTHER bucket is split into
+/// focused categories: match shape, assignment/addressability, literal/
+/// collection shape, format specifier, and declaration/constraint shape.
+#[test]
+fn refined_type_codes_are_stable() {
+    let cases: [(&str, &str, &str); 5] = [
+        (
+            "match-shape",
+            "enum S:\n    A(x: int)\n    B(y: int)\n\ndef main() -> int:\n    s = S.A(1)\n    match s:\n        case A(a):\n            print(a)\n    return 0\n",
+            "E_TYPE_009",
+        ),
+        (
+            "narrowed-write",
+            "struct P:\n    x: int\n\ndef main() -> int:\n    v: P | None = P(x=1)\n    if v is not None:\n        set_field_int(v, \"x\", 2)\n    return 0\n",
+            "E_TYPE_010",
+        ),
+        (
+            "collection-shape",
+            "def main() -> int:\n    d = {}\n    return 0\n",
+            "E_TYPE_011",
+        ),
+        (
+            "format-spec",
+            "def main() -> int:\n    x = 1.5\n    print(f\"{x:q}\")\n    return 0\n",
+            "E_TYPE_012",
+        ),
+        (
+            "recursive-struct",
+            "struct Node:\n    next: Node\n\ndef main() -> int:\n    return 0\n",
+            "E_TYPE_013",
+        ),
+    ];
+    for (tag, src, want) in cases {
+        let s = Scratch::new(tag);
+        let f = s.write("case.ax", src);
+        let (status, codes, err) = probe(&f, &["check"], &[]);
+        assert_eq!(status, 1, "{tag}: {err}");
+        assert_eq!(codes, vec![want], "{tag}: {err}");
+    }
 }
 
 /// E_RESOLVE_001 — a named import of a name the module does not export.
@@ -353,15 +403,37 @@ fn cc_stage_failure_carries_documented_code() {
     assert_eq!(codes, vec!["E_CC_001"], "stderr: {err}");
 }
 
+/// E_ASSET_001 — real CLI probe: a stylesheet `@import` that does not
+/// resolve is an asset-stage error (not io/parse), and a circular `@import`
+/// too.
+#[test]
+fn asset_failure_is_a_real_cli_probe() {
+    let s = Scratch::new("asset");
+    s.write("style.css", "@import \"./missing.css\";\nbody { color: red; }\n");
+    let f = s.write("main.ax", "import * from \"./style.css\"\n\ndef main() -> int:\n    return 0\n");
+    let (status, codes, err) = probe(&f, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_ASSET_001"], "stderr: {err}");
+    assert!(err.contains("\"stage\":\"asset\""), "stderr: {err}");
+
+    let s2 = Scratch::new("asset-cycle");
+    s2.write("loop.css", "@import \"./loop.css\";\nbody { color: blue; }\n");
+    let f2 = s2.write("main.ax", "import * from \"./loop.css\"\n\ndef main() -> int:\n    return 0\n");
+    let (status, codes, err) = probe(&f2, &["check"], &[]);
+    assert_eq!(status, 1, "stderr: {err}");
+    assert_eq!(codes, vec!["E_ASSET_001"], "stderr: {err}");
+}
+
 // ---------------------------------------------------------------------------
-// Backend stages a source fixture cannot reach: construct through the public
-// `Diag` API and pin the documented code directly.
+// Backend stages without a known CLI source fixture (E_CODEGEN_001,
+// E_INTERNAL_001): construct through the public `Diag` API and pin the
+// documented code directly. This is CONSTRUCTED-ONLY coverage, not a claim
+// that a CLI probe reaches the stage.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn backend_stage_codes_are_documented() {
+fn backend_stage_codes_are_documented_constructed_only() {
     assert_constructed_code("codegen", "E_CODEGEN_001");
-    assert_constructed_code("asset", "E_ASSET_001");
     assert_constructed_code("internal", "E_INTERNAL_001");
 }
 
@@ -433,9 +505,12 @@ fn every_documented_code_is_covered() {
         "E_LEX_001", "E_PARSE_001",
         "E_TYPE_001", "E_TYPE_002", "E_TYPE_003", "E_TYPE_004",
         "E_TYPE_005", "E_TYPE_006", "E_TYPE_007", "E_TYPE_008",
+        "E_TYPE_009", "E_TYPE_010", "E_TYPE_011", "E_TYPE_012", "E_TYPE_013",
         "E_RESOLVE_001", "E_IO_001", "E_LINK_001", "E_CC_001",
+        "E_ASSET_001",
     ];
-    let constructed: Vec<&str> = vec!["E_CODEGEN_001", "E_ASSET_001", "E_INTERNAL_001"];
+    // No known CLI source fixture reaches these two stages: constructed-only.
+    let constructed: Vec<&str> = vec!["E_CODEGEN_001", "E_INTERNAL_001"];
     for code in cli.iter().chain(constructed.iter()) {
         assert!(VALID_CODES.contains(code), "{code} is not documented");
     }
