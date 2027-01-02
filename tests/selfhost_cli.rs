@@ -17,6 +17,35 @@ fn exe_suffix() -> &'static str {
     }
 }
 
+/// Probe that exercises the GC runtime's Aoxn-callable statistics API. It
+/// allocates and drops string/dict churn, forces a collection, and prints the
+/// counters so the test can assert the injected runtime actually collected.
+const GC_PROBE_SRC: &str = r#"
+extern def ax_gc_collect() -> int
+extern def ax_gc_live_blocks() -> int
+extern def ax_gc_allocation_count() -> int
+extern def ax_gc_collection_count() -> int
+
+def churn():
+    i = 0
+    while i < 300:
+        d: dict[string] = {}
+        d["k"] = "item-" + str(i) + "-0123456789abcdef0123456789abcdef"
+        d["j"] = d["k"] + d["k"]
+        i = i + 1
+
+def main() -> int:
+    churn()
+    ax_gc_collect()
+    live0 = ax_gc_live_blocks()
+    churn()
+    live1 = ax_gc_live_blocks()
+    ok = ax_gc_collect()
+    live2 = ax_gc_live_blocks()
+    print("gc", ok, ax_gc_allocation_count(), ax_gc_collection_count(), live0, live1, live2)
+    return 0
+"#;
+
 struct Ctx {
     root: PathBuf,
     dir: PathBuf,
@@ -25,16 +54,25 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn invoke(&self, exe: &Path, args: &[&str]) -> Output {
-        Command::new(exe)
-            .current_dir(&self.dir)
+    fn invoke_env(&self, exe: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(&self.dir)
             .env("PATH", &self.path)
             .env("AOXN_STDLIB", self.root.join("stdlib"))
             .env("AOXN_CACHE_DIR", self.dir.join("cache"))
             .env("AOXN_CLANG", &self.clang)
-            .args(args)
-            .output()
-            .unwrap()
+            // GC injection is part of build identity; default to GC-on and do
+            // not inherit a parent opt-out / alternate-header override.
+            .env_remove("AOXN_NO_GC")
+            .env_remove("AOXN_GC_RUNTIME");
+        for (k, v) in extra {
+            cmd.env(*k, *v);
+        }
+        cmd.args(args).output().unwrap()
+    }
+
+    fn invoke(&self, exe: &Path, args: &[&str]) -> Output {
+        self.invoke_env(exe, args, &[])
     }
 
     fn invoke_no_clang(&self, exe: &Path, args: &[&str]) -> Output {
@@ -44,10 +82,28 @@ impl Ctx {
             .env("AOXN_STDLIB", self.root.join("stdlib"))
             .env("AOXN_CACHE_DIR", self.dir.join("cache"))
             .env_remove("AOXN_CLANG")
+            .env_remove("AOXN_NO_GC")
+            .env_remove("AOXN_GC_RUNTIME")
             .args(args)
             .output()
             .unwrap()
     }
+}
+
+/// Parse the single `gc` diagnostic line emitted by the GC probe:
+/// `gc <ok> <alloc_count> <collection_count> <live0> <live1> <live2>`.
+fn parse_gc_line(stdout: &str) -> (i64, i64, i64, i64, i64, i64) {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("gc "))
+        .expect("gc probe must print a `gc` line");
+    let parts: Vec<i64> = line
+        .split_whitespace()
+        .skip(1)
+        .map(|x| x.parse().expect("gc number"))
+        .collect();
+    assert_eq!(parts.len(), 6, "gc line: {line}");
+    (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
 }
 
 fn status(out: &Output, expected: i32, what: &str) {
@@ -155,6 +211,16 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
     fs::write(
         dir.join("codegen_gap.ax"),
         "def main() -> int:\n    print(\"a\", 1)\n    return 0\n",
+    )
+    .unwrap();
+    // GC probe: churns strings/dicts it drops, then introspects the runtime
+    // through the Aoxn-callable GC API (runtime/README.md). The prototypes are
+    // declared here; the GC header itself reaches clang only as a `-include`
+    // flag, never as C text.
+    fs::write(dir.join("gc_probe.ax"), GC_PROBE_SRC).unwrap();
+    fs::write(
+        dir.join("gc_hello.ax"),
+        "def main() -> int:\n    print(\"hello nogc\")\n    return 0\n",
     )
     .unwrap();
     let expected_c = aoxn::compile_paths_to_c(
@@ -271,6 +337,74 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
             .output()
             .unwrap();
         assert_eq!(out.stdout, rust.stdout);
+
+        // --- GC runtime injection (default GC-on) ---
+        // `check` does not touch clang; the probe introspects the injected
+        // runtime through the Aoxn-callable GC API and must match the Rust
+        // reference byte-for-byte on stdout.
+        let out = ctx.invoke(exe, &["check", "gc_probe.ax"]);
+        status(&out, 0, &format!("{name} check gc_probe.ax"));
+
+        let rust = ctx.invoke(&rust_cli, &["run", "gc_probe.ax"]);
+        let out = ctx.invoke(exe, &["run", "gc_probe.ax"]);
+        status(&out, 0, &format!("{name} run gc_probe.ax"));
+        assert_eq!(
+            out.status.code(),
+            rust.status.code(),
+            "{name} gc probe exit code",
+        );
+        assert_eq!(
+            out.stdout, rust.stdout,
+            "{name} gc probe stdout must match the Rust reference",
+        );
+        let (ok, alloc, coll, live0, live1, live2) =
+            parse_gc_line(&String::from_utf8_lossy(&out.stdout));
+        assert!(alloc > 0, "allocation_count must be > 0, got {alloc}");
+        assert!(coll >= 1, "collection_count must be >= 1, got {coll}");
+        assert_eq!(ok, 1, "ax_gc_collect must return 1 (swept), got {ok}");
+        assert!(
+            live2 < live1,
+            "live blocks must drop after collect: baseline {live0}, churn {live1}, after {live2}",
+        );
+        assert!(
+            live2 <= live0 + 8,
+            "residual live set must stay near baseline: {live0} -> {live2}",
+        );
+
+        // `c` emits the unchanged generated C: the header reaches clang only
+        // as a `-include` flag, so the text must not carry any runtime private
+        // symbol or include, only the program's own extern prototypes.
+        let out = ctx.invoke(exe, &["c", "gc_probe.ax"]);
+        status(&out, 0, &format!("{name} c gc_probe.ax"));
+        let rust = ctx.invoke(&rust_cli, &["c", "gc_probe.ax"]);
+        assert_eq!(
+            out.stdout, rust.stdout,
+            "{name} gc_probe C text must match the Rust reference",
+        );
+        let c_text = String::from_utf8_lossy(&out.stdout);
+        for bad in [
+            "#include",
+            "AX_GC_",
+            "aoxn_gc.h",
+            "ax_gc_raw_malloc",
+            "ax_gc_err_msg",
+        ] {
+            assert!(
+                !c_text.contains(bad),
+                "{name} gc_probe C text must not contain {bad}"
+            );
+        }
+        for sym in [
+            "ax_gc_collect",
+            "ax_gc_live_blocks",
+            "ax_gc_allocation_count",
+            "ax_gc_collection_count",
+        ] {
+            assert!(
+                c_text.contains(sym),
+                "{name} gc_probe C text should keep the program's own extern {sym}"
+            );
+        }
 
         // --- failures ---
         for file in [
@@ -642,6 +776,80 @@ fn selfhost_cli_matches_contract_and_rust_reference() {
     };
     status(&out, 0, "selfhost socket build");
     assert!(dir.join(&sock_exe).is_file());
+
+    // --- AOXN_NO_GC=1 opt-out: the runtime header is not injected ---
+    // Cross-check the Rust reference first: a program referencing GC symbols
+    // must fail to link once the header is absent.
+    let rust = ctx.invoke_env(
+        &rust_cli,
+        &["build", "gc_probe.ax", "-o", &format!("gc_nogc_rust{}", exe_suffix())],
+        &[("AOXN_NO_GC", "1")],
+    );
+    assert_ne!(
+        rust.status.code(),
+        Some(0),
+        "Rust reference: GC probe must fail to link under AOXN_NO_GC=1"
+    );
+
+    for exe in [&stage1, &stage2] {
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+
+        // Program referencing GC symbols: without the injected header the link
+        // fails on undefined `ax_gc_*` references. This proves the opt-out path
+        // really did not inject the runtime (and the cache key distinguishes
+        // GC-on from GC-off builds).
+        let out = ctx.invoke_env(
+            exe,
+            &[
+                "build",
+                "gc_probe.ax",
+                "-o",
+                &format!("gc_nogc_probe{}", exe_suffix()),
+            ],
+            &[("AOXN_NO_GC", "1")],
+        );
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "{name}: GC probe should fail to link under AOXN_NO_GC=1",
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("ax_gc_") || err.contains("undefined") || err.contains("link"),
+            "{name}: NO_GC probe failure message: {err}",
+        );
+
+        // Plain program with no GC externs: the opt-out builds and runs fine.
+        let out = ctx.invoke_env(
+            exe,
+            &[
+                "build",
+                "gc_hello.ax",
+                "-o",
+                &format!("gc_nogc_hello{}", exe_suffix()),
+            ],
+            &[("AOXN_NO_GC", "1")],
+        );
+        status(&out, 0, &format!("{name} NO_GC hello build"));
+        let hello_exe = dir.join(format!("gc_nogc_hello{}", exe_suffix()));
+        let run = Command::new(&hello_exe).output().unwrap();
+        status(&run, 0, "NO_GC hello program");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "hello nogc\n"
+        );
+
+        let out = ctx.invoke_env(
+            exe,
+            &["run", "gc_hello.ax"],
+            &[("AOXN_NO_GC", "1")],
+        );
+        status(&out, 0, &format!("{name} NO_GC hello run"));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "hello nogc\n"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
