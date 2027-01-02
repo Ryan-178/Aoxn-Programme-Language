@@ -4,9 +4,14 @@
 
 ### Scope and reporting
 
-**Compiler 0.56.0; released as `v0.56.0` (2027-01-02).** Fixes target current
-0.56.x. The tree carries the 0.56.0 release (CHANGELOG `[0.56.0]`), which
-includes the snapshot-6 language baseline plus closures/lambdas (`closure(...) -> ...`,
+**Compiler 0.57.0; released as `v0.57.0` (2027-01-02).** Fixes target current
+0.57.x. The tree carries the 0.57.0 release (CHANGELOG `[0.57.0]`), a
+correctness and tooling release on top of the 0.56.0 language baseline: explicit
+error-code emission on every diagnostic site in both drivers (no message-keyword
+classification), typed-hole builtin identity and bottom/reachability semantics,
+`--deny-warnings`/`-Werror`, tests that fail instead of silently skipping when
+clang is missing, and the split `selfhost_cli` suite. The baseline includes the
+snapshot-6 language baseline plus closures/lambdas (`closure(...) -> ...`,
 `lambda`, C2), lazy generators (`generator[T]`, `yield`, `for`, `next`, C3),
 traits/interfaces (`trait`/`impl`, static and dynamic dispatch, C4 residual),
 runtime reflection (`TypeInfo`, `ReflectValue`, dynamic field access, A4),
@@ -252,8 +257,11 @@ ide/src-tauri/audit.toml, not newly endorsed by this update.
 
 ## 中文
 
-编译器 0.56.0，已发布正式版 **v0.56.0**（2027-01-02），修复针对当前 0.56.x；
-树中包含 0.56.0 发布内容（CHANGELOG `[0.56.0]`）：在 snapshot 6 语言基线之上，
+编译器 0.57.0，已发布正式版 **v0.57.0**（2027-01-02），修复针对当前 0.57.x；
+树中包含 0.57.0 发布内容（CHANGELOG `[0.57.0]`），是在 0.56.0 语言基线之上的
+正确性与工具链版本：两端编译器所有错误发出点显式携带错误码（不再按消息关键词
+分类）、类型化空洞的内建身份与 bottom/可达性语义、`--deny-warnings`/`-Werror`、
+测试缺 clang 直接失败而非静默跳过、拆分后的 `selfhost_cli` 套件。该基线在 snapshot 6 语言基线之上，
 新增闭包/lambda（`closure(...) -> ...`、`lambda`，C2）、惰性生成器
 （`generator[T]`、`yield`、`for`、`next`，C3）、trait/接口（`trait`/`impl`，静态
 与动态分派，C4 剩余部分）、运行期反射（`TypeInfo`、`ReflectValue`、动态字段访问，
