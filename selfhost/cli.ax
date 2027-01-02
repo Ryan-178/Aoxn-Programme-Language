@@ -43,23 +43,15 @@ def cli_stderr_text(text: string):
         fwrite(as_ptr(text), 1, len(text), h)
         fflush(h)
 
+def cli_help_text() -> string:
+    return "Usage: aoxn-selfhost <command> [options] <source.ax>\n  check <source.ax>            type-check only\n  c <source.ax>                print the generated C\n  build <source.ax> [-o out]   compile to a native executable\n  run <source.ax> [-- args]    compile and run (child argv is exact)\n  test <file.ax | <dir>>       run test_* functions / suites\n  symbols <source.ax> [--json] top-level declarations\n  doctor [--json] [--no-smoke] toolchain self-check\n  version | help\nOptions: -o, --O0..--O3, -l NAME, -L DIR, --cpu C, --backend c,\n         --clang-arg A, -g, --cc-warnings, --json\nUnsupported here: pkg, --emit-assets, --tailwind (documented gaps).\n"
+
 def cli_help():
-    print("Usage: aoxn-selfhost <command> [options] <source.ax>")
-    print("  check <source.ax>            type-check only")
-    print("  c <source.ax>                print the generated C")
-    print("  build <source.ax> [-o out]   compile to a native executable")
-    print("  run <source.ax> [-- args]    compile and run (child argv is exact)")
-    print("  test <file.ax | <dir>>       run test_* functions / suites")
-    print("  symbols <source.ax> [--json] top-level declarations")
-    print("  doctor [--json] [--no-smoke] toolchain self-check")
-    print("  version | help")
-    print("Options: -o, --O0..--O3, -l NAME, -L DIR, --cpu C, --backend c,")
-    print("         --clang-arg A, -g, --cc-warnings, --json")
-    print("Unsupported here: pkg, --emit-assets, --tailwind (documented gaps).")
+    cli_stdout(cli_help_text())
 
 def cli_usage(message: string) -> int:
     cli_stderr_text("error: " + message + "\n")
-    cli_help()
+    cli_stderr_text(cli_help_text())
     return 2
 
 def cli_default_output(source: string) -> string:
@@ -935,6 +927,16 @@ def cli_test(o: CliOpts) -> int:
 def cli_symbols(o: CliOpts) -> int:
     if o.source == "":
         return cli_usage("missing source path")
+    ls = load_program(o.source)
+    if ls.err != 0:
+        if o.json == 1:
+            file = ls.err_file
+            if file == "":
+                file = o.source
+            cli_emit_error(ls.err_stage, file, ls.err_line, ls.err_col, ls.err_raw, 1, "[]")
+            return 1
+        cli_stderr_text("error: " + ls.errmsg + "\n")
+        return 1
     if o.json == 1:
         text = symbols_json(o.source)
         if starts_with(text, "error: ") == 1:
