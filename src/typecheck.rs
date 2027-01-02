@@ -431,7 +431,7 @@ pub fn check(program: &Program) -> Result<CheckOutput, Diag> {
                     f.pos.file,
                     f.pos.line,
                     f.pos.col,
-                    "E_TYPE_008",
+                    "E_TYPE_013",
                     format!(
                         "unknown constraint '{cap}' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print, or a declared trait), for type parameter '{tp}'"
                     ),
@@ -998,7 +998,7 @@ impl<'a> Tc<'a> {
             }
             Stmt::Assign { target, expr, pos } => {
                 if !target.is_lvalue() {
-                    return Err(self.err("E_TYPE_008", pos.line, pos.col, "invalid assignment target"));
+                    return Err(self.err("E_TYPE_010", pos.line, pos.col, "invalid assignment target"));
                 }
                 // a write goes to the DECLARED slot: a narrowed view must not
                 // turn `x = None` inside `if x is not None:` into an error
@@ -1353,7 +1353,7 @@ impl<'a> Tc<'a> {
                         )));
                     }
                     if arm.bindings.len() != fields.len() {
-                        return Err(self.err("E_TYPE_008", arm.pos.line, arm.pos.col, format!(
+                        return Err(self.err("E_TYPE_009", arm.pos.line, arm.pos.col, format!(
                             "variant '{vname}' has {} field(s), but this case binds {} name(s)",
                             fields.len(),
                             arm.bindings.len()
@@ -1397,7 +1397,7 @@ impl<'a> Tc<'a> {
                     .filter(|n| !seen.contains(n))
                     .collect();
                 if !missing.is_empty() {
-                    return Err(self.err("E_TYPE_008", pos.line, pos.col, format!(
+                    return Err(self.err("E_TYPE_009", pos.line, pos.col, format!(
                         "match on enum '{ename}' is not exhaustive: missing case(s) for {}",
                         missing.join(", ")
                     )));
@@ -1547,7 +1547,7 @@ impl<'a> Tc<'a> {
             }
             other => {
                 let pos = other.pos();
-                Err(self.err("E_TYPE_008", pos.line, pos.col, "invalid assignment target"))
+                Err(self.err("E_TYPE_010", pos.line, pos.col, "invalid assignment target"))
             }
         }
     }
@@ -1831,7 +1831,7 @@ impl<'a> Tc<'a> {
                     // index and a dynamic index has no static type
                     Type::Tuple(elems) => {
                         let dynamic = || {
-                            self.err("E_TYPE_008", 
+                            self.err("E_TYPE_011", 
                                 pos.line,
                                 pos.col,
                                 "a tuple element needs a literal index (t[0]): a dynamic index has no static type",
@@ -1848,7 +1848,7 @@ impl<'a> Tc<'a> {
                         // `t[-1]` is the last element, mirroring `s[-1]`
                         let n = if raw < 0 { raw + elems.len() as i64 } else { raw };
                         if n < 0 || n as usize >= elems.len() {
-                            return Err(self.err("E_TYPE_008", 
+                            return Err(self.err("E_TYPE_011", 
                                 pos.line,
                                 pos.col,
                                 format!("tuple index {raw} is out of range (the tuple has {} elements)", elems.len()),
@@ -1886,7 +1886,7 @@ impl<'a> Tc<'a> {
             }
             Expr::ArrayLit { elems, pos, .. } => {
                 if elems.is_empty() {
-                    return Err(self.err("E_TYPE_008", pos.line, pos.col, "empty array literals are not allowed"));
+                    return Err(self.err("E_TYPE_011", pos.line, pos.col, "empty array literals are not allowed"));
                 }
                 let first = self.check_expr(&elems[0], scopes)?;
                 let mut elem = first.clone();
@@ -1952,7 +1952,7 @@ impl<'a> Tc<'a> {
                     }
                 };
                 if cond.is_some() && !*dict {
-                    return Err(self.err("E_TYPE_008", 
+                    return Err(self.err("E_TYPE_011", 
                         pos.line,
                         pos.col,
                         "a list comprehension cannot filter: an array's length is part of its type, so `[x for x in a if p]` has no type to return (use a dict comprehension or an explicit loop)",
@@ -2017,7 +2017,7 @@ impl<'a> Tc<'a> {
             }
             Expr::ArrayRep { elem, count, pos, .. } => {
                 if *count == 0 {
-                    return Err(self.err("E_TYPE_008", pos.line, pos.col, "array replication count must be positive"));
+                    return Err(self.err("E_TYPE_011", pos.line, pos.col, "array replication count must be positive"));
                 }
                 let t = self.check_expr(elem, scopes)?;
                 Ok(Type::Array { elem: Box::new(t), len: *count })
@@ -2046,7 +2046,7 @@ impl<'a> Tc<'a> {
                 let _ = pos;
                 match val {
                     Some(v) => Ok(Type::Dict(Box::new(v))),
-                    None => Err(self.err("E_TYPE_008", pos.line, pos.col, "an empty dict literal needs an annotation: d: dict[int] = {}")),
+                    None => Err(self.err("E_TYPE_011", pos.line, pos.col, "an empty dict literal needs an annotation: d: dict[int] = {}")),
                 }
             }
             Expr::SetLit { elems, pos, .. } => {
@@ -2055,7 +2055,7 @@ impl<'a> Tc<'a> {
                 // `{a}` are sets; `{}` reaches this arm only without an
                 // annotation, where the element type is unknowable.
                 if elems.is_empty() {
-                    return Err(self.err("E_TYPE_008", pos.line, pos.col, "an empty set literal needs an annotation: s: set[int] = {}"));
+                    return Err(self.err("E_TYPE_011", pos.line, pos.col, "an empty set literal needs an annotation: s: set[int] = {}"));
                 }
                 let first = self.check_expr(&elems[0], scopes)?;
                 let comparable = matches!(first, Type::Int | Type::Float | Type::Bool | Type::Str);
@@ -2467,10 +2467,10 @@ impl<'a> Tc<'a> {
                     };
                     match t {
                         Type::Float => {
-                            crate::fmt_spec::parse_float(spec).map_err(|m| self.err("E_TYPE_008", pos.line, pos.col, m))?;
+                            crate::fmt_spec::parse_float(spec).map_err(|m| self.err("E_TYPE_012", pos.line, pos.col, m))?;
                         }
                         Type::Int => {
-                            crate::fmt_spec::parse_int(spec).map_err(|m| self.err("E_TYPE_008", pos.line, pos.col, m))?;
+                            crate::fmt_spec::parse_int(spec).map_err(|m| self.err("E_TYPE_012", pos.line, pos.col, m))?;
                         }
                         other => {
                             return Err(self.err("E_TYPE_002", 
@@ -2662,7 +2662,7 @@ impl<'a> Tc<'a> {
                         let declared_opt = matches!(self.narrowed.get(name), Some(Type::Opt(_)));
                         let shown = scopes.get(name).cloned();
                         if declared_opt && !matches!(shown, Some(Type::Opt(_))) {
-                            return Err(self.err("E_TYPE_008", target.pos().line, target.pos().col, format!(
+                            return Err(self.err("E_TYPE_010", target.pos().line, target.pos().col, format!(
                                 "cannot take the address of '{name}' here: it is narrowed to {} in this branch, and a narrowed nullable has no single address (a read is its payload, a write also sets the tag). Take the address outside the branch, or copy the value to a plain variable first",
                                 shown.unwrap_or(Type::Void)
                             )));
@@ -3324,7 +3324,7 @@ impl<'a> Tc<'a> {
             let declared_opt = matches!(self.narrowed.get(vname), Some(Type::Opt(_)));
             let shown = scopes.get(vname).cloned();
             if declared_opt && !matches!(shown, Some(Type::Opt(_))) {
-                return Err(self.err("E_TYPE_008", 
+                return Err(self.err("E_TYPE_010", 
                     p.line,
                     p.col,
                     format!(
@@ -4772,7 +4772,7 @@ fn check_trait_names(decls: &[TraitDecl]) -> Result<(), Diag> {
                 t.pos.file,
                 t.pos.line,
                 t.pos.col,
-                "E_TYPE_008",
+                "E_TYPE_013",
                 format!("trait name '{}' is reserved for a builtin `where` capability; choose another name", t.name),
             ));
         }
@@ -5212,7 +5212,7 @@ fn collect_structs_with_enums(decls: &[StructDecl], enum_decls: &[EnumDecl], tra
     let mut black: HashSet<String> = HashSet::new();
     for s in decls {
         if cycles(&s.name, &table, &mut gray, &mut black).is_some() {
-            return Err(Diag::at("type", s.pos.file,  s.pos.line,  s.pos.col, "E_TYPE_008",  format!(
+            return Err(Diag::at("type", s.pos.file,  s.pos.line,  s.pos.col, "E_TYPE_013",  format!(
                     "recursive struct '{}' (a struct cannot contain itself, directly or indirectly)",
                     s.name
                 )));

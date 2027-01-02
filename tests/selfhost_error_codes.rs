@@ -531,6 +531,37 @@ impl MissingTrait for P:
 def main() -> int:
     return 0
 ";
+const MATCH_NONEXHAUSTIVE: &str = "\
+enum S:
+    A(x: int)
+    B(y: int)
+
+def main() -> int:
+    s = S.A(1)
+    match s:
+        case A(a):
+            print(a)
+    return 0
+";
+
+const NARROWED_WRITE: &str = "\
+struct P:
+    x: int
+
+def main() -> int:
+    v: P | None = P(x=1)
+    if v is not None:
+        set_field_int(v, \"x\", 2)
+    return 0
+";
+
+const EMPTY_DICT: &str = "def main() -> int:\n    d = {}\n    return 0\n";
+
+const BAD_FMT: &str = "def main() -> int:\n    x = 1.5\n    print(f\"{x:q}\")\n    return 0\n";
+
+const RECURSIVE_STRUCT: &str = "struct Node:\n    next: Node\n\ndef main() -> int:\n    return 0\n";
+
+const LAMBDA_INFER: &str = "def main() -> int:\n    f = lambda x: x\n    return 0\n";
 
 fn fixtures() -> Vec<Fixture> {
     vec![
@@ -597,6 +628,48 @@ fn fixtures() -> Vec<Fixture> {
             expected_stage: "type",
             expected_code: "E_TYPE_007",
             message_contains: "impl of unknown trait",
+        },
+        Fixture {
+            label: "match-nonexhaustive",
+            source: MATCH_NONEXHAUSTIVE,
+            expected_stage: "type",
+            expected_code: "E_TYPE_009",
+            message_contains: "not exhaustive",
+        },
+        Fixture {
+            label: "narrowed-field-write",
+            source: NARROWED_WRITE,
+            expected_stage: "type",
+            expected_code: "E_TYPE_010",
+            message_contains: "cannot write a field",
+        },
+        Fixture {
+            label: "empty-dict-literal",
+            source: EMPTY_DICT,
+            expected_stage: "type",
+            expected_code: "E_TYPE_011",
+            message_contains: "empty dict literal needs an annotation",
+        },
+        Fixture {
+            label: "bad-format-spec",
+            source: BAD_FMT,
+            expected_stage: "type",
+            expected_code: "E_TYPE_012",
+            message_contains: "unsupported format specifier",
+        },
+        Fixture {
+            label: "recursive-struct",
+            source: RECURSIVE_STRUCT,
+            expected_stage: "type",
+            expected_code: "E_TYPE_013",
+            message_contains: "recursive struct",
+        },
+        Fixture {
+            label: "lambda-infer",
+            source: LAMBDA_INFER,
+            expected_stage: "type",
+            expected_code: "E_TYPE_008",
+            message_contains: "cannot infer the type of lambda parameter",
         },
     ]
 }

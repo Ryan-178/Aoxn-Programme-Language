@@ -1445,7 +1445,7 @@ def collect_structs(c: CState) -> CState:
         sname = as_string(vec_get(c.sf_struct, i))
         cyc = struct_cycle(c, sname, vec_new())
         if cyc.hit == 1:
-            return cerr(c, "E_TYPE_008", "recursive struct '" + sname + "' (a struct cannot contain itself, directly or indirectly)")
+            return cerr(c, "E_TYPE_013", "recursive struct '" + sname + "' (a struct cannot contain itself, directly or indirectly)")
         i = i + 1
     return c
 
@@ -1639,7 +1639,7 @@ def collect_one_sig(c: CState, ch: int) -> CState:
                 if cty != -1:
                     cname = node_sval(c.p, cty)
                 if trait_index(c, cname) == -1 and is_reserved_capability(cname) == 0:
-                    return cerr(c, "E_TYPE_007", "unknown constraint '" + cname + "' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print, or a declared trait), for type parameter '" + node_sval(c.p, kid0) + "'")
+                    return cerr(c, "E_TYPE_013", "unknown constraint '" + cname + "' in a `where` clause (supported: Eq, Ord, Add, Sub, Mul, Div, Mod, Neg, Print, or a declared trait), for type parameter '" + node_sval(c.p, kid0) + "'")
             kid0 = node_next(c.p, kid0)
 
     if is_generic == 1:
@@ -1784,7 +1784,7 @@ def collect_traits(c: CState) -> CState:
 def collect_one_trait(c: CState, node: int) -> CState:
     tname = node_sval(c.p, node)
     if is_reserved_capability(tname) == 1:
-        return cerr(c, "E_TYPE_007", "trait name '" + tname + "' is reserved for a builtin `where` capability; choose another name")
+        return cerr(c, "E_TYPE_013", "trait name '" + tname + "' is reserved for a builtin `where` capability; choose another name")
     if trait_index(c, tname) != -1:
         return cerr(c, "E_TYPE_001", "trait '" + tname + "' is defined more than once")
     if struct_known(c, tname) == 1:
@@ -2142,7 +2142,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
         vty = -1
         if empty_lit == 1:
             if ann_ty == -1 or (ty_tag(c, ann_ty) != TY_DICT() and ty_tag(c, ann_ty) != TY_SET()):
-                return cerr(c, "E_TYPE_008", "an empty dict literal needs an annotation: d: dict[int] = {}")
+                return cerr(c, "E_TYPE_011", "an empty dict literal needs an annotation: d: dict[int] = {}")
             vty = ann_ty
         else:
             if node_tag(c.p, value) == N_LAMBDA() and ann_ty != -1:
@@ -2239,7 +2239,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
             if c.err == 1:
                 return c
             if ty_tag(c, c.r_ty) == TY_TUPL():
-                return cerr(c, "E_TYPE_008", "cannot assign into a tuple: its elements are read-only")
+                return cerr(c, "E_TYPE_006", "cannot assign into a tuple: its elements are read-only")
         dty = -1
         if node_tag(c.p, target) == N_VAR():
             ng = nar_get(c, node_sval(c.p, target))
@@ -2467,7 +2467,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
                 nbind = nbind + 1
                 bnode = node_next(c.p, bnode)
             if nbind != nf:
-                return cerr(c, "E_TYPE_002", "variant '" + vname + "' has " + str(nf) + " field(s), but this case binds " + str(nbind) + " name(s)")
+                return cerr(c, "E_TYPE_009", "variant '" + vname + "' has " + str(nf) + " field(s), but this case binds " + str(nbind) + " name(s)")
             arm_locals = vec_new()
             bnode = node_child(c.p, arm)
             k = 0
@@ -2519,7 +2519,7 @@ def check_stmt(c: CState, stmt: int) -> CState:
                         missing = missing + vname
             j = j + 1
         if missing != "":
-            return cerr(c, "E_TYPE_008", "match on enum '" + ename + "' is not exhaustive: missing case(s) for " + missing)
+            return cerr(c, "E_TYPE_009", "match on enum '" + ename + "' is not exhaustive: missing case(s) for " + missing)
         return c
     if t == N_PASS():
         return c
@@ -2732,13 +2732,13 @@ def lvalue_ty(c: CState, e: int) -> CState:
         if ty_tag(c, c.r_ty) == TY_TUPL():
             raw = tuple_index_raw(c, idx)
             if raw == -999999999:
-                return cerr(c, "E_TYPE_008", "a tuple element needs a literal index (t[0]): a dynamic index has no static type")
+                return cerr(c, "E_TYPE_011", "a tuple element needs a literal index (t[0]): a dynamic index has no static type")
             tlen = ty_tuple_n(c, c.r_ty)
             n = raw
             if n < 0:
                 n = n + tlen
             if n < 0 or n >= tlen:
-                return cerr(c, "E_TYPE_002", "tuple index " + str(raw) + " is out of range (the tuple has " + str(tlen) + " elements)")
+                return cerr(c, "E_TYPE_011", "tuple index " + str(raw) + " is out of range (the tuple has " + str(tlen) + " elements)")
             c.r_ty = ty_tuple_elem(c, c.r_ty, n)
             return c
         if ty_tag(c, c.r_ty) != TY_ARRAY():
@@ -2769,7 +2769,7 @@ def lvalue_ty(c: CState, e: int) -> CState:
         if c.res_ok == 0:
             return cerr(c, "E_TYPE_003", "struct has no field '" + fname + "'")
         return c
-    return cerr(c, "E_TYPE_008", "invalid assignment target")
+    return cerr(c, "E_TYPE_010", "invalid assignment target")
 
 # ---- A1 references: what may be named by a `ref` ----
 
@@ -2961,7 +2961,7 @@ def check_lambda(c: CState, node: int, expected: int) -> CState:
                 param_tys = vec_push(param_tys, ann)
         else:
             if ann == -1:
-                return cerr(c, "E_TYPE_004", "cannot infer the type of lambda parameter '" + pname + "': give the target a callable type or write `lambda (" + pname + ": int) -> ...: ...`")
+                return cerr(c, "E_TYPE_008", "cannot infer the type of lambda parameter '" + pname + "': give the target a callable type or write `lambda (" + pname + ": int) -> ...: ...`")
             param_tys = vec_push(param_tys, ann)
         param_names = vec_push(param_names, as_ptr(pname))
         i = i + 1
@@ -3510,7 +3510,7 @@ def check_comp(c: CState, e: int) -> CState:
     if cond_n == -1 or node_tag(c.p, cond_n) == N_NONE():
         has_cond = 0
     if has_cond == 1 and dict == 0:
-        return cerr(c, "E_TYPE_008", "a list comprehension cannot filter: an array's length is part of its type, so `[x for x in a if p]` has no type to return (use a dict comprehension or an explicit loop)")
+        return cerr(c, "E_TYPE_011", "a list comprehension cannot filter: an array's length is part of its type, so `[x for x in a if p]` has no type to return (use a dict comprehension or an explicit loop)")
     sv = scope_lookup(c, var)
     if sv.res_ok == 1:
         return cerr(c, "E_TYPE_001", "the comprehension variable '" + var + "' is already declared in this function; give it a fresh name")
@@ -3565,7 +3565,7 @@ def check_arraylit(c: CState, e: int, hint: int) -> CState:
         return c
     first = node_child(c.p, e)
     if first == -1:
-        return cerr(c, "E_TYPE_008", "empty array literals are not allowed")
+        return cerr(c, "E_TYPE_011", "empty array literals are not allowed")
     if node_tag(c.p, first) == N_LAMBDA() and hint != -1:
         c = check_lambda(c, first, hint)
     else:
@@ -3616,7 +3616,7 @@ def check_arraylit(c: CState, e: int, hint: int) -> CState:
 def check_dictlit(c: CState, e: int) -> CState:
     ent = node_child(c.p, e)
     if ent == -1:
-        return cerr(c, "E_TYPE_008", "an empty dict literal needs an annotation: d: dict[int] = {}")
+        return cerr(c, "E_TYPE_011", "an empty dict literal needs an annotation: d: dict[int] = {}")
     val = -1
     while ent != -1:
         key = node_child(c.p, ent)
@@ -3657,7 +3657,7 @@ def comparable_ty(c: CState, ty: int) -> int:
 def check_setlit(c: CState, e: int) -> CState:
     first = node_child(c.p, e)
     if first == -1:
-        return cerr(c, "E_TYPE_008", "an empty set literal needs an annotation: s: set[int] = {}")
+        return cerr(c, "E_TYPE_011", "an empty set literal needs an annotation: s: set[int] = {}")
     c = check_expr(c, first)
     if c.err == 1:
         return c
@@ -3990,7 +3990,7 @@ def check_reflection_call(c: CState, e: int, name: string, arg: int, nargs: int)
                 if ng.res_ok == 1:
                     declared = ng.r_ty
                 if ty_tag(c, declared) == TY_OPT() and ty_tag(c, shown) != TY_OPT():
-                    return cerr(c, "E_TYPE_002", "cannot write a field of '" + vname + "' here: it is narrowed to " + ty_display(c, shown) + " in this branch, and a narrowed nullable has no single address (a read is its payload, a write also sets the tag). Work on a plain copy and assign it back, or write the whole value with `" + vname + " = ...`")
+                    return cerr(c, "E_TYPE_010", "cannot write a field of '" + vname + "' here: it is narrowed to " + ty_display(c, shown) + " in this branch, and a narrowed nullable has no single address (a read is its payload, a write also sets the tag). Work on a plain copy and assign it back, or write the whole value with `" + vname + " = ...`")
         want = c.t_int
         if name == "set_field_float":
             want = c.t_float
@@ -4415,11 +4415,11 @@ def check_call(c: CState, e: int) -> CState:
         if ty_tag(c, vt) == TY_FLOAT():
             sp = fmt_parse_float(spec)
             if sp.ok == 0:
-                return cerr(c, "E_TYPE_008", sp.msg)
+                return cerr(c, "E_TYPE_012", sp.msg)
         elif ty_tag(c, vt) == TY_INT():
             spi = fmt_parse_int(spec)
             if spi.ok == 0:
-                return cerr(c, "E_TYPE_008", spi.msg)
+                return cerr(c, "E_TYPE_012", spi.msg)
         else:
             return cerr(c, "E_TYPE_004", "a format specifier needs an int or float, found " + ty_display(c, vt))
         c.r_ty = c.t_str
