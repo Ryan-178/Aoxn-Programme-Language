@@ -14,23 +14,25 @@ Snapshot 6 gathered `enum` tagged unions with exhaustive `match`, `Any`, `set[T]
 
 ### Why Aoxn
 
-Aoxn is for code that wants Python-shaped source but a statically checked, native deliverable: a small ahead-of-time compiler that reads Python-style indentation and expressions, checks them strictly, and emits plain ISO C handed to an external `clang`. It does not aim to replace Python, to compete as a borrow-checked systems language, or to ship a batteries-included ecosystem.
+Aoxn is a **small compiled core with a batteries-included distribution**. The core is the language, its strict type system and the ahead-of-time compiler that emits ISO C for an external `clang`; the repository also ships the tooling, standard library and applications built on that core. The two are deliberately separate in the architecture even though they live in one repo.
 
-**What it is.** Python-style blocks, `def`, `elif`, f-strings and `#` comments; strict static typing (no implicit numeric mixing, no shadowing, exhaustive `match`); value-copy semantics with explicit non-escaping `ref`; one C backend with reproducible emitted text; a conservative GC that can be switched off; C FFI and an Aoxn-written standard library.
+**The core compiler is small by design.** Rust compiler library with zero external Rust crate dependencies, no LLVM dependency, one C backend with reproducible emitted text, and a self-hosted Aoxn compiler (`selfhost/`) covering the same language surface. Language semantics stay compact: Python-style indentation and expressions, strict static typing, value copying with explicit non-escaping `ref`, a conservative automatic GC that can be switched off, and C FFI.
+
+**The distribution is larger than the core.** Around it the repository provides a broad Aoxn-written stdlib (JSON, HTTP/network, crypto, regex, collections, UI/X11, OpenAI/Anthropic SDK helpers), the `aoxn-pkg` package manager and `aoxn test`/asset/TypeScript tooling, a desktop IDE (`ide/`), web/server examples, and Windows/Linux/macOS installers. These are layered, optional consumers of the core: the compiler does not depend on the package manager or IDE, and a program that uses none of them still compiles with just the compiler and `clang`. `aoxn c` + manual `clang` and `AOXN_NO_GC=1` remain GC-free escape hatches.
 
 **What it is not.**
-- **Not Python.** There is no interpreter, no dynamic typing, no runtime object model, and no Python package ecosystem; the standard library and third-party interop are deliberately small.
-- **Not a Rust/ownership language.** There is no borrow checker, no ownership or lifetime system, and no move semantics; `ref` guarantees only non-escape and definite initialization, and array/raw-memory indexing is unchecked.
-- **Not a self-contained optimizing compiler.** Aoxn emits ordinary C and lets `clang` optimize it; there is no own IR, pass pipeline, register allocator or LLVM dependency, and the C text is independent of the chosen optimization level.
-- **Not garbage-collected by force.** The GC is an automatic conservative mark-sweep injected at clang time, and it can be switched off: `AOXN_NO_GC=1` or `aoxn c` + manual clang builds are GC-free. There are no finalizers, and use-after-free remains undefined behavior.
+- **Not Python.** No interpreter, dynamic typing, runtime object model or Python package ecosystem; syntax is Python-shaped, but source is statically checked and AOT-compiled.
+- **Not a Rust/ownership language.** No borrow checker, ownership/lifetime system or move semantics; `ref` guarantees only non-escape and definite initialization, and array/raw-memory indexing is unchecked.
+- **Not a self-contained optimizing compiler.** Aoxn emits ordinary C and lets `clang` optimize it; there is no own IR, pass pipeline, register allocator or LLVM dependency, and the C text is independent of the optimization level.
+- **Not garbage-collected by force.** The GC is an automatic conservative mark-sweep injected at clang time, switchable off (`AOXN_NO_GC=1` or `aoxn c` + manual clang). There are no finalizers, and use-after-free remains undefined behavior.
 - **Not a sandbox.** FFI, network, threads and file access run under the caller's user permissions.
 
 **Where it sits next to other languages.**
-- **vs Python:** the surface syntax is kept for readability, but the program is AOT-compiled to C under static types; you give up Python's dynamism, interpreter and ecosystem for native speed and a single C-derived artifact.
-- **vs Nim:** both compile through C with indentation-based syntax; Aoxn drops Nim's macros, generic OO heritage and large ecosystem, and keeps a deliberately small feature set.
-- **vs Zig:** both target clang-compiled native code, but Aoxn has no Zig-style comptime, no borrow checker and no implicit error union; its memory model is value copy plus explicit references and an automatic GC that can be turned off.
-- **vs V:** both are lean and simple, but V's fast-compile, GC-simplicity model differs from Aoxn's strict static typing, C-emitting pipeline and optional conservative collector.
-- **vs Go:** no goroutines/channels-first runtime, no implicit interface satisfaction, and no own toolchain; Aoxn emits C and links with clang rather than shipping a runtime.
+- **vs Python:** Python-shaped syntax with AOT static checking and a C-compiled artifact; unlike a "minimal core" language, the distribution does include a batteries-included stdlib and tooling, but there is no interpreter, dynamism or comparable third-party package ecosystem.
+- **vs Nim:** both compile through C and ship a substantial stdlib; Aoxn leaves out macros and Nim's generic OO heritage, keeps the compiler core smaller, and uses an automatic GC that can be turned off.
+- **vs Zig:** both emit code for `clang`, but Zig is a deliberately tiny core with build-system/comptime machinery; Aoxn has no comptime or borrow checker, and its repository bundles more stdlib/IDE/pkg tooling around a similarly small compiler core.
+- **vs V:** both pair a small compiler with a broad stdlib, web/UI code and installers; Aoxn differs in strict static typing, reproducible C output as the backend contract, and an optional conservative GC.
+- **vs Go:** Go pairs a batteries-included stdlib with its own toolchain and goroutine runtime; Aoxn emits C and links with `clang`, and ships its package manager and IDE as separate layered tools rather than a single Go-style toolchain.
 
 ### Quick start
 
@@ -207,23 +209,25 @@ snapshot 6 汇总了 `enum` 可标记联合与穷尽 `match`、`Any`、`set[T]`�
 
 ### 为什么是 Aoxn
 
-Aoxn 面向这样的代码：想要 Python 形状的源码，又要一份经过静态检查的原生交付物。它是一个小型的提前编译编译器：读入 Python 风格的缩进与表达式，做严格静态检查，然后生成普通 ISO C，交给外部 `clang` 编译。它不打算替代 Python，不争做借用检查式的系统语言，也不追求全家桶式的生态。
+Aoxn 是**一个精简的编译核心，加一套自带电池的发行版**。核心是语言、严格类型系统和把代码生成 ISO C 交给外部 `clang` 的 AOT 编译器；仓库同时附带建立在这个核心之上的工具链、标准库与应用。两者虽然在同一个仓库，架构上刻意分开。
 
-**是什么。** Python 风格的块、`def`、`elif`、f-string 与 `#` 注释；严格静态类型（不做隐式数值混合、不可遮蔽、`match` 穷尽）；值复制语义加上显式非逃逸 `ref`；单一 C 后端，输出文本可复现；可关闭的保守 GC；C FFI 与一套用 Aoxn 自身编写的标准库。
+**核心编译器保持精简。** Rust 编译器库零外部 Rust crate 依赖、不依赖 LLVM，单一 C 后端且输出文本可复现；`selfhost/` 中的 Aoxn 自举编译器覆盖同一语言表面。语言语义保持紧凑：Python 风格缩进与表达式、严格静态类型、值复制加显式非逃逸 `ref`、可关闭的自动保守 GC，以及 C FFI。
+
+**发行版比核心大。** 仓库外围提供用 Aoxn 编写的广泛 stdlib（JSON、HTTP/网络、crypto、regex、集合、UI/X11、OpenAI/Anthropic SDK 辅助等）、`aoxn-pkg` 包管理器与 `aoxn test`/资源管线/TypeScript 工具、桌面 IDE（`ide/`）、web/server 示例，以及 Windows/Linux/macOS 安装器。它们都是核心之上可选的消费者：编译器不依赖包管理器或 IDE，不使用这些层级的程序仍只需编译器和 `clang`。`aoxn c` + 手动 `clang` 与 `AOXN_NO_GC=1` 仍是 GC-free 的显式出口。
 
 **不是什么。**
-- **不是 Python。** 没有解释器、没有动态类型、没有运行期对象模型，也没有 Python 包生态；标准库与第三方互操作刻意保持精简。
-- **不是 Rust/所有权语言。** 没有借用检查器、没有所有权或生命周期系统、没有移动语义；`ref` 只保证不可逃逸与必定已初始化，数组/裸内存下标不检查。
-- **不是自带优化器的编译器。** Aoxn 生成普通 C，优化交给 `clang`；没有自己的 IR、pass 流水线、寄存器分配器或 LLVM 依赖，C 文本与所选优化级别无关。
-- **不是强制垃圾回收。** GC 是 clang 编译期注入的自动保守 mark-sweep，可以关闭：`AOXN_NO_GC=1` 或 `aoxn c` + 手动 clang 的构建为 GC-free。没有 finalizer，use-after-free 仍是未定义行为。
-- **不是沙箱。** FFI、网络、线程与文件访问都运行在调用方用户权限之下。
+- **不是 Python。** 没有解释器、动态类型、运行期对象模型或 Python 包生态；表面语法像 Python，但源码经静态检查并提前编译。
+- **不是 Rust/所有权语言。** 没有借用检查器、所有权/生命周期系统与移动语义；`ref` 只保证不可逃逸与必定已初始化，数组/裸内存下标不检查。
+- **不是自带优化器的编译器。** Aoxn 生成普通 C，优化交给 `clang`；没有自己的 IR、pass 流水线、寄存器分配器或 LLVM 依赖，C 文本与优化级别无关。
+- **不是强制垃圾回收。** GC 是 clang 编译期注入的自动保守 mark-sweep，可以关闭（`AOXN_NO_GC=1` 或 `aoxn c` + 手动 clang）。没有 finalizer，use-after-free 仍是未定义行为。
+- **不是沙箱。** FFI、网络、线程与文件访问运行在调用方用户权限之下。
 
 **与其他语言的取舍。**
-- **对比 Python：** 保留表面语法以保证可读性，但程序在静态类型下 AOT 编译为 C；放弃 Python 的动态性、解释器与生态，换取原生速度和单一 C 产物。
-- **对比 Nim：** 两者都经 C 编译、都用缩进语法；Aoxn 去掉了 Nim 的宏、泛型面向对象传统与庞大生态，刻意保持特性集精简。
-- **对比 Zig：** 两者都面向 clang 编译的原生代码，但 Aoxn 没有 Zig 式 comptime、没有借用检查器、也没有隐式错误联合；内存模型是值复制加显式引用与可关闭的自动 GC。
-- **对比 V：** 两者都精简，但 V 的快速编译、GC 简便是另一套取向；Aoxn 走严格静态类型、C 输出流水线与可关闭的自动保守回收器。
-- **对比 Go：** 没有以 goroutine/channel 为先的运行时、没有隐式接口满足、也没有自带工具链；Aoxn 生成 C 并用 clang 链接，而不是附带一套运行时。
+- **对比 Python：** Python 形状的语法加 AOT 静态检查和 C 编译产物；与「极简核心」型语言不同，本发行版确实附带较完整 stdlib 与工具，但没有解释器、动态性或同等规模的第三方包生态。
+- **对比 Nim：** 两者都经 C 编译并附带可观 stdlib；Aoxn 去掉宏与 Nim 的泛型面向对象传统，编译器核心更小，GC 自动但可关闭。
+- **对比 Zig：** 两者都为 `clang` 生成代码，但 Zig 是极简核心加构建系统/comptime；Aoxn 没有 comptime 与借用检查器，并在同样精简的编译器核心外打包了更多 stdlib/IDE/包管理工具。
+- **对比 V：** 两者都是小编译器加较广 stdlib、web/UI 代码与安装器；Aoxn 的区别在严格静态类型、以可复现 C 输出作为后端契约，以及可关闭的保守 GC。
+- **对比 Go：** Go 是自带电池 stdlib 加自家工具链与 goroutine 运行时；Aoxn 生成 C 并用 `clang` 链接，包管理器与 IDE 以分层工具提供，而不是单一 Go 式工具链。
 
 ### 快速开始
 
