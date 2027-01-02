@@ -178,14 +178,25 @@ pub fn diags_to_json(diags: &[Diag]) -> String {
     format!("{{\"ok\":false,\"errors\":[{}]}}", items.join(","))
 }
 
-/// The full machine-readable report: errors AND warnings, with `ok` derived
-/// from the error list. This is what `--json` prints (v0.42.0).
+/// The full machine-readable report: errors AND warnings. This is what
+/// `--json` prints (v0.42.0). By default `ok` is derived from the error list;
+/// [`report_to_json_with_policy`] additionally folds in `--deny-warnings`.
 pub fn report_to_json(errors: &[Diag], warnings: &[Diag]) -> String {
+    report_to_json_with_policy(errors, warnings, false)
+}
+
+/// Machine-readable report with the `--deny-warnings` policy applied: when
+/// `deny_warnings` is true and there is at least one warning, `ok` is false
+/// even though `errors` stays empty. Warning objects keep their
+/// `"severity":"warning"` and `W...` code (they are not rewritten as errors);
+/// the CLI exits non-zero. Without the flag `ok` depends only on `errors`.
+pub fn report_to_json_with_policy(errors: &[Diag], warnings: &[Diag], deny_warnings: bool) -> String {
     let errs: Vec<String> = errors.iter().filter(|d| d.is_error()).map(|d| d.to_json()).collect();
     let warns: Vec<String> = warnings.iter().filter(|d| !d.is_error()).map(|d| d.to_json()).collect();
+    let ok = errs.is_empty() && !(deny_warnings && !warns.is_empty());
     format!(
         "{{\"ok\":{},\"errors\":[{}],\"warnings\":[{}]}}",
-        errs.is_empty(),
+        ok,
         errs.join(","),
         warns.join(",")
     )

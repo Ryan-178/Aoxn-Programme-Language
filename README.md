@@ -8,7 +8,7 @@
 
 > **Compiler 0.56.0** · latest release [`v0.56.0`](https://github.com/Ryan-178/Aoxn-Programme-Language/releases/tag/v0.56.0) (2027-01-02) · [MITNC-1.1](LICENSE) (source-available)
 
-Aoxn is an AI-native compiled language. It keeps Python-like indentation, `def`, `elif`, `#` comments and f-strings, adds strict static typing, and compiles through ISO C with external **clang**. The Rust compiler library has **zero external Rust crate dependencies and no LLVM dependency**; package-manager dependencies are locked separately.
+Aoxn is an AI-native compiled language. It keeps Python-like indentation, `def`, `elif`, `#` comments and f-strings, adds strict static typing, and compiles through ISO C with external **clang**. The Rust compiler library (`src/`) has **zero external Rust crate dependencies and no LLVM dependency**. The `aoxn` CLI binary links the separate `aoxn-pkg` crate (clap/serde/pubgrub and their locked transitive dependencies) for package-manager subcommands, so `cargo tree -p aoxn` is not dependency-free; `src/` itself builds without those crates.
 
 Release 0.56.0 gathers `enum` tagged unions with exhaustive `match`, `Any`, `set[T]`, struct methods, operator overloading, `with` cleanup, multiple array-length parameters and `where` constraints, explicit non-escaping references (`ref`), `TVec`, integer division/remainder checks with wrap-around overflow, `inf`/`nan` literals, f-string format specifiers, tuples and multiple assignment, comprehensions, a hashed `dict`, and the `aoxn test` runner, plus closures/lambdas (`closure(...) -> ...` and `lambda`, C2), lazy generators (`generator[T]`, `yield`, `for` and `next`, C3), traits/interfaces (`trait`/`impl` with static `where` and dynamic vtable dispatch, C4 residual), runtime reflection (`TypeInfo`, `ReflectValue` and dynamic field access, A4), **automatic garbage collection** (A3: a header-only conservative mark-sweep runtime, `runtime/aoxn_gc.h`, injected into clang for `aoxn run`/`build`/`test`; unreachable strings, containers and cycles are reclaimed by default for ordinary single-threaded programs, within the conservative/FFI/thread/selfhost boundaries documented below), an opt-in scoped arena (`stdlib/arena`: deterministic reclamation for known-boundary memory, still useful alongside the GC), **typed holes** (`todo("...")` type-checks at the expected type with a `W002` warning and traps with exit 70), stable non-null error codes on both compiler drivers, and the strict JSON tooling contract. See the [CHANGELOG](CHANGELOG.md) for details and remaining boundaries.
 
@@ -16,7 +16,7 @@ Release 0.56.0 gathers `enum` tagged unions with exhaustive `match`, `Any`, `set
 
 Aoxn is a **small compiled core with a batteries-included distribution**. The core is the language, its strict type system and the ahead-of-time compiler that emits ISO C for an external `clang`; the repository also ships the tooling, standard library and applications built on that core. The two are deliberately separate in the architecture even though they live in one repo.
 
-**The core compiler is small by design.** Rust compiler library with zero external Rust crate dependencies, no LLVM dependency, one C backend with reproducible emitted text, and a self-hosted Aoxn compiler (`selfhost/`) covering the same language surface. Language semantics stay compact: Python-style indentation and expressions, strict static typing, value copying with explicit non-escaping `ref`, a conservative automatic GC that can be switched off, and C FFI.
+**The core compiler is small by design.** Rust compiler library (`src/`) with zero external Rust crate dependencies, no LLVM dependency, one C backend with reproducible emitted text, and a self-hosted Aoxn compiler (`selfhost/`) covering the same language surface; the `aoxn` binary additionally links the optional `aoxn-pkg` package-manager crate (see the dependency note above). Language semantics stay compact: Python-style indentation and expressions, strict static typing, value copying with explicit non-escaping `ref`, a conservative automatic GC that can be switched off, and C FFI.
 
 **The distribution is larger than the core.** Around it the repository provides a broad Aoxn-written stdlib (JSON, HTTP/network, crypto, regex, collections, UI/X11, OpenAI/Anthropic SDK helpers), the `aoxn-pkg` package manager and `aoxn test`/asset/TypeScript tooling, a desktop IDE (`ide/`), web/server examples, and Windows/Linux/macOS installers. These are layered, optional consumers of the core: the compiler does not depend on the package manager or IDE, and a program that uses none of them still compiles with just the compiler and `clang`. `aoxn c` + manual `clang` and `AOXN_NO_GC=1` remain GC-free escape hatches.
 
@@ -127,7 +127,7 @@ More examples: [`examples/closures_demo.ax`](examples/closures_demo.ax); design 
 | `aoxn doctor [--json]` | Check the toolchain and standard library, then run a smoke test |
 | `aoxn pkg <cmd>` | Package-manager commands (beta) |
 
-Use `--O0` through `--O3` for clang optimization (default `O3`), `-l`/`-L` for link inputs, and `--json` for machine-readable diagnostics (for example, `aoxn run bad.ax --json`). `check`, `c`, and `symbols` do not invoke clang or rustc. `build` and `run` need clang, plus rustc for `.rs`; `test` discovers tests without clang, then builds and runs them like `build`.
+Use `--O0` through `--O3` for clang optimization (default `O3`), `-l`/`-L` for link inputs, and `--json` for machine-readable diagnostics (for example, `aoxn run bad.ax --json`). `check`, `c`, and `symbols` do not invoke clang or rustc. `build` and `run` need clang, plus rustc for `.rs`; `test` discovers tests without clang, then builds and runs them like `build`. `--deny-warnings` (alias `-Werror`) makes warnings fail `check`/`c`/`build`/`run`/`test` with exit code 1; with `--json` the report keeps warning entries with `"severity":"warning"` and their `W001`/`W002` codes, keeps `errors:[]`, and sets `"ok":false`. Both compiler drivers accept the flag.
 
 Tool overrides are `AOXN_CLANG` and `AOXN_RUSTC`; `AOXN_HOME` and `AOXN_STDLIB` select paths; `AOXN_NO_CACHE=1` disables the build/run cache, and `AOXN_CACHE_DIR` relocates it. The automatic GC runtime is controlled by `AOXN_NO_GC=1` (opt out) and `AOXN_GC_RUNTIME=<path>` (alternate header, development); both are cache-key inputs.
 
@@ -211,7 +211,7 @@ Aoxn 是一门 AI 原生编译语言。它保留 Python 风格的缩进、`def`�
 
 Aoxn 是**一个精简的编译核心，加一套自带电池的发行版**。核心是语言、严格类型系统和把代码生成 ISO C 交给外部 `clang` 的 AOT 编译器；仓库同时附带建立在这个核心之上的工具链、标准库与应用。两者虽然在同一个仓库，架构上刻意分开。
 
-**核心编译器保持精简。** Rust 编译器库零外部 Rust crate 依赖、不依赖 LLVM，单一 C 后端且输出文本可复现；`selfhost/` 中的 Aoxn 自举编译器覆盖同一语言表面。语言语义保持紧凑：Python 风格缩进与表达式、严格静态类型、值复制加显式非逃逸 `ref`、可关闭的自动保守 GC，以及 C FFI。
+**核心编译器保持精简。** Rust 编译器库（`src/`）零外部 Rust crate 依赖、不依赖 LLVM，单一 C 后端且输出文本可复现；`selfhost/` 中的 Aoxn 自举编译器覆盖同一语言表面。`aoxn` 二进制为包管理子命令额外链接独立的 `aoxn-pkg` crate（clap/serde/pubgrub 及其锁定的传递依赖），因此 `cargo tree -p aoxn` 并非零依赖；`src/` 本身不依赖这些 crate。语言语义保持紧凑：Python 风格缩进与表达式、严格静态类型、值复制加显式非逃逸 `ref`、可关闭的自动保守 GC，以及 C FFI。
 
 **发行版比核心大。** 仓库外围提供用 Aoxn 编写的广泛 stdlib（JSON、HTTP/网络、crypto、regex、集合、UI/X11、OpenAI/Anthropic SDK 辅助等）、`aoxn-pkg` 包管理器与 `aoxn test`/资源管线/TypeScript 工具、桌面 IDE（`ide/`）、web/server 示例，以及 Windows/Linux/macOS 安装器。它们都是核心之上可选的消费者：编译器不依赖包管理器或 IDE，不使用这些层级的程序仍只需编译器和 `clang`。`aoxn c` + 手动 `clang` 与 `AOXN_NO_GC=1` 仍是 GC-free 的显式出口。
 
@@ -322,7 +322,7 @@ def main() -> int:
 | `aoxn doctor [--json]` | 检查工具链与标准库，并运行冒烟测试 |
 | `aoxn pkg <cmd>` | 包管理器子命令（beta） |
 
-`--O0` 到 `--O3` 选择 clang 优化级别（默认 `O3`），`-l`/`-L` 传递链接参数，`--json` 输出机器可读诊断（如 `aoxn run bad.ax --json`）。`check`、`c`、`symbols` 不调用 clang/rustc；`build`、`run` 需要 clang，`.rs` 另需 rustc；`test` 的发现阶段不需要 clang，随后像 `build` 一样编译并运行。
+`--O0` 到 `--O3` 选择 clang 优化级别（默认 `O3`），`-l`/`-L` 传递链接参数，`--json` 输出机器可读诊断（如 `aoxn run bad.ax --json`）。`check`、`c`、`symbols` 不调用 clang/rustc；`build`、`run` 需要 clang，`.rs` 另需 rustc；`test` 的发现阶段不需要 clang，随后像 `build` 一样编译并运行。`--deny-warnings`（别名 `-Werror`）会让 `check`/`c`/`build`/`run`/`test` 在出现警告时以退出码 1 失败；配合 `--json` 时，报告仍把警告保留在 `warnings` 中（`"severity":"warning"` 与 `W001`/`W002` 码）、`errors` 仍为 `[]`，但 `"ok":false`。Rust 与自举两个 CLI 均支持该开关。
 
 `AOXN_CLANG`/`AOXN_RUSTC` 指定工具，`AOXN_HOME`/`AOXN_STDLIB` 指定路径，`AOXN_NO_CACHE=1` 禁用构建/运行缓存，`AOXN_CACHE_DIR` 迁移缓存目录。自动 GC 运行时由 `AOXN_NO_GC=1`（关闭）和 `AOXN_GC_RUNTIME=<path>`（换 header，开发用）控制；两者都是缓存键输入。
 

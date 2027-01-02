@@ -70,7 +70,8 @@ emitting backend is the only backend (history:
 - **rustc is optional**: only needed for Rust-bridge `.rs` imports (snapshot 5+);
   `check`/`c`/`symbols` and pure-Aoxn builds work without it.
 - The compiler library `src/` has no external Rust crates; `cargo` builds the
-  workspace.
+  workspace. The `aoxn` binary links `crates/aoxn-pkg` (clap/serde/pubgrub and
+  their locked dependencies), so `cargo tree -p aoxn` is not dependency-free.
 
 ### Common commands
 

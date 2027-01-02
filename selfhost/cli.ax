@@ -44,7 +44,7 @@ def cli_stderr_text(text: string):
         fflush(h)
 
 def cli_help_text() -> string:
-    return "Usage: aoxn-selfhost <command> [options] <source.ax>\n  check <source.ax>            type-check only\n  c <source.ax>                print the generated C\n  build <source.ax> [-o out]   compile to a native executable\n  run <source.ax> [-- args]    compile and run (child argv is exact)\n  test <file.ax | <dir>>       run test_* functions / suites\n  symbols <source.ax> [--json] top-level declarations\n  doctor [--json] [--no-smoke] toolchain self-check\n  version | help\nOptions: -o, --O0..--O3, -l NAME, -L DIR, --cpu C, --backend c,\n         --clang-arg A, -g, --cc-warnings, --json\nUnsupported here: pkg, --emit-assets, --tailwind (documented gaps).\n"
+    return "Usage: aoxn-selfhost <command> [options] <source.ax>\n  check <source.ax>            type-check only\n  c <source.ax>                print the generated C\n  build <source.ax> [-o out]   compile to a native executable\n  run <source.ax> [-- args]    compile and run (child argv is exact)\n  test <file.ax | <dir>>       run test_* functions / suites\n  symbols <source.ax> [--json] top-level declarations\n  doctor [--json] [--no-smoke] toolchain self-check\n  version | help\nOptions: -o, --O0..--O3, -l NAME, -L DIR, --cpu C, --backend c,\n         --clang-arg A, -g, --cc-warnings, --json, --deny-warnings (alias -Werror)\nUnsupported here: pkg, --emit-assets, --tailwind (documented gaps).\n"
 
 def cli_help():
     cli_stdout(cli_help_text())
@@ -123,8 +123,33 @@ def cli_warnings_text(names: Vec, lines: Vec, cols: Vec, file: string):
 ")
         i = i + 1
 
+# Emit the successful-compile report and apply --deny-warnings. Returns 1 when
+# warnings are denied (so the caller exits 1), 0 otherwise. Plain text prints
+# the warnings plus an explicit error line on denial; JSON keeps warnings as
+# warnings and sets ok:false.
+def cli_emit_ok(names: Vec, lines: Vec, cols: Vec, file: string, warn: string, o: CliOpts) -> int:
+    n = names.len
+    denied = 0
+    if o.deny_warnings == 1 and n > 0:
+        denied = 1
+    if o.json == 1:
+        cli_stderr_text(cli_ok_json_policy(warn, o.deny_warnings, n) + "\n")
+    else:
+        cli_warnings_text(names, lines, cols, file)
+        if denied == 1:
+            cli_stderr_text("error: warnings treated as errors (--deny-warnings)\n")
+    return denied
+
 def cli_ok_json(warn: string) -> string:
     return "{\"ok\":true,\"errors\":[],\"warnings\":" + warn + "}"
+
+# `--deny-warnings`: warnings still keep severity "warning" and their W codes,
+# but the report's `ok` is false and the command exits 1.
+def cli_ok_json_policy(warn: string, deny: int, has_warn: int) -> string:
+    ok = "true"
+    if deny == 1 and has_warn == 1:
+        ok = "false"
+    return "{\"ok\":" + ok + ",\"errors\":[],\"warnings\":" + warn + "}"
 
 # A diagnostic carries its own documented code (E_<STAGE>_NNN); the CLI does
 # not re-guess it from the message text. An empty code is an internal bookkeeping
@@ -162,6 +187,7 @@ struct CliOpts:
     level_flags: int
     json: int
     cc_warnings: int
+    deny_warnings: int
     cpu: string
     extra: Vec
     libs: Vec
@@ -180,6 +206,7 @@ def cli_opts_new(command: string) -> CliOpts:
         level_flags=0,
         json=0,
         cc_warnings=0,
+        deny_warnings=0,
         cpu="",
         extra=vec_new(),
         libs=vec_new(),
@@ -262,6 +289,9 @@ def cli_parse_opts(command: string) -> CliOpts:
             i = i + 1
         elif v == "--json":
             o.json = 1
+            i = i + 1
+        elif v == "--deny-warnings" or v == "-Werror":
+            o.deny_warnings = 1
             i = i + 1
         elif v == "--clang-arg":
             if i + 1 >= n:
@@ -365,7 +395,7 @@ def cli_opt_string(o: CliOpts) -> string:
     if ccw == 0:
         if env_str("AOXN_CC_WARNINGS", "") == "1":
             ccw = 1
-    s = "O" + str(o.opt_level) + "|w" + str(ccw) + "|cpu=" + cpu
+    s = "O" + str(o.opt_level) + "|w" + str(ccw) + "|deny=" + str(o.deny_warnings) + "|cpu=" + cpu
     s = s + "|clang=" + env_str("AOXN_CLANG", "clang") + "|extra="
     i = 0
     while i < o.extra.len:
@@ -491,10 +521,8 @@ def cli_check(o: CliOpts) -> int:
     if g.err != 0:
         cli_emit_error(g.err_stage, o.source, g.err_line, g.err_col, g.err_raw, g.err_code, o.json, warn)
         return 1
-    if o.json == 1:
-        cli_stderr_text(cli_ok_json(warn) + "\n")
-    else:
-        cli_warnings_text(g.w_name, g.w_line, g.w_col, o.source)
+    if cli_emit_ok(g.w_name, g.w_line, g.w_col, o.source, warn, o) == 1:
+        return 1
     return 0
 
 def cli_c(o: CliOpts) -> int:
@@ -505,10 +533,8 @@ def cli_c(o: CliOpts) -> int:
     if g.err != 0:
         cli_emit_error(g.err_stage, o.source, g.err_line, g.err_col, g.err_raw, g.err_code, o.json, warn)
         return 1
-    if o.json == 1:
-        cli_stderr_text(cli_ok_json(warn) + "\n")
-    else:
-        cli_warnings_text(g.w_name, g.w_line, g.w_col, o.source)
+    if cli_emit_ok(g.w_name, g.w_line, g.w_col, o.source, warn, o) == 1:
+        return 1
     cli_stdout(gen_c_text(g))
     return 0
 
@@ -529,6 +555,8 @@ def cli_build(o: CliOpts) -> int:
     key = cli_cache_key(o.source, o)
     nocache = 0
     if env_str("AOXN_NO_CACHE", "") == "1":
+        nocache = 1
+    if o.deny_warnings == 1:
         nocache = 1
     if key == "":
         key = "nokey"
@@ -551,12 +579,11 @@ def cli_build(o: CliOpts) -> int:
             msg = d.errmsg
         cli_emit_error(d.stage, o.source, d.line, d.col, msg, d.err_code, o.json, warn)
         return 1
+    if cli_emit_ok(d.w_name, d.w_line, d.w_col, o.source, warn, o) == 1:
+        remove(output)
+        return 1
     if nocache == 0:
         cli_copy_file(output, cached)
-    if o.json == 1:
-        cli_stderr_text(cli_ok_json(warn) + "\n")
-    else:
-        cli_warnings_text(d.w_name, d.w_line, d.w_col, o.source)
     print(output)
     return 0
 
@@ -569,6 +596,8 @@ def cli_run(o: CliOpts) -> int:
     key = cli_cache_key(o.source, o)
     nocache = 0
     if env_str("AOXN_NO_CACHE", "") == "1":
+        nocache = 1
+    if o.deny_warnings == 1:
         nocache = 1
     if key == "":
         key = "nokey"
@@ -590,10 +619,9 @@ def cli_run(o: CliOpts) -> int:
             msg = d.errmsg
         cli_emit_error(d.stage, o.source, d.line, d.col, msg, d.err_code, o.json, warn)
         return 1
-    if o.json == 1:
-        cli_stderr_text(cli_ok_json(warn) + "\n")
-    else:
-        cli_warnings_text(d.w_name, d.w_line, d.w_col, o.source)
+    if cli_emit_ok(d.w_name, d.w_line, d.w_col, o.source, warn, o) == 1:
+        remove(exe)
+        return 1
     code = run_process(exe, o.passthrough)
     if nocache == 1:
         remove(exe)
@@ -692,6 +720,11 @@ def cli_test_one(o: CliOpts, entry: string, idx: int) -> int:
         if msg == "":
             msg = d.errmsg
         cli_emit_error(d.stage, entry, d.line, d.col, msg, d.err_code, o.json, "[]")
+        return 1
+    if o.deny_warnings == 1 and d.w_name.len > 0:
+        warn = cli_warnings_json(d.w_name, d.w_line, d.w_col, entry)
+        cli_emit_ok(d.w_name, d.w_line, d.w_col, entry, warn, o)
+        remove(exe)
         return 1
     code = run_process(exe, o.passthrough)
     remove(exe)
