@@ -723,19 +723,29 @@ compiler (`tests/selfhost_cli.rs`, `tests/c_emitter_parity.rs`).
 - **Warnings are part of the contract (v0.42.0)**: the compiler can report
   diagnostics that do not fail a build (`W001` unused variable). They go to
   stderr as text, or into the `warnings` array of the `--json` report.
-- `todo(message: string)` (v0.56.0) — a typed hole: a placeholder expression
-  whose type is the **expected type** of its position (the annotated binding,
-  parameter, return type, or `int` when no expectation exists; a statement in
-  a non-void function takes the function's return type, in a void function
-  `void`). `check` succeeds and emits one warning per hole with code `W002` and
-  the message `typed hole (expected <T>): <message>`, so `ok` stays `true`.
-  A `todo` call with a non-string argument, wrong arity or wrong expected
-  context is a `type` error. In code generation a `todo` compiles to a trap
-  that prints `TODO: line <N>: <message>` and exits with status `70`; the hole
-  is a bottom value, so it satisfies the all-paths-return analysis and code
-  after a `todo` statement remains reachable. Both the Rust and selfhost
-  drivers implement the same warning and C output. Evidence:
-  `src/typecheck.rs`, `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
+- `todo(message: string)` (v0.56.0) — a typed hole: a built-in placeholder
+  expression whose type is the **expected type** of its position (the
+  annotated binding, parameter, return type, or `int` when no expectation
+  exists; a statement in a non-void function takes the function's return type,
+  in a void function `void`). Only the built-in constructor has hole
+  semantics: a user-defined function/generic/type named `todo`, or a
+  local/parameter shadowing the name, is an ordinary callable and receives no
+  `W002` warning or trap. `check` succeeds and emits one warning per built-in
+  hole with code `W002` and the message `typed hole (expected <T>):
+  <message>`, so `ok` stays `true`. A built-in `todo` call with a non-string
+  argument or wrong arity is a `type` error (`E_TYPE_004`). In code generation
+  a built-in `todo` compiles to a trap that prints `TODO: line <N>: <message>`
+  and exits with status `70`. Semantics of bottom/divergence: a built-in hole
+  is a diverging (bottom) expression whose evaluation never returns. At
+  statement level — an expression statement, or a `let`/assignment whose
+  direct right-hand side is the hole — it therefore satisfies the
+  all-paths-return analysis and terminates the block, so any following
+  statement is rejected as unreachable (`E_TYPE_005`); a hole nested inside a
+  larger expression (for example `return f(todo("x"))`) is typed at the
+  expected type of that position and still traps at runtime. Both the Rust
+  and selfhost drivers implement the same built-in identity rule, warning,
+  reachability semantics and C output. Evidence: `src/typecheck.rs`,
+  `selfhost/typecheck.ax`, `tests/typed_holes.rs`.
 
 ## Raw memory (unsafe, for the standard library and systems code)
 

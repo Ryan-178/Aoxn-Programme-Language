@@ -724,15 +724,13 @@ impl<'a> Tc<'a> {
         try_depth: usize,
     ) -> Result<bool, Diag> {
         let mut guarantees_return = false;
-        let mut prev_was_todo = false;
         for stmt in &block.stmts {
-            if guarantees_return && !prev_was_todo {
+            if guarantees_return {
                 let pos = stmt_pos(stmt);
-                return Err(self.err("E_TYPE_005", pos.line, pos.col, "unreachable statement after 'return'"));
+                return Err(self.err("E_TYPE_005", pos.line, pos.col, "unreachable statement after 'return' or a typed hole"));
             }
             self.check_stmt(stmt, f, scopes, loop_depth, try_depth)?;
-            prev_was_todo = matches!(stmt, Stmt::ExprStmt { expr: Expr::Call { name, .. } } if name == "todo");
-            guarantees_return = stmt_guarantees_return(stmt, try_depth);
+            guarantees_return = stmt_guarantees_return(stmt, try_depth, &self.hole_types);
         }
         Ok(guarantees_return)
     }
@@ -1042,19 +1040,19 @@ impl<'a> Tc<'a> {
                         r?;
                         // a then-branch that always exits (return/raise) makes
                         // the code after the `if` the else-branch (v0.40.0)
-                        let then_exits = block_returns_all(then_block);
+                        let then_exits = block_returns_all(then_block, &self.hole_types);
                         match else_block {
                             Some(eb) => {
                                 self.narrow_scope(scopes, &var, &else_ty);
-                                let else_exits = block_returns_all(eb);
+                                let else_exits = block_returns_all(eb, &self.hole_types);
                                 let r = self.check_block(eb, f, scopes, loop_depth, try_depth);
                                 self.restore_scope(scopes, &var, saved);
                                 let else_bound = self.swap_bound(bound_before.clone());
                                 self.ref_bound = Self::merge_bound(&bound_before, then_bound, Some(else_bound), then_exits, else_exits);
                                 r?;
-                                if then_exits && !block_returns_all(eb) {
+                                if then_exits && !block_returns_all(eb, &self.hole_types) {
                                     self.narrow_scope(scopes, &var, &else_ty);
-                                } else if block_returns_all(eb) && !then_exits {
+                                } else if block_returns_all(eb, &self.hole_types) && !then_exits {
                                     self.narrow_scope(scopes, &var, &then_ty);
                                 }
                             }
@@ -1066,12 +1064,12 @@ impl<'a> Tc<'a> {
                         }
                     }
                     None => {
-                        let then_exits = block_returns_all(then_block);
+                        let then_exits = block_returns_all(then_block, &self.hole_types);
                         let r = self.check_block(then_block, f, scopes, loop_depth, try_depth);
                         let then_bound = self.swap_bound(bound_before.clone());
                         r?;
                         if let Some(eb) = else_block {
-                            let else_exits = block_returns_all(eb);
+                            let else_exits = block_returns_all(eb, &self.hole_types);
                             let r = self.check_block(eb, f, scopes, loop_depth, try_depth);
                             let else_bound = self.swap_bound(bound_before.clone());
                             self.ref_bound = Self::merge_bound(&bound_before, then_bound, Some(else_bound), then_exits, else_exits);
@@ -1375,7 +1373,7 @@ impl<'a> Tc<'a> {
                         scopes.insert(b.clone(), fields[i].1.clone());
                     }
                     r?;
-                    if !block_returns_all(&arm.body) {
+                    if !block_returns_all(&arm.body, &self.hole_types) {
                         all_exit = false;
                     }
                 }
@@ -1402,7 +1400,7 @@ impl<'a> Tc<'a> {
                 // a bare `todo(...)` in a non-void function is the function's
                 // placeholder body: it takes the return type as its expected
                 // type and satisfies the all-paths-return analysis (it traps).
-                let want = if f.ret != Type::Void && matches!(expr, Expr::Call { name, .. } if name == "todo") {
+                let want = if f.ret != Type::Void && self.is_builtin_todo_call(expr, scopes) {
                     f.ret.clone()
                 } else {
                     Type::Void
@@ -1553,28 +1551,42 @@ impl<'a> Tc<'a> {
     /// `f: closure(int) -> int = lambda x: x + 1` and
     /// `fs: [closure(int) -> int; 2] = [lambda x: x + 1, lambda x: x * 2]`
     /// both work without spelling the types twice.
+    /// True only for a call to the BUILT-IN typed-hole constructor `todo(...)`.
+    /// A user function/generic/type named `todo`, or a local/parameter that
+    /// shadows the name, is an ordinary callable and gets no hole semantics.
+    fn is_builtin_todo_call(&self, expr: &Expr, scopes: &Scopes) -> bool {
+        let Expr::Call { name, .. } = expr else { return false };
+        name == "todo"
+            && !self.sigs.contains_key(name)
+            && !self.generics.contains_key(name)
+            && !self.structs.contains_key(name)
+            && !self.enums.contains_key(name)
+            && !self.traits.contains_key(name)
+            && !scopes.contains_key(name)
+    }
+
     fn check_expr_expected(&mut self, expr: &Expr, scopes: &mut Scopes, expected: Option<&Type>) -> Result<Type, Diag> {
-        // typed hole: `todo("message")` is a bottom-typed placeholder — it
-        // checks against any expected type, records a W002 warning naming the
-        // expected type, and keeps the rest of the program type-checking.
-        if let Expr::Call { name, args, pos, .. } = expr {
-            if name == "todo" {
-                if args.len() != 1 || !matches!(args[0].value, Expr::Str(..)) {
-                    return Err(self.err("E_TYPE_004", pos.line, pos.col, "todo() takes exactly one string message: todo(\"what is missing\")"));
-                }
-                let Expr::Str(msg, _) = &args[0].value else { unreachable!() };
-                let ty = expected.cloned().unwrap_or(Type::Int);
-                crate::push_warning(Diag::warn(
-                    "type",
-                    self.cur_file,
-                    pos.line,
-                    pos.col,
-                    "W002",
-                    format!("typed hole (expected {ty}): {msg}"),
-                ));
-                self.hole_types.insert(expr as *const Expr as usize, ty.clone());
-                return Ok(ty);
+        // typed hole: the BUILT-IN `todo("message")` is a bottom/diverging
+        // placeholder — it checks against any expected type, records a W002
+        // warning naming the expected type, and traps at runtime. A user
+        // definition/shadowing named `todo` is an ordinary callable, not a hole.
+        if self.is_builtin_todo_call(expr, scopes) {
+            let Expr::Call { args, pos, .. } = expr else { unreachable!() };
+            if args.len() != 1 || !matches!(args[0].value, Expr::Str(..)) {
+                return Err(self.err("E_TYPE_004", pos.line, pos.col, "todo() takes exactly one string message: todo(\"what is missing\")"));
             }
+            let Expr::Str(msg, _) = &args[0].value else { unreachable!() };
+            let ty = expected.cloned().unwrap_or(Type::Int);
+            crate::push_warning(Diag::warn(
+                "type",
+                self.cur_file,
+                pos.line,
+                pos.col,
+                "W002",
+                format!("typed hole (expected {ty}): {msg}"),
+            ));
+            self.hole_types.insert(expr as *const Expr as usize, ty.clone());
+            return Ok(ty);
         }
         // `T` widens into `T | None`: a lambda is a plain T value, so an
         // expected nullable closure still gives it the inner closure context.
@@ -5434,19 +5446,30 @@ fn resolve_ty_at(ty: &Type, structs: &StructTable, ref_ok: bool) -> Result<(), S
     }
 }
 
+/// A statement whose direct expression is a recorded built-in typed hole:
+/// an expression statement, or a `let`/assignment whose direct initializer is
+/// the hole. Evaluating it always traps, so no path continues past it.
+fn stmt_is_hole(stmt: &Stmt, holes: &HashMap<usize, Type>) -> bool {
+    let expr = match stmt {
+        Stmt::ExprStmt { expr } | Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => expr,
+        _ => return false,
+    };
+    matches!(expr, Expr::Call { .. }) && holes.contains_key(&(expr as *const Expr as usize))
+}
+
 /// True if control flow cannot continue past this statement.
-fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
+fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize, holes: &HashMap<usize, Type>) -> bool {
     match stmt {
         Stmt::Return { .. } => true,
-        // `todo("...")` traps at runtime: no path continues past it, so a
-        // hole used as a function body satisfies all-paths-return.
-        Stmt::ExprStmt { expr: Expr::Call { name, .. } } if name == "todo" => true,
+        // a built-in `todo("...")` traps at runtime: no path continues past
+        // it, whether used as a statement or as a binding/assignment RHS.
+        s if stmt_is_hole(s, holes) => true,
         // a raise leaves the block, but inside a `try` BODY it lands in that
         // try's own handler, so control continues (v0.40.0)
         Stmt::Raise { .. } => try_depth == 0,
         Stmt::If { then_block, else_block, .. } => {
-            block_returns_all(then_block)
-                && else_block.as_ref().map(|e| block_returns_all(e)).unwrap_or(false)
+            block_returns_all(then_block, holes)
+                && else_block.as_ref().map(|e| block_returns_all(e, holes)).unwrap_or(false)
         }
         // The try body may raise into the handler, so the handler decides
         // whether a RAISE leaves — but only once the body is known to end in a
@@ -5458,13 +5481,13 @@ fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
         // the last one made it a memory-safety hole: an `if` whose arm was such
         // a `try` and whose `else` bound `r = ref x` was followed by an
         // accepted write through an unbound reference.
-        Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_returns_all(handler),
+        Stmt::Try { body, handler, .. } => block_ends_in_exit(body, holes) && block_returns_all(handler, holes),
         // a `with` body always runs, and its release runs before the `with`
         // completes; so the `with` leaves exactly when its body does
-        Stmt::With { body, .. } => block_returns_all(body),
+        Stmt::With { body, .. } => block_returns_all(body, holes),
         // a `match` is exhaustive (the checker proved it), so every value
         // takes one arm — the statement leaves iff every arm leaves
-        Stmt::Match { arms, .. } => arms.iter().all(|a| block_returns_all(&a.body)),
+        Stmt::Match { arms, .. } => arms.iter().all(|a| block_returns_all(&a.body, holes)),
         _ => false,
     }
 }
@@ -5478,26 +5501,27 @@ fn stmt_guarantees_return(stmt: &Stmt, try_depth: usize) -> bool {
 /// by a `try` OUTSIDE that block is the caller's business (a handler is
 /// checked on the bindings as they stood before the `try`), and a `try`
 /// INSIDE it is decided by the `Stmt::Try` arm, which needs depth 0 here.
-pub(crate) fn block_returns_all(block: &Block) -> bool {
-    block.stmts.iter().any(|s| stmt_guarantees_return(s, 0))
+pub(crate) fn block_returns_all(block: &Block, holes: &HashMap<usize, Type>) -> bool {
+    block.stmts.iter().any(|s| stmt_guarantees_return(s, 0, holes))
 }
 
 /// Every path through this block ends in a `return` or a `raise` — for the
 /// body of a `try`, where a raise lands in that try's own handler (unreleased).
-fn block_ends_in_exit(block: &Block) -> bool {
-    block.stmts.iter().any(stmt_ends_in_exit)
+fn block_ends_in_exit(block: &Block, holes: &HashMap<usize, Type>) -> bool {
+    block.stmts.iter().any(|s| stmt_ends_in_exit(s, holes))
 }
 
-fn stmt_ends_in_exit(stmt: &Stmt) -> bool {
+fn stmt_ends_in_exit(stmt: &Stmt, holes: &HashMap<usize, Type>) -> bool {
     match stmt {
         Stmt::Return { .. } | Stmt::Raise { .. } => true,
+        s if stmt_is_hole(s, holes) => true,
         Stmt::If { then_block, else_block, .. } => {
-            block_ends_in_exit(then_block)
-                && else_block.as_ref().map(|e| block_ends_in_exit(e)).unwrap_or(false)
+            block_ends_in_exit(then_block, holes)
+                && else_block.as_ref().map(|e| block_ends_in_exit(e, holes)).unwrap_or(false)
         }
-        Stmt::Try { body, handler, .. } => block_ends_in_exit(body) && block_ends_in_exit(handler),
-        Stmt::With { body, .. } => block_ends_in_exit(body),
-        Stmt::Match { arms, .. } => arms.iter().all(|a| block_ends_in_exit(&a.body)),
+        Stmt::Try { body, handler, .. } => block_ends_in_exit(body, holes) && block_ends_in_exit(handler, holes),
+        Stmt::With { body, .. } => block_ends_in_exit(body, holes),
+        Stmt::Match { arms, .. } => arms.iter().all(|a| block_ends_in_exit(&a.body, holes)),
         _ => false,
     }
 }
