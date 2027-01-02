@@ -19,8 +19,47 @@ permissions:
   contents: write
 
 jobs:
+  # The release gate: installers are only built after the compiler and package
+  # manager test suites pass on Windows, the platform the installer targets.
+  test:
+    name: test-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-release-test-
+
+      - name: Install clang (LLVM toolchain)
+        shell: pwsh
+        run: |
+          winget install --id LLVM.LLVM --accept-source-agreements --accept-package-agreements --silent
+          Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
+
+      - name: Test compiler (clang required, all binaries)
+        shell: pwsh
+        run: |
+          cargo test -p aoxn --locked --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw "compiler tests failed (exit $LASTEXITCODE)" }
+        env:
+          AOXN_TEST_REQUIRE_CLANG: "1"
+
+      - name: Test package manager
+        shell: pwsh
+        run: |
+          cargo test -p aoxn-pkg --locked
+          if ($LASTEXITCODE -ne 0) { throw "package-manager tests failed (exit $LASTEXITCODE)" }
+
   build:
     name: windows-x86_64
+    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,7 +86,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --release --locked
+          # The installer includes the package manager, so request the feature
+          # explicitly instead of relying on the default feature set.
+          cargo build --release --locked --features pkg
           if ($LASTEXITCODE -ne 0) { throw "release build failed (exit $LASTEXITCODE)" }
           powershell -ExecutionPolicy Bypass -File dist\package.ps1 -Output dist\release -SkipBuild
           if ($LASTEXITCODE -ne 0) { throw "release packaging failed (exit $LASTEXITCODE)" }
